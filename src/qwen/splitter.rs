@@ -44,12 +44,11 @@ const SHORT_FACT_INSTRUCTION: &str = concat!(
     "event_day 仅限已发生的单日活动，逐字摘取该句的发生日。原句说昨天就写昨天，不换算成会话日期。其他情况填空字符串。无符合项返回空数组。",
 );
 const PERSONAL_FACT_INSTRUCTION: &str = concat!(
-    "Each numbered passage is a separate personal statement. Return only sources that explicitly ",
-    "describe a qualifying item in the speaker's own experience. Copy the most specific identifying ",
-    "noun phrase for each such item verbatim into items. A standalone category, a count, and a ",
-    "suggestion are insufficient. Respect who did what and whether it is completed or pending. ",
-    "For a dated single-day event copy its occurrence day verbatim into event_day, otherwise use ",
-    "an empty string. Return an empty facts array when none qualify.",
+    "For each numbered personal statement return [] unless the speaker describes a specific item ",
+    "that meets the question's owner, kind and status. For a match return pairs [exact identifying ",
+    "phrase from that source, occurrence day]. Use an empty day except for a single-day event ",
+    "whose day is stated in that sentence. Do not return generic categories, suggestions or counts. ",
+    "Example: if asked what I own, 'I bought a red tent' gives [[\"red tent\",\"\"]].",
 );
 const MATCH_INSTRUCTION: &str = concat!(
     "合并用户日记中的清点记录。将新条目与候选清单比较，match 返回同一实例的候选编号（从 1 开始），都不匹配返回 0。",
@@ -108,7 +107,6 @@ impl InventoryChunk<'_> {
 enum Passages {
     OneOriginal,
     SeparateOriginals,
-    PersonalStatements,
 }
 
 pub(super) enum CompletionError {
@@ -266,16 +264,18 @@ impl Splitter {
         personal_statements: bool,
     ) -> Result<Vec<ExtractedChunk>> {
         // Every short original has its own source index in the grouped response.
-        let grouped = if personal_statements {
-            Some(Passages::PersonalStatements)
-        } else if chunks.len() > 1 && chunks.iter().all(InventoryChunk::single_sentence) {
-            Some(Passages::SeparateOriginals)
-        } else {
-            None
-        };
-        if let Some(kind) = grouped {
+        if personal_statements {
+            return match self.personal_facts(query, chunks, deadline) {
+                Ok(groups) => Ok(groups.into_iter().map(ExtractedChunk::Verified).collect()),
+                Err(CompletionError::Timeout | CompletionError::Truncated) => {
+                    Ok(chunks.iter().map(|_| ExtractedChunk::Skipped).collect())
+                }
+                Err(CompletionError::Failed(error)) => Err(error),
+            };
+        }
+        if chunks.len() > 1 && chunks.iter().all(InventoryChunk::single_sentence) {
             match self.indexed_facts(
-                kind,
+                Passages::SeparateOriginals,
                 query,
                 chunks,
                 deadline,
@@ -309,6 +309,61 @@ impl Splitter {
             .collect()
     }
 
+    fn personal_facts(
+        &self,
+        query: &str,
+        chunks: &[InventoryChunk<'_>],
+        deadline: Instant,
+    ) -> std::result::Result<Vec<Vec<InventoryFact>>, CompletionError> {
+        let pair = json!({"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2});
+        let mut properties = serde_json::Map::new();
+        let mut passages = serde_json::Map::new();
+        for (i, c) in chunks.iter().enumerate() {
+            properties.insert(i.to_string(), json!({"type":"array","items":pair}));
+            passages.insert(
+                i.to_string(),
+                json!({"text":c.text,"date":c.day.map(|d|d.to_string())}),
+            );
+        }
+        let schema = json!({"type":"object","properties":properties,
+            "required":properties.keys().collect::<Vec<_>>(),"additionalProperties":false});
+        let input = json!({"question":query,"passages":passages});
+        let output = self.complete(
+            PERSONAL_FACT_INSTRUCTION,
+            &input.to_string(),
+            schema,
+            384,
+            Some((deadline, self.chunk_timeout)),
+        )?;
+        chunks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let entries = output[i.to_string()]
+                    .as_array()
+                    .ok_or_else(|| CompletionError::failed("missing inventory source"))?;
+                let mut facts = Vec::new();
+                for entry in entries {
+                    let name = entry[0]
+                        .as_str()
+                        .ok_or_else(|| CompletionError::failed("missing inventory item"))?;
+                    let day = entry[1]
+                        .as_str()
+                        .ok_or_else(|| CompletionError::failed("missing occurrence day"))?;
+                    if let Some(mention) = verbatim_mention(c.text, name) {
+                        facts.push(InventoryFact::new(
+                            mention,
+                            c.text,
+                            &c.header,
+                            extracted_day(day, c.text, c.day),
+                        ));
+                    }
+                }
+                Ok(facts)
+            })
+            .collect()
+    }
+
     fn indexed_facts(
         &self,
         kind: Passages,
@@ -323,11 +378,6 @@ impl Splitter {
                 "items",
                 json!({"type":"array","items":{"type":"string"}}),
             ),
-            Passages::PersonalStatements => (
-                PERSONAL_FACT_INSTRUCTION,
-                "items",
-                json!({"type":"array","items":{"type":"string"}}),
-            ),
             Passages::SeparateOriginals => {
                 (SHORT_FACT_INSTRUCTION, "mention", json!({"type":"string"}))
             }
@@ -338,17 +388,10 @@ impl Splitter {
             .map(|(i, c)| json!({"source":i,"date":c.day.map(|d| d.to_string()),"text":c.text}))
             .collect();
         let input = json!({"question":query,"passages":passages});
-        let mut properties = json!({"source":{"type":"integer","minimum":0,"maximum":chunks.len()-1},
-            (field):value,"event_day":{"type":"string"}});
-        let mut required = vec!["source", field];
-        let confirmed_only = matches!(kind, Passages::PersonalStatements);
-        if !confirmed_only {
-            properties["status"] = json!({"type":"string","enum":["confirmed","excluded"]});
-            required.push("status");
-        }
-        required.push("event_day");
         let schema = json!({"type":"object","properties":{"facts":{"type":"array","items":{"type":"object",
-            "properties":properties,"required":required,"additionalProperties":false}}},
+            "properties":{"source":{"type":"integer","minimum":0,"maximum":chunks.len()-1},
+            (field):value,"status":{"type":"string","enum":["confirmed","excluded"]},"event_day":{"type":"string"}},
+            "required":["source",field,"status","event_day"],"additionalProperties":false}}},
             "required":["facts"],"additionalProperties":false});
         let result = self.complete(
             instruction,
@@ -368,11 +411,11 @@ impl Splitter {
                 .filter(|&n| n < chunks.len())
                 .ok_or_else(|| CompletionError::failed("invalid inventory source"))?;
             let c = &chunks[i];
-            if !confirmed_only && item["status"] != "confirmed" {
+            if item["status"] != "confirmed" {
                 continue;
             }
             let names = match kind {
-                Passages::OneOriginal | Passages::PersonalStatements => item[field]
+                Passages::OneOriginal => item[field]
                     .as_array()
                     .map(Vec::as_slice)
                     .ok_or_else(|| CompletionError::failed("missing inventory items"))?,

@@ -169,6 +169,51 @@ fn truncation_drops_only_the_affected_chunk_and_scope_is_checked_during_extracti
 }
 
 #[test]
+fn compact_personal_extraction_requires_each_label_and_day_in_its_own_source() {
+    with_model(
+        |request| {
+            assert_eq!(request["messages"][0]["content"], PERSONAL_FACT_INSTRUCTION);
+            answer(
+                json!({"0":[["reading circle","yesterday"], ["music club","yesterday"]],
+                      "1":[["music club","tomorrow"]]}),
+            )
+        },
+        |splitter| {
+            let day = session_date("2024-06-10");
+            let sources = [
+                "I joined the reading circle yesterday.",
+                "I joined the music club last week.",
+            ]
+            .map(|text| InventoryChunk {
+                text,
+                header: String::new(),
+                day,
+            });
+            let groups = splitter
+                .extract_group(
+                    "Which groups have I joined?",
+                    &sources,
+                    Instant::now() + Duration::from_secs(5),
+                    true,
+                )
+                .unwrap();
+            let [
+                ExtractedChunk::Verified(first),
+                ExtractedChunk::Verified(second),
+            ] = &groups[..]
+            else {
+                panic!("expected two verified sources");
+            };
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].label, "reading circle");
+            assert_eq!(first[0].event_day, session_date("2024-06-09"));
+            assert_eq!(second[0].label, "music club");
+            assert_eq!(second[0].event_day, None);
+        },
+    );
+}
+
+#[test]
 fn one_sentence_keeps_distinct_named_items_with_a_shared_noun() {
     let body = "I own a red tent and a two-room tent.";
     with_model(

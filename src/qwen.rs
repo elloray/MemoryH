@@ -389,11 +389,11 @@ impl QwenStore {
         }
         let inventory_start = Instant::now();
         let inventory = if plan.intent == QueryIntent::Inventory {
+            let relevant = |i: usize| {
+                !yuanbao || direct[i] >= 0. || aspects.iter().any(|scores| scores[i] >= 0.)
+            };
             let mut window = self.models.inventory.select(&order, k, |i| {
-                !yuanbao
-                    || direct[i] >= 0.
-                    || aspects.iter().any(|scores| scores[i] >= 0.)
-                    || focus.as_ref().is_some_and(|p| p.supports(i))
+                relevant(i) || focus.as_ref().is_some_and(|p| p.supports(i))
             });
             let extraction_focus = focus.as_ref().filter(|p| {
                 candidate_count > self.models.inventory.window
@@ -406,8 +406,7 @@ impl QwenStore {
                         == 4
             });
             if let Some(passages) = extraction_focus {
-                window.indices.retain(|&i| passages.best(i).is_some());
-                window.indices.truncate(window.slots.clamp(4, 12));
+                passages.select_sources(&mut window.indices, &records, window.slots, relevant);
             }
             select_inventory(
                 &self.models.splitter,

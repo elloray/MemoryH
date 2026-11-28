@@ -120,6 +120,37 @@ impl<'a> InventoryPassages<'a> {
             .collect()
     }
 
+    /// Allocate the scarce extraction calls to distinct sessions first in a
+    /// weakly scored pool. An explicit list can cover several items by itself.
+    pub(super) fn select_sources(
+        &self,
+        indices: &mut Vec<usize>,
+        records: &[Record],
+        slots: usize,
+        relevant: impl Fn(usize) -> bool,
+    ) {
+        indices.retain(|&i| self.best(i).is_some());
+        let strong = indices.iter().filter(|&&i| relevant(i)).count();
+        let limit = slots.clamp(4, if strong >= 8 { 12 } else { 8 });
+        let mut seen = HashSet::new();
+        let mut lists = Vec::new();
+        let mut first = Vec::new();
+        let mut repeats = Vec::new();
+        for &i in indices.iter() {
+            let distinct =
+                turn(&records[i].memory.key).is_none_or(|(session, _, _)| seen.insert(session));
+            if self.sentences[i][0].enumerated {
+                lists.push(i);
+            } else if distinct {
+                first.push(i);
+            } else {
+                repeats.push(i);
+            }
+        }
+        indices.clear();
+        indices.extend(lists.into_iter().chain(first).chain(repeats).take(limit));
+    }
+
     pub(super) fn fuse(
         &self,
         order: &mut [usize],
