@@ -92,13 +92,33 @@ pub(super) fn turn(key: &str) -> Option<(&str, u64, usize)> {
     })
 }
 
-pub(super) fn neighbor_keys(key: &str) -> impl Iterator<Item = String> {
-    turn(key).into_iter().flat_map(|(session, n, width)| {
-        [n.checked_sub(1), n.checked_add(1)]
-            .into_iter()
-            .flatten()
+fn offset_keys(key: &str, offsets: &'static [i64]) -> impl Iterator<Item = String> {
+    turn(key).into_iter().flat_map(move |(session, n, width)| {
+        offsets
+            .iter()
+            .filter_map(move |&offset| n.checked_add_signed(offset))
             .map(move |i| format!("{session}{i:0width$}"))
     })
+}
+
+pub(super) fn neighbor_keys(key: &str) -> impl Iterator<Item = String> {
+    offset_keys(key, &[-1, 1])
+}
+
+fn append_adjacent(text: &mut String, body: &str) {
+    text.push_str("\nAdjacent turn: ");
+    // Keep a long reply's closing question as well as its opening. Use
+    // character boundaries so that raw Chinese and English turns both fit.
+    let head = body.char_indices().nth(64);
+    let tail = body.char_indices().nth_back(95);
+    match (head, tail) {
+        (Some((end, _)), Some((start, _))) if end < start => {
+            text.push_str(&body[..end]);
+            text.push_str(" … ");
+            text.push_str(&body[start..]);
+        }
+        _ => text.push_str(body),
+    }
 }
 
 pub(super) fn documents(context: &QueryContext, records: &[Record]) -> Vec<String> {
@@ -113,8 +133,7 @@ pub(super) fn documents(context: &QueryContext, records: &[Record]) -> Vec<Strin
             if record.memory.body.len() <= 512 {
                 for key in neighbor_keys(&record.memory.key) {
                     if let Some(body) = turns.get(key.as_str()) {
-                        text.push_str("\nAdjacent turn: ");
-                        text.extend(body.chars().take(96));
+                        append_adjacent(&mut text, body);
                     }
                 }
             }
@@ -124,7 +143,7 @@ pub(super) fn documents(context: &QueryContext, records: &[Record]) -> Vec<Strin
 }
 
 /// Defer repeated wording and dense runs within a bounded relevance window.
-pub(super) fn diversify(order: &mut [usize], records: &[Record], k: usize) {
+pub(super) fn diversify(order: &mut [usize], records: &[Record], direct: &[f32], k: usize) {
     let sessions: Vec<_> = records
         .iter()
         .map(|r| turn(&r.memory.key).map(|(prefix, _, _)| prefix))
@@ -132,6 +151,11 @@ pub(super) fn diversify(order: &mut [usize], records: &[Record], k: usize) {
     if sessions.iter().all(Option::is_none) {
         return;
     }
+    // Stable on both sides, including ties and previously reserved aspects.
+    // An unrelated session may not borrow a slot from a nonnegative turn.
+    order.sort_by_key(|&i| direct[i] < 0.);
+    let positive = order.partition_point(|&i| direct[i] >= 0.);
+    let order = &mut order[..positive];
     let mut counts = HashMap::new();
     let mut seen = HashSet::new();
     let mut last = None;
@@ -198,6 +222,7 @@ pub(super) fn retain_channel_winners(
     order: &mut [usize],
     ids: &[String],
     lane: &super::VariantRecall,
+    direct: &[f32],
     k: usize,
 ) {
     let end = k.min(order.len());
@@ -221,14 +246,67 @@ pub(super) fn retain_channel_winners(
     winners.truncate(slots);
     for &index in &winners {
         if let Some(offset) = order[end..].iter().position(|&i| i == index) {
-            let at = order[..end]
+            let Some(at) = order[..end]
                 .iter()
-                .rposition(|i| !winners.contains(i))
-                .unwrap();
+                .rposition(|i| !winners.contains(i) && (direct[index] >= 0. || direct[*i] < 0.))
+            else {
+                continue;
+            };
             order[end..=end + offset].rotate_right(1);
             order.swap(at, end);
         }
     }
+}
+
+/// Restore the dialogue around the leading positive lookup hit. Returned IDs
+/// are live originals outside the scored pool, in the order to append to it.
+pub(super) fn lookup_bridges(
+    order: &mut Vec<usize>,
+    records: &[Record],
+    heads: &im::HashMap<String, String>,
+    direct: &[f32],
+    aspects: &[Vec<f32>],
+    k: usize,
+) -> Vec<String> {
+    let end = k.min(order.len());
+    let selected = &order[..end];
+    let Some(&anchor) = selected.first().filter(|&&i| direct[i] > 0.) else {
+        return Vec::new();
+    };
+    let neighbors: Vec<_> = offset_keys(&records[anchor].memory.key, &[-2, -1, 1])
+        .filter_map(|key| heads.get(&key).map(String::as_str))
+        .collect();
+    let missing: Vec<_> = neighbors
+        .iter()
+        .copied()
+        .filter(|&id| !selected.iter().any(|&i| records[i].memory.id == id))
+        .collect();
+    let slots: Vec<_> = (0..end)
+        .rev()
+        .filter(|&pos| {
+            let i = selected[pos];
+            direct[i] < 0.
+                && aspects.iter().all(|a| a[i] < 0.)
+                && !neighbors.contains(&records[i].memory.id.as_str())
+        })
+        .take(missing.len())
+        .collect();
+    let mut extra = Vec::new();
+    for (slot, id) in slots.into_iter().rev().zip(missing) {
+        let position = order[end..]
+            .iter()
+            .position(|&i| records.get(i).is_some_and(|r| r.memory.id == id));
+        let from = match position {
+            Some(pos) => end + pos,
+            None => {
+                order.push(records.len() + extra.len());
+                extra.push(id.to_owned());
+                order.len() - 1
+            }
+        };
+        order.swap(slot, from);
+    }
+    extra
 }
 
 /// Greedy set coverage. The input order breaks ties and fills any slots left after coverage.
@@ -264,6 +342,75 @@ pub(super) fn cover_facts(
 mod tests {
     use super::*;
     use crate::Memory;
+
+    fn originals(keys: &[&str]) -> Vec<Record> {
+        keys.iter()
+            .map(|key| Record {
+                memory: Memory {
+                    key: (*key).into(),
+                    id: format!("latest-{key}"),
+                    source: String::new(),
+                    body: format!("turn {key}"),
+                },
+                revision: 1,
+                supersedes: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn positive_turns_keep_their_slots_across_sessions_including_zero_score() {
+        let records = originals(&["D1:0", "D1:1", "D1:2", "D1:3", "D2:0", "D3:0"]);
+        let scores = [3., 2., 1., 0., -1., -2.];
+        let mut order = vec![0, 4, 1, 2, 3, 5];
+        diversify(&mut order, &records, &scores, 4);
+        assert_eq!(order, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn lookup_restores_live_bridge_ids_only_in_unrelated_tail_slots() {
+        let records = originals(&["D43:4", "D2:0", "D7:8", "D9:0", "D9:1", "D43:5", "D43:3"]);
+        let mut heads: im::HashMap<_, _> = records
+            .iter()
+            .map(|r| (r.memory.key.clone(), r.memory.id.clone()))
+            .collect();
+        heads.insert("D43:2".into(), "corrected-version".into()); // outside both recall lanes
+        let scores = [8., 0., -1., -2., -3., -4., -5.];
+        let aspects = [vec![-1., -1., 2., -1., -1., -1., -1.]];
+        let mut order = vec![0, 1, 2, 5, 3, 4, 6];
+        let extra = lookup_bridges(&mut order, &records, &heads, &scores, &aspects, 6);
+        assert_eq!(extra, ["corrected-version"]);
+        assert_eq!(&order[..6], &[0, 1, 2, 5, 7, 6]);
+        order.sort_unstable();
+        assert_eq!(order, (0..8).collect::<Vec<_>>());
+
+        let mut smaller = vec![0, 1, 2, 5, 3, 4, 6];
+        assert!(lookup_bridges(&mut smaller, &records, &heads, &scores, &aspects, 4).is_empty());
+        assert_eq!(smaller, [0, 1, 2, 5, 3, 4, 6]); // all slots protected
+        let mut no_anchor = scores;
+        no_anchor[0] = 0.;
+        assert!(lookup_bridges(&mut smaller, &records, &heads, &no_anchor, &aspects, 6).is_empty());
+        heads.remove("D43:2"); // retracted turn must not be synthesized
+        assert!(lookup_bridges(&mut smaller, &records, &heads, &scores, &aspects, 6).is_empty());
+        assert_eq!(smaller, [0, 1, 2, 5, 3, 6, 4]);
+    }
+
+    #[test]
+    fn adjacent_excerpt_keeps_the_closing_question_and_preserves_originals() {
+        let mut records = originals(&["D43:3", "D43:4"]);
+        let opening = "开".repeat(64);
+        let ending = "Do you have any favorite features or tips for using the Cartwheel app?";
+        records[0].memory.body = format!("{opening}{}{ending}", "中".repeat(200));
+        let before = records[1].memory.body.clone();
+        let docs = documents(&QueryContext::default(), &records);
+        assert!(docs[1].contains(&opening));
+        assert!(docs[1].ends_with(ending));
+        assert!(!docs[1].contains(&"中".repeat(96)));
+        assert_eq!(records[1].memory.body, before);
+        let mut short = String::new();
+        append_adjacent(&mut short, "短回复？");
+        assert_eq!(short, "\nAdjacent turn: 短回复？");
+    }
 
     #[test]
     fn dates_anchor_each_text_and_handle_missing_dates_and_leap_days() {
@@ -330,7 +477,7 @@ mod tests {
         assert_eq!(records[1].memory.body, "the dog is called Max");
         records[1].memory.body = "hello".into();
         let mut order = vec![0, 1, 2, 3, 4, 5];
-        diversify(&mut order, &records, 5);
+        diversify(&mut order, &records, &[1.; 6], 5);
         assert_eq!(order[0], 0);
         assert_eq!(order[1], 2);
         assert_eq!(order[2], 4);
@@ -352,10 +499,14 @@ mod tests {
             keyword: vec![hit(24), hit(23)],
         };
         let mut order: Vec<_> = (0..ids.len()).collect();
-        retain_channel_winners(&mut order, &ids, &lane, 20);
+        retain_channel_winners(&mut order, &ids, &lane, &[1.; 25], 20);
         assert_eq!(&order[..18], &(0..18).collect::<Vec<_>>());
         assert_eq!(&order[18..20], &[24, 23]);
         order.sort_unstable();
+        assert_eq!(order, (0..ids.len()).collect::<Vec<_>>());
+        let mut scores = [1.; 25];
+        scores[23..].fill(-1.);
+        retain_channel_winners(&mut order, &ids, &lane, &scores, 20);
         assert_eq!(order, (0..ids.len()).collect::<Vec<_>>());
     }
 

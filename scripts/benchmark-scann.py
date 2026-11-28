@@ -156,7 +156,8 @@ def local_splitter(binary, model, out, *, slots=None, cache_prompt=True):
     if not 1 <= slots <= 4:
         raise ValueError("MEMORYH_SPLITTER_SLOTS must be 1..4")
     address = f"127.0.0.1:{port}"
-    with (out / "splitter.log").open("w") as log:
+    with (out / "splitter.log").open("a") as log:
+        print(f"\nStarting local splitter at {datetime.now().astimezone().isoformat()}", file=log, flush=True)
         proc = subprocess.Popen(
             [
                 binary,

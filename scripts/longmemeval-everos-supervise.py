@@ -5,7 +5,7 @@ import subprocess
 import sys
 import time
 
-from longmemeval_everos_common import OUT, ROOT, put
+from longmemeval_everos_common import OUT, ROOT, check_local_schedule, put
 
 STAGES = {
     "retrieve": (
@@ -63,6 +63,10 @@ def restartable(tail):
 
 
 def supervise():
+    if (OUT / "supervisor.stop").is_file():
+        return
+    if len(list((OUT / "retrieval").glob("[0-9][0-9][0-9].json"))) < 500:
+        check_local_schedule(OUT)
     attempts = {}
     stages = {}
     children = {}

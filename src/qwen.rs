@@ -320,16 +320,15 @@ impl QwenStore {
         }
         pool.ids.sort_unstable();
         pool.ids.dedup();
-        let neighbor_candidates = pool.ids.len() - original_count;
         let scopes: Vec<_> = pool.lanes[1..rerank_queries]
             .iter()
             .map(|lane| aspect_candidates(&pool.ids, lane, &whole_head, self.models.aspect_limit))
             .collect();
-        drop(heads);
+        let lookup_heads = (plan.intent == QueryIntent::Lookup).then_some(heads);
         drop(base);
         let inventory_index = personal.then_some(snapshot);
-        let records = self.store.recalled_records(&pool.ids)?;
-        let recall = start.elapsed();
+        let mut records = self.store.recalled_records(&pool.ids)?;
+        let mut recall = start.elapsed();
         let candidate_count = records.len();
         let start = Instant::now();
         let focus = plan.personal_category.as_deref().map(|category| {
@@ -378,8 +377,8 @@ impl QwenStore {
             })
             .collect();
         let mut order = evidence::evidence_order(direct, &aspects);
-        evidence::diversify(&mut order, &records, k);
-        evidence::retain_channel_winners(&mut order, &pool.ids, &pool.lanes[0], k);
+        evidence::diversify(&mut order, &records, direct, k);
+        evidence::retain_channel_winners(&mut order, &pool.ids, &pool.lanes[0], direct, k);
         if let (Some(passages), Some(index)) = (&focus, inventory_index) {
             let vectors = pool
                 .ids
@@ -426,6 +425,18 @@ impl QwenStore {
         } else {
             Duration::ZERO
         };
+        let mut bridge_read = Duration::ZERO;
+        if let Some(heads) = lookup_heads {
+            let extra = evidence::lookup_bridges(&mut order, &records, &heads, direct, &aspects, k);
+            if !extra.is_empty() {
+                let read = Instant::now();
+                records.extend(self.store.recalled_records(&extra)?);
+                bridge_read = read.elapsed();
+                recall += bridge_read;
+                pool.ids.extend(extra);
+            }
+        }
+        let total_candidates = records.len();
         let ranked_ids = order
             .iter()
             .map(|&i| std::mem::take(&mut pool.ids[i]))
@@ -441,8 +452,8 @@ impl QwenStore {
             records,
             variants,
             bm25_keywords: plan.keywords,
-            neighbor_candidates,
-            candidate_count,
+            neighbor_candidates: total_candidates - original_count,
+            candidate_count: total_candidates,
             ranked_ids,
             scored_pairs,
             recall_lanes: pool.lanes,
@@ -457,7 +468,7 @@ impl QwenStore {
             encode,
             recall,
             vector: pool.vector_time,
-            rerank: start.elapsed(),
+            rerank: start.elapsed() - bridge_read,
             model_scoring,
         })
     }

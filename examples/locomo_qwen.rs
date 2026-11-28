@@ -1,4 +1,4 @@
-//! Persistent QwenStore for one LoCoMo conversation. The worker sees no QA labels.
+//! Keep inference models resident while serving isolated conversation stores.
 use memoryh::qwen::{QueryContext, QwenModels, QwenStore, RecallOptions, session_date};
 use memoryh::{Memory, Mutation, Options};
 use serde::Deserialize;
@@ -17,6 +17,10 @@ struct Turn {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Ready,
+    Reset {
+        dir: PathBuf,
+    },
     Insert {
         turns: Vec<Turn>,
     },
@@ -29,9 +33,21 @@ enum Request {
     },
 }
 
-fn handle(store: &QwenStore, request: Request) -> Result<Value, Box<dyn Error>> {
+fn handle(
+    store: &mut Option<QwenStore>,
+    models: &QwenModels,
+    request: Request,
+) -> Result<Value, Box<dyn Error>> {
     match request {
+        Request::Ready => Ok(json!({"ready": true})),
+        Request::Reset { dir } => {
+            // A failed reset must never serve data from the previous history.
+            drop(store.take());
+            *store = Some(QwenStore::open(dir, Options::default(), models.clone())?);
+            Ok(json!({"reset": true}))
+        }
         Request::Insert { turns } => {
+            let store = store.as_ref().ok_or("no active store, reset required")?;
             let count = turns.len();
             let mutations: Vec<_> = turns
                 .into_iter()
@@ -53,6 +69,7 @@ fn handle(store: &QwenStore, request: Request) -> Result<Value, Box<dyn Error>> 
             top_k,
             debug_recall,
         } => {
+            let store = store.as_ref().ok_or("no active store, reset required")?;
             let context = QueryContext {
                 question_date: Some(session_date(&date).ok_or("invalid question date")?),
                 ..Default::default()
@@ -141,11 +158,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let models = PathBuf::from(model_dir);
     let models = QwenModels::load(models.join("qwen"), models.join("yuanbao"), runtime, 4)?
         .with_recall_options(recall);
-    let store = QwenStore::open(dir, Options::default(), models)?;
+    let mut store = Some(QwenStore::open(dir, Options::default(), models.clone())?);
     let mut stdout = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let request = serde_json::from_str(&line?)?;
-        let response = handle(&store, request).unwrap_or_else(|e| json!({"error":e.to_string()}));
+        let response =
+            handle(&mut store, &models, request).unwrap_or_else(|e| json!({"error":e.to_string()}));
         writeln!(stdout, "{response}")?;
         stdout.flush()?;
     }

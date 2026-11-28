@@ -14,8 +14,9 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(
-    os.environ.get("MEMORYH_EVEROS_OUT", ROOT / "target/lme-s-everos-optimized")
+    os.environ.get("MEMORYH_EVEROS_OUT", ROOT / "target/lme-s-everos-resident")
 ).expanduser().resolve()
+LOCAL_SCHEDULE = "resident-serial-v1"
 CACHED_INPUTS = ROOT / "target/lme-s-everos-20261128/input"
 UP = OUT / "input/everos"
 DATA = OUT / "input/longmemeval_s.json"
@@ -46,6 +47,18 @@ def put(path, value):
 
 def read(path):
     return json.loads(path.read_text())
+
+
+def check_local_schedule(out):
+    manifest = out / "retrieval-config.json"
+    if manifest.is_file():
+        config = read(manifest)
+        if config.get("local_schedule") != LOCAL_SCHEDULE:
+            raise ValueError(
+                f"{out} uses a different frozen worker/schedule. Resume it with its "
+                f"original runner ({config.get('git_head', 'see retrieval-config.json')}) "
+                "or set MEMORYH_EVEROS_OUT to a new directory for resident retrieval."
+            )
 
 
 def fetch(path, url, expected):

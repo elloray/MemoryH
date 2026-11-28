@@ -34,7 +34,7 @@ target/scann-eval/deps/llama/llama-server \
 1. 写入时，Qwen3-Embedding-0.6B 用模型自带的 tokenizer 直接编码原文。引擎取最后一个有效 token 的隐藏状态，L2 归一化成 1,024 维向量，随原文一起提交。BM25 另外用 Rust 的 Jieba 词典分词，并保留连续的字母数字编号。
 2. Qwen3.5-2B 拆题与整题编码并行。各子问在编码器实例池中并发执行，每次只输入一条，保留单条输入的 INT8 激活范围。拆题同时给出 2–4 个核心词或同义词，补充整题的 BM25 查询。
 3. 各角度在同一快照上分别召回最多 32 条 BM25 结果和 128 条向量结果。整题给合并候选全部打分，子问从自己的两张榜中交替选取最多 40 条，优先补充整题头部以外的证据。逻辑键采用 `会话:轮次` 或 LoCoMo 的 `session_N_cM` 格式的记录会从召回头部补入同一会话的前后各一轮。短轮次的重排文本会附上邻近候选的简短摘录。返回的记录保留原文、来源和版本。
-4. Yuanbao 用最后一个有效 token 的 `yes` 与 `no` logit 差打分，512 token 的预算内保留判断后缀。整题和各子问分别保留头部证据。排序时延后同一会话的重复原文与密集连续轮次。Top 20 最多留两个位置给同时获得另一通道支持的榜首。个性化建议另行检索用户已有的设备、习惯和偏好。[Qwen 模型卡](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) · [Yuanbao 重排模型卡](https://huggingface.co/Yuanbao-Search/Yuanbao-Reranker-0.6B)
+4. Yuanbao 用最后一个有效 token 的 `yes` 与 `no` logit 差打分，512 token 的预算内保留判断后缀。整题和各子问分别保留头部证据。会话多样性只在整题非负分候选之间调整顺序。普通查找题的首条原文若为正分，可按 `n-2`、`n-1`、`n+1` 补入同会话原文，只替换整题和子问都判为负分的尾部名额。较长邻轮的重排输入保留开头和结尾追问。Top 20 最多留两个位置给同时获得另一通道支持的榜首。个性化建议另行检索用户已有的设备、习惯和偏好。[Qwen 模型卡](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) · [Yuanbao 重排模型卡](https://huggingface.co/Yuanbao-Search/Yuanbao-Reranker-0.6B)
 5. 清点题默认检查前 40 条候选。英文个人数量题同时检索单个实例和类别同义词。实例查询只用于召回，其中的 BM25 通道优先查用户原话。多会话排序结合整题重排、两路召回和相关会话的向量相似度。较大的对话库优先抽取明列多个实例的原话，再给不同会话分配位置。重排判为相关的原话不足 8 条时最多抽查 8 条，否则最多 12 条。每个名称和活动日期均核对到自己的原句。分组超时会跳过整组。若输出截断，剩余预算足够一次完整的单块请求时才拆开重试。长篇 assistant 列表只检查首块。有明确活动日期的条目先按日期筛选，每次最多比较四个已有条目。清点总预算默认 30 秒，个人原句的紧凑抽取和单块请求上限均为 12 秒，通用短句合批上限为 24 秒。已核实的实例优先覆盖 `min(k, 清点窗口)` 个位置。
 
 ```rust
@@ -265,25 +265,25 @@ python3 scripts/longmemeval-progress.py --out target/lme-qwen-main --port 8765
 
 ### LongMemEval-S 与 EverOS 对照
 
-本轮使用 EverOS 固定版本指定的原版 500 题，每题独立建库，保留双方发言及会话日期。MemoryH 取 128 条向量候选和 32 条关键词候选，在不超过 19,999 条向量时精确检索，Yuanbao 重排后返回最多 20 条发言。Apple Silicon 上一题建库可与上一题重排并行，云端同时作答或判分。
+本轮使用 EverOS 固定版本指定的原版 500 题，每题独立建库，保留双方发言及会话日期。MemoryH 取 128 条向量候选和 32 条关键词候选，在不超过 19,999 条向量时精确检索，Yuanbao 重排后返回最多 20 条发言。本地使用一个常驻原生进程，共享编码器池和 Metal 重排模型。每题切换到独立空库，写完后检索，保存结果后才开始下一题。云端作答与判分可以同时进行。
 
 作答模型为 GPT-5.6 Terra（`xhigh`，API 默认温度 1），裁判为 GPT-4o-mini（温度 0，单次判分）。EverOS 的 94.0% 使用 Gemini 3.6 Flash（温度 0）读取最多 20 个 episode。照用上游提示词时，说话人别名中包含题号，30 道不可作答题的题号含 `_abs`。检索阶段只接收日期、发言和问题。[EverOS 配置](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/configs/longmemeval.toml)
 
 通过本机文件 `~/.config/memoryh/longmemeval-api-key` 提供可调用两个模型的 OpenAI API 密钥。准备好 Metal 重排模型后，分别启动评测和进度页。
 
 ```sh
-export MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-optimized"
+export MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-resident"
 uv run scripts/prepare-yuanbao-mps.py target/yuanbao-mps
 python3 scripts/longmemeval-everos-retrieve.py --prepare-only
 python3 scripts/longmemeval-everos-supervise.py
 ```
 
 ```sh
-export MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-optimized"
+export MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-resident"
 python3 scripts/longmemeval-progress.py --out target/lme-qwen-main --port 8766
 ```
 
-[本机实时进度](http://127.0.0.1:8766/everos) 显示正在处理的题目、已判样本量、清点降级次数和官宣参照。评测与进度页的默认目录均为 `target/lme-s-everos-optimized/`。`--prepare-only` 校验输入并冻结检索程序和参数，同时记录模型与本机推理库的 SHA-256。正式评测复用该二进制并检查这些指纹。查看历史 r2 可在进度页启动命令后加 `--everos-out target/lme-s-everos-20261128-r2`。首次运行会校验并复用已有的原始数据与上游评测代码。每批导入 128 条，拆题模型开启 4 个槽位和提示词缓存。清点阶段达到预算时保留已核实的原话。收齐 500 道判分后生成 `report.md`。
+[本机实时进度](http://127.0.0.1:8766/everos) 显示正在处理的题目、已判样本量、清点降级次数和官宣参照。评测与进度页的默认目录均为 `target/lme-s-everos-resident/`。`--prepare-only` 校验输入并冻结检索程序和参数，同时记录模型与本机推理库的 SHA-256。正式评测复用该二进制并检查这些指纹。模型启动耗时单独记录，逐题建库计时从切换库开始。旧的逐题启动版本可用其冻结配置中记录的代码版本续跑。查看历史 r2 可在进度页启动命令后加 `--everos-out target/lme-s-everos-20261128-r2`。首次运行会校验并复用已有的原始数据与上游评测代码。每批导入 128 条，拆题模型开启 4 个槽位和提示词缓存。清点阶段达到预算时保留已核实的原话。收齐 500 道判分后生成 `report.md`。
 
 ## 实验方法
 
