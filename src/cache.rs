@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 
 use lru::LruCache;
 
-use crate::log::{Location, Log};
+use crate::log::{Location, LogReader};
 use crate::{Record, Result};
 
 pub(crate) const BLOCK_SIZE: usize = 4096;
@@ -41,6 +41,10 @@ impl Cache {
             budget,
             stats: CacheStats::default(),
         }
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.contents.contains(id)
     }
 
     pub(crate) fn get(&mut self, id: &str) -> Option<Record> {
@@ -111,7 +115,7 @@ impl BlockCache {
 
     pub(crate) fn read(
         &mut self,
-        log: &Log,
+        log: &mut LogReader,
         location: Location,
         len: usize,
     ) -> Result<(Vec<u8>, u64)> {

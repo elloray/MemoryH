@@ -1,5 +1,9 @@
+use lru::LruCache;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroUsize;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -7,7 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::format::{FRAME_HEADER_SIZE, SEGMENT_HEADER, frame_header, frame_info};
 use crate::{Error, Result};
 
-#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub(crate) struct Location {
     pub(crate) segment: u64,
     pub(crate) offset: u64,
@@ -19,12 +23,21 @@ pub(crate) struct Log {
     segment: u64,
     length: u64,
     target_bytes: u64,
-    uncached_reads: bool,
     dirty: bool,
     pub(crate) data_syncs: u64,
     #[cfg(test)]
     pub(crate) fail_next_sync: bool,
-    _lock: File,
+    _lock: DirectoryLock,
+}
+
+struct DirectoryLock(File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain this open file description until exec.
+        // Releasing our lock explicitly makes a subsequent open deterministic.
+        let _ = self.0.unlock();
+    }
 }
 
 impl Log {
@@ -57,6 +70,7 @@ impl Log {
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
 
+        let lock = DirectoryLock(lock);
         let segments = list_segments(&directory)?;
         let mut active = None;
         for (index, segment) in segments.iter().copied().enumerate() {
@@ -88,7 +102,6 @@ impl Log {
             segment,
             length,
             target_bytes,
-            uncached_reads: false,
             dirty: false,
             data_syncs: 0,
             #[cfg(test)]
@@ -143,33 +156,65 @@ impl Log {
         Ok(())
     }
 
-    pub(crate) fn read(&self, location: Location, len: usize) -> Result<Vec<u8>> {
-        let mut file = self.open_at(location)?;
-        let mut data = vec![0; len];
-        file.read_exact(&mut data)?;
-        Ok(data)
-    }
-
-    pub(crate) fn read_block(&self, location: Location, len: usize) -> Result<Vec<u8>> {
-        let mut file = self.open_at(location)?;
-        let segment_end = if location.segment == self.segment {
-            self.length
-        } else {
-            file.metadata()?.len()
-        };
-        let available = segment_end.saturating_sub(location.offset);
-        let mut data = vec![0; available.min(len as u64) as usize];
-        file.read_exact(&mut data)?;
-        Ok(data)
-    }
-
-    fn open_at(&self, location: Location) -> Result<File> {
-        let mut file = File::open(segment_path(&self.directory, location.segment))?;
-        if self.uncached_reads {
-            disable_read_cache(&file)?;
+    pub(crate) fn reader(&self) -> LogReader {
+        LogReader {
+            directory: self.directory.clone(),
+            uncached_reads: false,
+            segments: LruCache::new(NonZeroUsize::new(16).unwrap()),
         }
+    }
+}
+
+pub(crate) struct LogReader {
+    directory: PathBuf,
+    uncached_reads: bool,
+    segments: LruCache<u64, File>,
+}
+
+impl LogReader {
+    fn segment(&mut self, number: u64) -> io::Result<&mut File> {
+        self.segments.try_get_or_insert_mut(number, || {
+            let file = File::open(segment_path(&self.directory, number))?;
+            if self.uncached_reads {
+                disable_read_cache(&file)?;
+            }
+            Ok(file)
+        })
+    }
+
+    pub(crate) fn read(&mut self, location: Location, len: usize) -> Result<Vec<u8>> {
+        let file = self.segment(location.segment)?;
+        let mut data = vec![0; len];
+        #[cfg(unix)]
+        file.read_exact_at(&mut data, location.offset)?;
+        #[cfg(not(unix))]
+        {
+            file.seek(SeekFrom::Start(location.offset))?;
+            file.read_exact(&mut data)?;
+        }
+        Ok(data)
+    }
+
+    pub(crate) fn read_block(&mut self, location: Location, len: usize) -> Result<Vec<u8>> {
+        let file = self.segment(location.segment)?;
+        let mut data = vec![0; len];
+        let mut read = 0;
+        #[cfg(not(unix))]
         file.seek(SeekFrom::Start(location.offset))?;
-        Ok(file)
+        while read < len {
+            #[cfg(unix)]
+            let next = file.read_at(&mut data[read..], location.offset + read as u64);
+            #[cfg(not(unix))]
+            let next = file.read(&mut data[read..]);
+            match next {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        data.truncate(read);
+        Ok(data)
     }
 
     pub(crate) fn set_uncached_reads(&mut self, enabled: bool) -> io::Result<()> {
@@ -179,7 +224,10 @@ impl Log {
                 "uncached reads require macOS",
             ));
         }
-        self.uncached_reads = enabled;
+        if self.uncached_reads != enabled {
+            self.segments.clear();
+            self.uncached_reads = enabled;
+        }
         Ok(())
     }
 }
@@ -329,4 +377,24 @@ fn replay_segment(
 
 fn at_batch(error: Error, segment: u64, offset: u64) -> Error {
     Error::Corrupt(format!("segment {segment} at byte {offset}: {error}"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use crate::{Error, Options, Store};
+
+    #[test]
+    fn dropping_store_releases_lock_with_a_duplicated_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || Store::open(directory.path(), Options::default());
+        let store = open().unwrap();
+        let duplicate = store.log._lock.0.try_clone().unwrap();
+        assert!(matches!(open(), Err(Error::Locked)));
+        drop(store);
+        let reopened = open().unwrap();
+        drop(duplicate);
+        assert!(matches!(open(), Err(Error::Locked)));
+        drop(reopened);
+        assert!(open().is_ok());
+    }
 }

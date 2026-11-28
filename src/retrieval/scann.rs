@@ -1,18 +1,26 @@
 //! Immutable ScaNN searcher owned by one generation of the Rust index.
-use std::collections::BTreeMap;
+mod background;
+pub(crate) use background::{ScannBase, VectorIndex};
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use super::Document;
 use crate::{Error, Result};
 use libloading::Library;
 
 type Build =
     unsafe extern "C" fn(*const f32, u32, u32, u32, u32, u32, *mut c_char, usize) -> *mut c_void;
-type Search =
-    unsafe extern "C" fn(*const c_void, *const f32, u32, i32, *mut u32, *mut c_char, usize) -> i32;
+type Search = unsafe extern "C" fn(
+    *const c_void,
+    *const f32,
+    u32,
+    i32,
+    *mut u32,
+    *mut f32,
+    *mut c_char,
+    usize,
+) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 
 /// Each query variant independently retrieves up to these limits before ID deduplication.
@@ -29,9 +37,9 @@ pub struct RecallOptions {
 impl Default for RecallOptions {
     fn default() -> Self {
         Self {
-            vector_limit: 32,
+            vector_limit: 128,
             keyword_limit: 32,
-            exact_threshold: 64,
+            exact_threshold: 19_999,
             partitions_to_search: None,
         }
     }
@@ -72,7 +80,11 @@ impl ScannLibrary {
             Ok(Arc::new(Self {
                 options,
                 build: *lib.get(b"memoryh_scann_build_v2").map_err(scann_error)?,
-                search: *lib.get(b"memoryh_scann_search_v1").map_err(scann_error)?,
+                search: *lib.get(b"memoryh_scann_search_v2").map_err(|err| {
+                    scann_error(format!(
+                        "rebuild the score-returning bridge with scripts/build-scann.sh ({err})"
+                    ))
+                })?,
                 destroy: *lib.get(b"memoryh_scann_drop_v1").map_err(scann_error)?,
                 _library: lib,
             }))
@@ -97,21 +109,19 @@ unsafe impl Send for ScannVectors {}
 unsafe impl Sync for ScannVectors {}
 
 impl ScannVectors {
-    pub(super) fn build(
+    pub(super) fn build<'a>(
         library: &Arc<ScannLibrary>,
-        docs: &BTreeMap<String, Arc<Document>>,
+        docs: impl IntoIterator<Item = (&'a String, &'a [f32])>,
         dim: usize,
     ) -> Result<Option<Self>> {
         let mut ids = Vec::new();
         let mut rows = Vec::new();
-        for (id, doc) in docs {
-            if let Some(v) = &doc.embedding {
-                if v.len() != dim || dim == 0 {
-                    return Err(scann_error("inconsistent document vector dimensions"));
-                }
-                ids.push(id.clone());
-                rows.extend_from_slice(v);
+        for (id, v) in docs {
+            if v.len() != dim || dim == 0 {
+                return Err(scann_error("inconsistent document vector dimensions"));
             }
+            ids.push(id.clone());
+            rows.extend_from_slice(v);
         }
         if ids.is_empty() {
             return Ok(None);
@@ -143,7 +153,7 @@ impl ScannVectors {
         }))
     }
 
-    pub(super) fn search(&self, vector: &[f32], limit: usize) -> Result<Vec<String>> {
+    pub(super) fn search(&self, vector: &[f32], limit: usize) -> Result<Vec<(&String, f64)>> {
         if vector.len() != self.dim as usize {
             return Err(scann_error("query dimension mismatch"));
         }
@@ -152,6 +162,7 @@ impl ScannVectors {
             return Ok(Vec::new());
         }
         let mut rows = vec![0; k as usize];
+        let mut scores = vec![0_f32; k as usize];
         let mut error = [0; 512];
         let n = unsafe {
             (self.lib.search)(
@@ -160,6 +171,7 @@ impl ScannVectors {
                 self.dim,
                 k,
                 rows.as_mut_ptr(),
+                scores.as_mut_ptr(),
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -171,10 +183,12 @@ impl ScannVectors {
         }
         rows[..n as usize]
             .iter()
-            .map(|&i| {
+            .zip(scores)
+            .map(|(&i, score)| {
                 self.ids
                     .get(i as usize)
-                    .cloned()
+                    .filter(|_| score.is_finite())
+                    .map(|id| (id, f64::from(score)))
                     .ok_or_else(|| scann_error("invalid result row"))
             })
             .collect()

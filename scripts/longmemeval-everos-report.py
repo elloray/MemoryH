@@ -25,6 +25,8 @@ def main():
     counts, right = Counter(), Counter()
     recall_hits, recall_n, abs_hits, abs_n = 0, 0, 0, 0
     failed_searches = 0
+    skipped_chunks = 0
+    inventory_fallbacks = 0
     latencies, ingestion, tokens = [], [], []
     for unit in units:
         i = unit["index"]
@@ -46,6 +48,9 @@ def main():
         ) or jud["label"] not in ("CORRECT", "WRONG"):
             raise ValueError(f"Invalid answer/judge {i}")
         good = jud["label"] == "CORRECT"
+        profile = ret.get("profile", {})
+        skipped_chunks += profile.get("inventory_skipped_chunks", 0)
+        inventory_fallbacks += bool(profile.get("inventory_fallback"))
         if ret.get("search_error"):
             if (
                 good
@@ -101,10 +106,11 @@ def main():
         "",
         f"其中拒答题 {abs_hits}/{abs_n}。可作答且标有证据的题目中，Top 20 原始发言覆盖全部标注会话的题数为 {recall_hits}/{recall_n}。此项按会话 ID 核对。",
         f"检索模型在固定预算内未完成输出的有 {failed_searches} 题，依 EverOS 规则计入 500 题并判错。",
+        f"清点抽取共跳过 {skipped_chunks} 个截断块，{inventory_fallbacks} 题退回 Yuanbao 排序后按正常流程作答与判分。",
         "",
         "## 测评配置",
         "",
-        "使用原版 LongMemEval-S 的 500 份隔离历史，包含双方发言和原始会话日期。MemoryH 使用 Qwen3.5-2B 拆问、Qwen3-Embedding-0.6B、ScaNN 128 条向量候选、BM25 32 条关键词候选和 Yuanbao-0.6B MPS 重排，最多返回 20 条原始发言。EverOS 使用多轮检索，最多返回 20 个归纳后的 episode。",
+        "使用原版 LongMemEval-S 的 500 份隔离历史，包含双方发言和原始会话日期。MemoryH 使用 Qwen3.5-2B 拆问、Qwen3-Embedding-0.6B 编码，召回最多 128 条向量候选和 32 条 BM25 候选，经过 Yuanbao-0.6B MPS 重排后最多返回 20 条原始发言。EverOS 使用多轮检索，最多返回 20 个归纳后的 episode。",
         "",
         f"双方使用 EverOS 的 precise 作答提示、hybrid 判分规则、温度 0 的 GPT-4o-mini 单次判分。MemoryH 作答温度采用 Terra API 默认值 1，EverOS 的 Gemini 作答温度为 0。两侧作答上限均设置为 32,768 token，Terra 上限包含推理 token。MemoryH 的提取器只向裁判传递最终答案。 [EverOS 配置]({cfg})",
         "",

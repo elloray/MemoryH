@@ -8,11 +8,16 @@ import os
 import shutil
 import sys
 import tempfile
+from functools import cache
 from pathlib import Path
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "target/lme-s-everos-20261128"
+OUT = Path(
+    os.environ.get("MEMORYH_EVEROS_OUT", ROOT / "target/lme-s-everos-resident")
+).expanduser().resolve()
+LOCAL_SCHEDULE = "resident-serial-v1"
+CACHED_INPUTS = ROOT / "target/lme-s-everos-20261128/input"
 UP = OUT / "input/everos"
 DATA = OUT / "input/longmemeval_s.json"
 DATA_REV = "2ec2a557f339b6c0369619b1ed5793734cc87533"
@@ -44,16 +49,30 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def check_local_schedule(out):
+    manifest = out / "retrieval-config.json"
+    if manifest.is_file():
+        config = read(manifest)
+        if config.get("local_schedule") != LOCAL_SCHEDULE:
+            raise ValueError(
+                f"{out} uses a different frozen worker/schedule. Resume it with its "
+                f"original runner ({config.get('git_head', 'see retrieval-config.json')}) "
+                "or set MEMORYH_EVEROS_OUT to a new directory for resident retrieval."
+            )
+
+
 def fetch(path, url, expected):
     if path.exists():
         if digest(path) != expected:
             raise ValueError(f"unexpected content in {path}")
         return
     path.parent.mkdir(parents=True, exist_ok=True)
+    cached = CACHED_INPUTS / path.relative_to(OUT / "input")
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         temp = Path(tmp.name)
         try:
-            with urlopen(url, timeout=120) as src:
+            with (cached.open("rb") if cached.is_file() and digest(cached) == expected
+                  else urlopen(url, timeout=120)) as src:
                 shutil.copyfileobj(src, tmp)
             tmp.flush()
             if digest(temp) != expected:
@@ -63,6 +82,7 @@ def fetch(path, url, expected):
             temp.unlink(missing_ok=True)
 
 
+@cache
 def load_adapter():
     OUT.mkdir(parents=True, exist_ok=True)
     with (OUT / "inputs.lock").open("a") as lock:

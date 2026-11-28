@@ -1,0 +1,614 @@
+use super::*;
+use crate::qwen::{InventoryOptions, InventorySelection, QueryContext};
+use crate::{Memory, Record};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::mpsc;
+use std::thread;
+
+fn select_inventory(
+    splitter: &Splitter,
+    asked: &str,
+    context: &QueryContext,
+    records: &[Record],
+    order: &mut Vec<usize>,
+    k: usize,
+    options: InventoryOptions,
+) -> InventorySelection {
+    let window = options.select(order, k, |_| true);
+    crate::qwen::select_inventory(splitter, asked, context, records, order, window, None)
+}
+
+// Exercise the production chat request and JSON decoding on a loopback socket.
+fn with_model(reply: impl Fn(&Value) -> Value + Send, test: impl FnOnce(Splitter)) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let splitter = Splitter::new(listener.local_addr().unwrap()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    thread::scope(|scope| {
+        let (done, stop) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            while stop.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(client) => client,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut input = BufReader::new(&stream);
+                let mut len = None;
+                for header in input.by_ref().lines() {
+                    let header = header.unwrap();
+                    if header.is_empty() { break; }
+                    if let Some((key, value)) = header.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length") {
+                        len = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut body = vec![0; len.expect("JSON request length")];
+                input.read_exact(&mut body).unwrap();
+                let response = reply(&serde_json::from_slice(&body).unwrap()).to_string();
+                if let Err(e) = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()) {
+                    assert!(matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset));
+                }
+            }
+        });
+        test(splitter);
+        drop(done);
+    });
+}
+
+fn completion(reason: &str, content: &str) -> Value {
+    json!({"choices":[{"finish_reason":reason,"message":{"content":content}}]})
+}
+
+fn answer(value: Value) -> Value {
+    completion("stop", &value.to_string())
+}
+
+fn fact(word: &str) -> Value {
+    json!({"source":0, "items":[word], "status":"confirmed", "event_day":""})
+}
+
+fn record(id: &str, body: String) -> Record {
+    Record {
+        memory: Memory {
+            id: id.into(),
+            key: id.into(),
+            body,
+            source: String::new(),
+        },
+        revision: 1,
+        supersedes: None,
+    }
+}
+
+fn input(request: &Value) -> Value {
+    serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn aliases_for_a_single_count_create_only_a_recall_probe() {
+    let query = "How many different libraries have I joined?";
+    with_model(
+        |request| {
+            assert_eq!(request["messages"][0]["content"], PERSONAL_INVENTORY_PLAN);
+            assert_eq!(input(request)["category"], "library");
+            answer(json!({"keywords":["library","reading room"],
+            "subquestions":["Which reading rooms did I visit?", "What library should I join?"]}))
+        },
+        |splitter| {
+            let plan = splitter.plan(query).unwrap();
+            assert_eq!(plan.variants, [query]);
+            assert_eq!(plan.personal_category.as_deref(), Some("library"));
+            assert!(plan.inventory_probe.unwrap().contains("reading room"));
+        },
+    );
+}
+
+#[test]
+fn truncation_drops_only_the_affected_chunk_and_scope_is_checked_during_extraction() {
+    with_model(
+        |request| {
+            let instruction = request["messages"][0]["content"].as_str().unwrap();
+            if instruction == INSTRUCTION {
+                return answer(
+                    json!({"intent":"inventory", "subquestions":[], "keywords":["lamp","furniture"]}),
+                );
+            }
+            if instruction == MATCH_INSTRUCTION {
+                return answer(json!({"match":0}));
+            }
+            assert_eq!(instruction, FACT_INSTRUCTION);
+            let payload = input(request);
+            let text = payload["passages"][0]["text"]
+                .as_str()
+                .unwrap()
+                .trim_end_matches('.')
+                .trim_end();
+            match text {
+                "length" => completion("length", "{}"),
+                "json" => completion("stop", r#"{"facts":["#),
+                "stool and rack" => answer(json!({"facts":[fact("stool"),fact("rack")]})),
+                word => answer(json!({"facts":[fact(word)]})),
+            }
+        },
+        |splitter| {
+            let plan = splitter.plan("How many?").unwrap();
+            assert_eq!(plan.intent, QueryIntent::Inventory);
+            assert_eq!(plan.keywords, ["lamp", "furniture"]);
+            let body = ["lamp", "length", "json", "stool and rack", "shelf"]
+                .into_iter()
+                .map(|word| format!("{word:<width$}.", width = CHUNK_BYTES - 1))
+                .collect();
+            let selected = select_inventory(
+                &splitter,
+                "How many?",
+                &QueryContext::default(),
+                &[record("r", body)],
+                &mut vec![0],
+                20,
+                InventoryOptions {
+                    window: 20,
+                    budget: Duration::from_secs(5),
+                },
+            );
+            assert_eq!(selected.skipped_chunks, 2);
+            assert_eq!(
+                selected.facts["r"]
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["lamp", "rack", "shelf", "stool"]
+            );
+        },
+    );
+}
+
+#[test]
+fn compact_personal_extraction_requires_each_label_and_day_in_its_own_source() {
+    with_model(
+        |request| {
+            assert_eq!(request["messages"][0]["content"], PERSONAL_FACT_INSTRUCTION);
+            answer(
+                json!({"0":[["reading circle","yesterday"], ["music club","yesterday"]],
+                      "1":[["music club","tomorrow"]]}),
+            )
+        },
+        |splitter| {
+            let day = session_date("2024-06-10");
+            let sources = [
+                "I joined the reading circle yesterday.",
+                "I joined the music club last week.",
+            ]
+            .map(|text| InventoryChunk {
+                text,
+                header: String::new(),
+                day,
+            });
+            let groups = splitter
+                .extract_group(
+                    "Which groups have I joined?",
+                    &sources,
+                    Instant::now() + Duration::from_secs(5),
+                    true,
+                )
+                .unwrap();
+            let [
+                ExtractedChunk::Verified(first),
+                ExtractedChunk::Verified(second),
+            ] = &groups[..]
+            else {
+                panic!("expected two verified sources");
+            };
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].label, "reading circle");
+            assert_eq!(first[0].event_day, session_date("2024-06-09"));
+            assert_eq!(second[0].label, "music club");
+            assert_eq!(second[0].event_day, None);
+        },
+    );
+}
+
+#[test]
+fn one_sentence_keeps_distinct_named_items_with_a_shared_noun() {
+    let body = "I own a red tent and a two-room tent.";
+    with_model(
+        |request| {
+            assert_eq!(request["messages"][0]["content"], FACT_INSTRUCTION);
+            answer(
+                json!({"facts":[{"source":0,"items":["red tent","two-room tent","imaginary tent"],"status":"confirmed","event_day":""}]}),
+            )
+        },
+        |splitter| {
+            let selected = select_inventory(
+                &splitter,
+                "Which tents do I own?",
+                &QueryContext::default(),
+                &[record("r", body.into())],
+                &mut vec![0],
+                5,
+                InventoryOptions {
+                    window: 5,
+                    budget: Duration::from_secs(5),
+                },
+            );
+            assert_eq!(
+                selected.facts["r"]
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["red tent", "two-room tent"]
+            );
+        },
+    );
+}
+
+#[test]
+fn chunk_timeout_keeps_grounded_evidence_and_total_budget_stops_later_requests() {
+    for limited in [true, false] {
+        with_model(
+            |request| {
+                let payload = input(request);
+                let text = payload["passages"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .trim_end_matches('.')
+                    .trim_end();
+                if text == "slow" {
+                    thread::sleep(Duration::from_millis(180));
+                }
+                answer(json!({"facts":[fact(text)]}))
+            },
+            |mut splitter| {
+                splitter.chunk_timeout = Duration::from_millis(130);
+                let body = ["lamp", "slow", "shelf"]
+                    .into_iter()
+                    .map(|word| format!("{word:<width$}.", width = CHUNK_BYTES - 1))
+                    .collect();
+                let start = Instant::now();
+                let selected = select_inventory(
+                    &splitter,
+                    "How many?",
+                    &QueryContext::default(),
+                    &[record("r", body)],
+                    &mut vec![0],
+                    20,
+                    InventoryOptions {
+                        window: 20,
+                        budget: if limited {
+                            Duration::from_millis(110)
+                        } else {
+                            Duration::from_secs(3)
+                        },
+                    },
+                );
+                assert!(start.elapsed() < Duration::from_secs(1));
+                assert_eq!(selected.skipped_chunks, 1);
+                assert_eq!(selected.budget_exhausted, limited);
+                assert!(selected.fallback.is_none());
+                assert!(selected.facts["r"].contains("lamp"));
+                assert_eq!(selected.facts["r"].contains("shelf"), !limited);
+            },
+        );
+    }
+}
+
+#[test]
+fn short_sentence_groups_ground_each_mention_against_its_own_source_and_recover_individually() {
+    for truncated in [false, true] {
+        with_model(
+            |request| match request["messages"][0]["content"].as_str().unwrap() {
+                SHORT_FACT_INSTRUCTION if truncated => completion("length", ""),
+                SHORT_FACT_INSTRUCTION => answer(json!({"facts":[
+                    {"source":0,"mention":"lamp","status":"confirmed","event_day":""},
+                    {"source":1,"mention":"lamp","status":"confirmed","event_day":""},
+                    {"source":1,"mention":"chair","status":"confirmed","event_day":""}
+                ]})),
+                FACT_INSTRUCTION if truncated => {
+                    let payload = input(request);
+                    let text = payload["passages"][0]["text"].as_str().unwrap();
+                    if text.contains("lamp") {
+                        completion("length", "")
+                    } else {
+                        answer(json!({"facts":[fact("chair")]}))
+                    }
+                }
+                other => panic!("unexpected request {other}"),
+            },
+            |mut splitter| {
+                splitter.chunk_timeout = Duration::from_millis(300);
+                let records = [
+                    record("a", "I have a lamp.".into()),
+                    record("b", "I have a chair.".into()),
+                ];
+                let selected = select_inventory(
+                    &splitter,
+                    "What do I own?",
+                    &QueryContext::default(),
+                    &records,
+                    &mut vec![0, 1],
+                    2,
+                    InventoryOptions {
+                        window: 2,
+                        budget: Duration::from_secs(3),
+                    },
+                );
+                assert_eq!(selected.skipped_chunks, usize::from(truncated));
+                assert_eq!(selected.facts["a"].contains("lamp"), !truncated);
+                assert_eq!(
+                    selected.facts["b"]
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    ["chair"]
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn slow_or_budget_limited_groups_skip_four_originals_without_fanning_out() {
+    for timeout in [false, true] {
+        let groups = std::sync::atomic::AtomicUsize::new(0);
+        with_model(
+            |request| {
+                if request["messages"][0]["content"] == SHORT_FACT_INSTRUCTION {
+                    groups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if timeout {
+                        thread::sleep(Duration::from_millis(350));
+                    }
+                    return completion("length", "");
+                }
+                let payload = input(request);
+                assert_eq!(payload["passages"][0]["text"], "I own a radio.");
+                answer(json!({"facts":[fact("radio")]}))
+            },
+            |mut splitter| {
+                splitter.chunk_timeout = if timeout {
+                    Duration::from_millis(150)
+                } else {
+                    Duration::from_secs(8)
+                };
+                let records = ["rug", "cup", "pen", "chair", "radio"]
+                    .map(|name| record(name, format!("I own a {name}.")));
+                let selected = select_inventory(
+                    &splitter,
+                    "What do I own?",
+                    &QueryContext::default(),
+                    &records,
+                    &mut vec![0, 1, 2, 3, 4],
+                    5,
+                    InventoryOptions {
+                        window: 5,
+                        budget: Duration::from_secs(5),
+                    },
+                );
+                assert_eq!(selected.skipped_chunks, 4);
+                assert!(selected.facts["radio"].contains("radio"));
+                assert!(!selected.budget_exhausted);
+            },
+        );
+        assert_eq!(groups.into_inner(), 1);
+    }
+}
+
+#[test]
+fn batched_identity_decisions_use_only_earlier_candidates_and_keep_partial_evidence() {
+    for truncated in [false, true] {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        with_model(
+            |request| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let payload = input(request);
+                assert_eq!(payload["compare"].as_array().unwrap().len(), 2);
+                if truncated {
+                    completion("length", "")
+                } else {
+                    answer(json!({"2":1, "3":2}))
+                }
+            },
+            |splitter| {
+                let facts = [
+                    ("city pass", "I renewed my city pass."),
+                    ("city pass", "I used my city pass."),
+                    ("city pass", "I found my city pass."),
+                    ("kayak", "I bought a kayak."),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, quote))| (i, InventoryFact::new(name, quote, "", None)))
+                .collect::<Vec<_>>();
+                let ids = splitter
+                    .identify_batch(
+                        "What do I own?",
+                        &facts,
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .unwrap();
+                assert_eq!(ids[0].as_deref(), Some("city pass"));
+                assert_eq!(ids[1].as_deref(), (!truncated).then_some("city pass"));
+                assert_eq!(ids[2], ids[1]);
+                assert_eq!(ids[3].as_deref(), Some("kayak"));
+            },
+        );
+        assert_eq!(calls.into_inner(), 1);
+    }
+}
+
+#[test]
+fn failed_extraction_or_identity_merge_preserves_the_entire_reranker_order() {
+    for (failing_stage, all_truncated) in [
+        (FACT_INSTRUCTION, false),
+        (MATCH_INSTRUCTION, false),
+        (FACT_INSTRUCTION, true),
+    ] {
+        with_model(
+            |request| {
+                let instruction = request["messages"][0]["content"].as_str().unwrap();
+                if instruction == failing_stage {
+                    return if all_truncated || instruction == MATCH_INSTRUCTION {
+                        completion("length", "")
+                    } else {
+                        answer(json!({"facts":"malformed output"}))
+                    };
+                }
+                assert_eq!(instruction, FACT_INSTRUCTION);
+                let payload = input(request);
+                let text = payload["passages"][0]["text"].as_str().unwrap();
+                answer(json!({"facts":[fact(text)]}))
+            },
+            |splitter| {
+                let records = ["oak table", "pine table", "dining table"]
+                    .map(|name| record(name, name.into()));
+                let mut order = vec![2, 0, 1];
+                let diagnostics = select_inventory(
+                    &splitter,
+                    "How many?",
+                    &QueryContext::default(),
+                    &records,
+                    &mut order,
+                    3,
+                    InventoryOptions {
+                        window: 3,
+                        budget: Duration::from_secs(5),
+                    },
+                );
+                assert_eq!(order, [2, 0, 1]);
+                assert!(diagnostics.facts.is_empty());
+                assert!(diagnostics.fallback.is_some());
+                assert_eq!(
+                    diagnostics.skipped_chunks,
+                    if all_truncated { 3 } else { 0 }
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn long_assistant_lists_yield_to_user_turns_and_only_consume_one_chunk() {
+    let seen = std::sync::Mutex::new(Vec::new());
+    with_model(
+        |request| {
+            assert_eq!(request["messages"][0]["content"], FACT_INSTRUCTION);
+            seen.lock().unwrap().push(
+                input(request)["passages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["text"].as_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            answer(json!({"facts":[]}))
+        },
+        |splitter| {
+            let list = "assistant: Suggestions\n".to_owned()
+                + &(1..100)
+                    .map(|i| format!("{i}. A long recommendation about item number {i}.\n"))
+                    .collect::<String>();
+            let mut records = vec![record("list", list)];
+            records
+                .extend((0..4).map(|i| record(&format!("u{i}"), format!("user: observation {i}"))));
+            let mut order: Vec<_> = (0..records.len()).collect();
+            let selected = select_inventory(
+                &splitter,
+                "What do I own?",
+                &QueryContext::default(),
+                &records,
+                &mut order,
+                5,
+                InventoryOptions {
+                    window: 5,
+                    budget: Duration::from_secs(3),
+                },
+            );
+            assert!(selected.fallback.is_none());
+        },
+    );
+    let requests = seen.into_inner().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[..4].iter().all(|s| s.starts_with("user:")));
+    assert!(requests[4].starts_with("assistant:"));
+    assert!(requests[4].len() <= CHUNK_BYTES);
+}
+
+#[test]
+fn explicit_inventory_k_covers_more_than_five_verified_originals() {
+    with_model(
+        |request| {
+            assert_eq!(request["messages"][0]["content"], FACT_INSTRUCTION);
+            let payload = input(request);
+            let text = payload["passages"][0]["text"].as_str().unwrap();
+            answer(json!({"facts":[fact(text)]}))
+        },
+        |splitter| {
+            let records: Vec<_> = [
+                "shelf", "rug", "lamp", "chair", "bench", "shelf", "stool", "desk",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, word)| record(&i.to_string(), word.to_string()))
+            .collect();
+            let mut order: Vec<_> = (0..records.len()).collect();
+            let diagnostics = select_inventory(
+                &splitter,
+                "What furniture?",
+                &QueryContext::default(),
+                &records,
+                &mut order,
+                20,
+                InventoryOptions {
+                    window: 20,
+                    budget: Duration::from_secs(5),
+                },
+            );
+            assert!(diagnostics.fallback.is_none());
+            assert_eq!(order, [0, 1, 2, 3, 4, 6, 7, 5]);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the local Qwen3.5-2B llama-server at MEMORYH_SPLITTER_ADDR"]
+fn local_model_extracts_grounded_inventory_evidence_with_new_limits() {
+    let splitter = Splitter::from_env().unwrap();
+    let query = "How many different pieces of furniture have I already bought?";
+    let text = "I bought an oak dining table and a reading chair yesterday.";
+    let result = splitter
+        .extract_chunk(
+            query,
+            text,
+            "",
+            None,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .map_err(Error::from)
+        .unwrap();
+    for item in ["table", "chair"] {
+        assert!(
+            result
+                .iter()
+                .any(|fact| text.contains(&fact.quote) && fact.label.contains(item))
+        );
+    }
+    assert!(result.len() >= 2);
+
+    let pending = splitter
+        .extract_chunk(
+            "Which clothes do I still need to collect?",
+            "I still need to collect my linen shirt. I already collected my jeans yesterday.",
+            "",
+            None,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .map_err(Error::from)
+        .unwrap();
+    assert!(pending.iter().any(|fact| fact.label.contains("shirt")));
+    assert!(!pending.iter().any(|fact| fact.label.contains("jeans")));
+}

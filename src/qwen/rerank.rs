@@ -46,13 +46,12 @@ impl CrossEncoder {
         })
     }
 
-    pub(super) fn score(&mut self, query: &str, documents: &[String]) -> Result<Vec<f32>> {
-        let mut scores = Vec::with_capacity(documents.len());
-        for batch in documents.chunks(16) {
-            let pairs: Vec<_> = batch.iter().map(|r| (query, r.as_str())).collect();
+    pub(super) fn score(&mut self, pairs: &[(&str, &str)]) -> Result<Vec<f32>> {
+        let mut scores = Vec::with_capacity(pairs.len());
+        for batch in pairs.chunks(16) {
             let enc = self
                 .tokenizer
-                .encode_batch(pairs, true)
+                .encode_batch(batch.to_vec(), true)
                 .map_err(inference_error)?;
             let shape = [enc.len(), enc[0].len()];
             let tensor =

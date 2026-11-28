@@ -23,6 +23,8 @@ def snapshot(out, locked):
     total = 500
     status_path = out / "retrieval-status.json"
     status = read(status_path) if status_path.is_file() else {}
+    config = out / "retrieval-config.json"
+    native = checkpoint(config, config.stat().st_mtime_ns).get("native_sha256") if config.is_file() else None
     retrieving = len(rank) < total and locked(out / "retrieval.lock")
     grading = len(judged) < total and locked(out / "qa.lock")
     active = status.get("question") if retrieving else None
@@ -50,6 +52,8 @@ def snapshot(out, locked):
         }
     return {
         "time": datetime.now(UTC).isoformat(),
+        "run_directory": out.name,
+        "native_sha256": native,
         "total": total,
         "retrieved": len(rank),
         "answered": len(answers),
@@ -58,6 +62,8 @@ def snapshot(out, locked):
         "graded_search_errors": sum(
             bool(j.get("search_error")) for j in judged.values()
         ),
+        "inventory_skipped_chunks": sum(r.get("profile", {}).get("inventory_skipped_chunks", 0) for r in rank.values()),
+        "inventory_fallbacks": sum(bool(r.get("profile", {}).get("inventory_fallback")) for r in rank.values()),
         "active": status if retrieving else None,
         "retrieving": retrieving,
         "grading": grading,

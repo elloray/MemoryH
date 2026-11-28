@@ -1,7 +1,10 @@
+mod rows;
 #[cfg(feature = "qwen")]
 pub(crate) mod scann;
+#[cfg(all(test, feature = "qwen"))]
+use scann::ScannVectors;
 #[cfg(feature = "qwen")]
-use scann::{ScannLibrary, ScannVectors};
+use scann::{ScannBase, ScannLibrary};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jieba_rs::Jieba;
@@ -77,73 +80,196 @@ pub struct SearchResult {
 
 #[derive(Clone, Default)]
 pub(crate) struct RetrievalIndex {
-    documents: BTreeMap<String, Arc<Document>>,
+    documents: im::OrdMap<String, Arc<Document>>,
+    vector_generation: u64,
+    vectors: rows::VectorRows,
+    // Only live vectors, ordered by insertion generation for bounded delta scans.
     #[cfg(feature = "qwen")]
-    scann: Arc<std::sync::OnceLock<std::result::Result<Option<ScannVectors>, String>>>,
-    postings: HashMap<String, Arc<BTreeMap<String, usize>>>,
+    vector_ids: im::OrdMap<u64, String>,
+    #[cfg(feature = "qwen")]
+    user_turns: im::HashSet<u64>,
+    lexicon: im::HashMap<Arc<str>, u64>,
+    postings: im::HashMap<u64, PostingList>,
+    names: im::HashMap<u64, String>,
+    next_doc: u64,
+    next_term: u64,
     total_terms: usize,
     pub(crate) dimension: Option<usize>,
     tree: Option<(TreeLayout, Arc<Tree>)>,
 }
 
+#[cfg(feature = "qwen")]
+#[derive(Clone, Debug)]
+pub struct RecallHit {
+    pub id: String,
+    pub score: f64,
+}
+
+/// Each channel is in descending score order, with rank one at index zero.
+#[cfg(feature = "qwen")]
+#[derive(Debug)]
+pub struct VariantRecall {
+    pub vector: Vec<RecallHit>,
+    pub keyword: Vec<RecallHit>,
+}
+
+#[cfg(feature = "qwen")]
+pub(crate) struct RecallPool {
+    pub ids: Vec<String>,
+    pub lanes: Vec<VariantRecall>,
+    pub vector_time: std::time::Duration,
+}
+
+#[derive(Clone)]
+struct PostingList {
+    term: Arc<str>,
+    hits: im::Vector<Posting>,
+}
+
+#[derive(Clone, Copy)]
+struct Posting {
+    doc: u64,
+    frequency: u32,
+    length: u32,
+}
+
 struct Document {
+    number: u64,
     key: String,
-    terms: HashMap<String, usize>,
+    terms: Vec<u64>,
     len: usize,
-    embedding: Option<Vec<f32>>,
+    vector: Option<u64>,
 }
 
 impl RetrievalIndex {
     pub(crate) fn insert(&mut self, id: &str, key: &str, body: &str, embedding: Option<Vec<f32>>) {
         let mut terms = HashMap::new();
         let mut len = 0;
-        for term in tokenize(body) {
-            *terms.entry(term.to_ascii_lowercase()).or_insert(0) += 1;
+        let normalized = normalized_text(body);
+        for term in tokenize(&normalized) {
+            *terms.entry(term).or_insert(0_u32) += 1;
             len += 1;
         }
-        for (term, count) in &terms {
-            Arc::make_mut(self.postings.entry(term.clone()).or_default())
-                .insert(id.to_owned(), *count);
+        let number = self.next_doc;
+        self.next_doc += 1;
+        #[cfg(feature = "qwen")]
+        if body
+            .split_once(':')
+            .is_some_and(|(role, _)| role.trim().eq_ignore_ascii_case("user"))
+        {
+            self.user_turns.insert(number);
+        }
+        self.names.insert(number, id.to_owned());
+        let mut term_ids = Vec::with_capacity(terms.len());
+        for (term, frequency) in terms {
+            let term_id = match self.lexicon.get(term) {
+                Some(&term_id) => term_id,
+                None => {
+                    let term: Arc<str> = term.into();
+                    let term_id = self.next_term;
+                    self.next_term += 1;
+                    self.lexicon.insert(term.clone(), term_id);
+                    self.postings.insert(
+                        term_id,
+                        PostingList {
+                            term,
+                            hits: Default::default(),
+                        },
+                    );
+                    term_id
+                }
+            };
+            // A single log frame is limited to 64 MiB, bounding term counts and length.
+            self.postings
+                .get_mut(&term_id)
+                .unwrap()
+                .hits
+                .push_back(Posting {
+                    doc: number,
+                    frequency,
+                    length: len as u32,
+                });
+            term_ids.push(term_id);
         }
         self.total_terms += len;
-        if let Some(vector) = &embedding {
-            self.dimension = Some(vector.len());
-        }
+        let vector = embedding.map(|values| {
+            self.dimension = Some(values.len());
+            self.vector_generation += 1;
+            #[cfg(feature = "qwen")]
+            self.vector_ids
+                .insert(self.vector_generation, id.to_owned());
+            self.vectors.insert(self.vector_generation, id, &values);
+            self.vector_generation
+        });
         self.documents.insert(
             id.to_owned(),
             Arc::new(Document {
+                number,
                 key: key.into(),
-                terms,
+                terms: term_ids,
                 len,
-                embedding,
+                vector,
             }),
         );
-        self.invalidate_vectors();
+        self.tree = None;
     }
 
     pub(crate) fn remove(&mut self, id: &str) {
         if let Some(document) = self.documents.remove(id) {
+            #[cfg(feature = "qwen")]
+            self.user_turns.remove(&document.number);
+            if let Some(row) = document.vector {
+                #[cfg(feature = "qwen")]
+                self.vector_ids.remove(&row);
+                self.vectors.remove(row);
+                self.vector_generation += 1;
+            }
             self.total_terms -= document.len;
-            for term in document.terms.keys() {
-                let postings = self.postings.get_mut(term).expect("indexed document term");
-                Arc::make_mut(postings).remove(id);
-                if postings.is_empty() {
-                    self.postings.remove(term);
+            self.names.remove(&document.number);
+            for term in &document.terms {
+                let list = self.postings.get_mut(term).expect("indexed document term");
+                let at = list
+                    .hits
+                    .binary_search_by_key(&document.number, |p| p.doc)
+                    .expect("document in posting list");
+                list.hits.remove(at);
+                if list.hits.is_empty() {
+                    let empty = self.postings.remove(term).unwrap();
+                    self.lexicon.remove(&empty.term);
                 }
             }
-            self.invalidate_vectors();
+            self.tree = None;
         }
     }
 
-    fn invalidate_vectors(&mut self) {
-        #[cfg(feature = "qwen")]
-        {
-            self.scann = Arc::default();
-        }
-        self.tree = None;
+    fn vector(&self, doc: &Document) -> Option<&[f32]> {
+        doc.vector
+            .map(|row| self.vectors.get(row, self.dimension.unwrap()))
+    }
+
+    fn vector_entries(&self) -> impl Iterator<Item = (&String, &[f32])> {
+        self.documents
+            .iter()
+            .filter_map(|(id, doc)| Some((id, self.vector(doc)?)))
     }
 
     pub(crate) fn lexical(&self, text: &str, limit: usize) -> Vec<String> {
+        self.lexical_scores(text, limit)
+            .into_iter()
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn lexical_scores(&self, text: &str, limit: usize) -> Vec<(&String, f64)> {
+        self.lexical_scores_matching(text, limit, |_| true)
+    }
+
+    fn lexical_scores_matching(
+        &self,
+        text: &str,
+        limit: usize,
+        include: impl Fn(u64) -> bool,
+    ) -> Vec<(&String, f64)> {
         if self.total_terms == 0 || limit == 0 {
             return Vec::new();
         }
@@ -151,25 +277,71 @@ impl RetrievalIndex {
         let average_len = self.total_terms as f64 / count;
         let mut scores = HashMap::new();
         let mut terms = HashSet::new();
-        for term in tokenize(text) {
-            if !terms.insert(term.clone()) {
-                continue;
-            }
-            let Some(postings) = self.postings.get(&term.to_ascii_lowercase()) else {
+        let normalized = normalized_text(text);
+        for term in tokenize(&normalized) {
+            let Some(&term) = self.lexicon.get(term) else {
                 continue;
             };
+            if !terms.insert(term) {
+                continue;
+            }
+            let postings = &self.postings[&term].hits;
             let matched = postings.len() as f64;
             let idf = ((count - matched + 0.5) / (matched + 0.5)).ln();
             let idf = if idf > 0.0 { idf } else { 1e-6 };
-            for (id, &frequency) in postings.iter() {
-                let frequency = frequency as f64;
-                let len = self.documents[id].len as f64;
+            for posting in postings {
+                if !include(posting.doc) {
+                    continue;
+                }
+                let frequency = f64::from(posting.frequency);
+                let len = f64::from(posting.length);
                 let score =
                     idf * (frequency * 2.2) / (frequency + 1.2 * (0.25 + 0.75 * len / average_len));
-                *scores.entry(id).or_insert(0.0) += score;
+                *scores.entry(posting.doc).or_insert(0.0) += score;
             }
         }
-        ranked(scores, limit)
+        // Resolve names only for winners. Preserve the historical lexical ID
+        // tiebreak even if a tie straddles the numeric selection boundary.
+        let mut by_number: Vec<_> = scores.into_iter().collect();
+        if by_number.len() > limit {
+            by_number.select_nth_unstable_by(limit - 1, |a, b| b.1.total_cmp(&a.1));
+            let cutoff = by_number[limit - 1].1;
+            if by_number[limit..].iter().any(|&(_, score)| score == cutoff) {
+                let tied: HashSet<_> = by_number
+                    .iter()
+                    .filter(|p| p.1 == cutoff)
+                    .map(|p| p.0)
+                    .collect();
+                by_number.retain(|p| p.1 > cutoff);
+                let needed = limit - by_number.len();
+                by_number.extend(
+                    self.documents
+                        .values()
+                        .filter(|doc| tied.contains(&doc.number))
+                        .take(needed)
+                        .map(|doc| (doc.number, cutoff)),
+                );
+            } else {
+                by_number.truncate(limit);
+            }
+        }
+        top_scores(
+            by_number
+                .into_iter()
+                .map(|(n, s)| (&self.names[&n], s))
+                .collect(),
+            limit,
+        )
+    }
+
+    #[cfg(feature = "qwen")]
+    pub(crate) fn key_of(&self, id: &str) -> &str {
+        &self.documents[id].key
+    }
+
+    #[cfg(feature = "qwen")]
+    pub(crate) fn embedding_of(&self, id: &str) -> Option<&[f32]> {
+        self.vector(self.documents.get(id)?)
     }
 
     /// Use one immutable generation for both channels and every query variant.
@@ -177,27 +349,16 @@ impl RetrievalIndex {
     pub(crate) fn candidates(
         &self,
         queries: &[Query<'_>],
-        lib: &Arc<ScannLibrary>,
-    ) -> Result<(Vec<String>, std::time::Duration)> {
+        lib: &ScannLibrary,
+        base: &ScannBase,
+        personal_category: Option<&str>,
+    ) -> Result<RecallPool> {
         use std::collections::BTreeSet;
-        use std::time::{Duration, Instant};
-        let start = Instant::now();
-        let searcher = if let Some(dim) = self.dimension {
-            let result = self.scann.get_or_init(|| {
-                ScannVectors::build(lib, &self.documents, dim).map_err(|e| e.to_string())
-            });
-            result
-                .as_ref()
-                .map_err(|err| Error::InvalidQuery(err.clone()))?
-                .as_ref()
-        } else {
-            None
-        };
-        let index_time = start.elapsed();
-        let pools: Result<Vec<(BTreeSet<String>, Duration)>> = queries
-            .par_iter()
-            .map(|query| {
-                let vector = query
+        use std::time::Instant;
+        let vectors = queries
+            .iter()
+            .map(|q| {
+                let vector = q
                     .embedding
                     .ok_or_else(|| Error::InvalidQuery("missing query embedding".into()))?;
                 if self.dimension.is_some_and(|d| d != vector.len()) {
@@ -205,30 +366,59 @@ impl RetrievalIndex {
                         "query dimension does not match the store".into(),
                     ));
                 }
-                let (words, semantic) = rayon::join(
-                    || self.lexical(query.text, lib.options.keyword_limit),
-                    || {
-                        let start = Instant::now();
-                        let hits = match searcher {
-                            Some(index) => index.search(vector, lib.options.vector_limit),
-                            None => Ok(vec![]),
-                        };
-                        (hits, start.elapsed())
-                    },
-                );
-                Ok((words.into_iter().chain(semantic.0?).collect(), semantic.1))
+                Ok(vector)
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
+        let (keywords, semantic) = rayon::join(
+            || {
+                queries
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, q)| {
+                        let limit = lib.options.keyword_limit;
+                        let matches = if let Some(category) = personal_category
+                            .filter(|_| i + 1 == queries.len() && !self.user_turns.is_empty())
+                        {
+                            self.lexical_scores_matching(category, limit, |n| {
+                                self.user_turns.contains(&n)
+                            })
+                        } else {
+                            self.lexical_scores(q.text, limit)
+                        };
+                        matches
+                            .into_iter()
+                            .map(|(id, score)| RecallHit {
+                                id: id.clone(),
+                                score,
+                            })
+                            .collect()
+                    })
+                    .collect::<Vec<_>>()
+            },
+            || {
+                let now = Instant::now();
+                let hits = base.search_batch(self, &vectors, lib.options)?;
+                Ok::<_, Error>((hits, now.elapsed()))
+            },
+        );
+        let (semantic, vector_time) = semantic?;
         let mut ids = BTreeSet::new();
-        let mut longest_vector_search = Duration::ZERO;
-        for (pool, duration) in pools? {
-            ids.extend(pool);
-            longest_vector_search = longest_vector_search.max(duration);
+        let mut lanes = Vec::with_capacity(queries.len());
+        for (vector, keyword) in semantic.into_iter().zip(keywords) {
+            let lane = VariantRecall { vector, keyword };
+            ids.extend(
+                lane.vector
+                    .iter()
+                    .chain(&lane.keyword)
+                    .map(|hit| hit.id.clone()),
+            );
+            lanes.push(lane);
         }
-        Ok((
-            ids.into_iter().collect(),
-            index_time + longest_vector_search,
-        ))
+        Ok(RecallPool {
+            ids: ids.into_iter().collect(),
+            lanes,
+            vector_time,
+        })
     }
 
     pub(crate) fn search(
@@ -269,7 +459,7 @@ impl RetrievalIndex {
         {
             self.tree = Some((
                 options.tree.clone(),
-                Arc::new(Tree::build(&self.documents, &options.tree)),
+                Arc::new(Tree::build(self, &options.tree)),
             ));
         }
         let whole = self.rank(question.text, &vectors, options);
@@ -341,7 +531,7 @@ impl RetrievalIndex {
             return Vec::new();
         }
         let scores = ids.filter_map(|id| {
-            let candidate = self.documents[id].embedding.as_ref()?;
+            let candidate = self.vector(&self.documents[id])?;
             let score = vectors
                 .iter()
                 .map(|query| dot(query, candidate))
@@ -352,34 +542,45 @@ impl RetrievalIndex {
     }
 }
 
-fn tokenize(text: &str) -> Vec<String> {
+pub(crate) fn normalized_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        return text.into();
+    }
+    text.nfkc()
+        .map(|c| c.to_ascii_lowercase())
+        .collect::<String>()
+        .into()
+}
+
+/// Borrow words from the one normalized buffer; ASCII serial numbers stay intact.
+pub(crate) fn tokenize(normalized: &str) -> Vec<&str> {
     static SEGMENTER: LazyLock<Jieba> = LazyLock::new(Jieba::new);
-    let normalized: String = text.nfkc().collect::<String>().to_ascii_lowercase();
-    // Split ASCII identifiers separately so serial numbers survive intact.
     let mut terms = Vec::new();
-    let mut run = String::new();
-    let mut ascii = false;
-    let flush = |run: &mut String, ascii: bool, terms: &mut Vec<String>| {
-        if run.is_empty() {
-            return;
+    for word in normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        let mut start = 0;
+        let mut ascii = word.as_bytes()[0].is_ascii();
+        for (i, c) in word.char_indices() {
+            if ascii != c.is_ascii() {
+                let run = &word[start..i];
+                if ascii {
+                    terms.push(run);
+                } else {
+                    terms.extend(SEGMENTER.cut(run, true));
+                }
+                start = i;
+                ascii = c.is_ascii();
+            }
         }
+        let run = &word[start..];
         if ascii {
-            terms.push(std::mem::take(run));
+            terms.push(run);
         } else {
-            terms.extend(SEGMENTER.cut(run, true).into_iter().map(str::to_owned));
-            run.clear();
-        }
-    };
-    for c in normalized.chars() {
-        if !c.is_alphanumeric() || c.is_ascii() != ascii {
-            flush(&mut run, ascii, &mut terms);
-        }
-        ascii = c.is_ascii();
-        if c.is_alphanumeric() {
-            run.push(c);
+            terms.extend(SEGMENTER.cut(run, true));
         }
     }
-    flush(&mut run, ascii, &mut terms);
     terms
 }
 
@@ -433,18 +634,40 @@ pub(crate) fn normalize(values: impl Iterator<Item = f32>) -> Option<Vec<f32>> {
     })
 }
 
-fn dot(left: &[f32], right: &[f32]) -> f32 {
-    left.iter().zip(right).map(|(a, b)| a * b).sum()
+pub(crate) fn dot(left: &[f32], right: &[f32]) -> f32 {
+    let mut sums = [0.; 8];
+    let mut a = left.chunks_exact(8);
+    let mut b = right.chunks_exact(8);
+    for (a, b) in a.by_ref().zip(b.by_ref()) {
+        for i in 0..8 {
+            sums[i] += a[i] * b[i];
+        }
+    }
+    sums.iter().sum::<f32>()
+        + a.remainder()
+            .iter()
+            .zip(b.remainder())
+            .map(|(a, b)| a * b)
+            .sum::<f32>()
 }
 
 fn ranked<'a>(scores: impl IntoIterator<Item = (&'a String, f64)>, limit: usize) -> Vec<String> {
-    let mut scores: Vec<_> = scores.into_iter().collect();
-    scores.sort_unstable_by(|(left, a), (right, b)| b.total_cmp(a).then_with(|| left.cmp(right)));
-    scores
+    top_scores(scores.into_iter().collect(), limit)
         .into_iter()
-        .take(limit)
         .map(|(id, _)| id.clone())
         .collect()
+}
+
+fn top_scores(mut scores: Vec<(&String, f64)>, limit: usize) -> Vec<(&String, f64)> {
+    let order = |(a_id, a): &(&String, f64), (b_id, b): &(&String, f64)| {
+        b.total_cmp(a).then_with(|| a_id.cmp(b_id))
+    };
+    if scores.len() > limit {
+        scores.select_nth_unstable_by(limit, order);
+        scores.truncate(limit);
+    }
+    scores.sort_unstable_by(order);
+    scores
 }
 
 fn fuse(lexical: &[String], vector: &[String], limit: usize) -> Vec<String> {
@@ -516,15 +739,11 @@ struct Leaf {
 }
 
 impl Tree {
-    fn build(documents: &BTreeMap<String, Arc<Document>>, layout: &TreeLayout) -> Self {
-        let vectors: BTreeMap<_, _> = documents
-            .iter()
-            .filter_map(|(id, document)| {
-                document
-                    .embedding
-                    .as_deref()
-                    .map(|vector| (id.as_str(), vector))
-            })
+    fn build(index: &RetrievalIndex, layout: &TreeLayout) -> Self {
+        let documents = &index.documents;
+        let vectors: BTreeMap<_, _> = index
+            .vector_entries()
+            .map(|(id, row)| (id.as_str(), row))
             .collect();
         let groups: Vec<_> = match layout {
             TreeLayout::Semantic => {
@@ -661,9 +880,134 @@ fn partition<'a>(mut ids: Vec<&'a str>, vectors: &BTreeMap<&str, &[f32]>) -> [Ve
     [ids, right]
 }
 
+#[cfg(test)]
+mod lexical_tests {
+    use super::*;
+    #[cfg(feature = "qwen")]
+    #[test]
+    fn personal_keyword_hits_follow_live_speaker_turns_across_corrections() {
+        let mut index = RetrievalIndex::default();
+        index.insert("u", "turn:0", "user: I joined a studio.", None);
+        index.insert("a", "turn:1", "assistant: The studio sounds good.", None);
+        let old = index.clone();
+        index.remove("u");
+        index.insert(
+            "updated",
+            "turn:0",
+            "assistant: The studio is closed.",
+            None,
+        );
+        let personal = |index: &RetrievalIndex| {
+            index
+                .lexical_scores_matching("studio", 1, |n| index.user_turns.contains(&n))
+                .into_iter()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(personal(&old), ["u"]);
+        assert!(personal(&index).is_empty());
+        assert_eq!(index.lexical("studio", 2).len(), 2);
+    }
+
+    #[test]
+    fn equal_bm25_scores_at_cutoff_keep_lexical_id_order() {
+        let mut index = RetrievalIndex::default();
+        for id in ["z", "y", "x", "b", "a", "c"] {
+            index.insert(id, id, "same", None);
+        }
+        assert_eq!(index.lexical("same", 3), ["a", "b", "c"]);
+        index.remove("b");
+        assert_eq!(index.lexical("same", 3), ["a", "c", "x"]);
+    }
+}
+
 #[cfg(all(test, feature = "qwen"))]
 mod candidate_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "hot exact-search comparison with the native ScaNN library"]
+    fn dense_blocks_match_native_exact_search_at_three_sizes() {
+        let lib = ScannLibrary::load(&ScannLibrary::default_path(), Default::default()).unwrap();
+        let mut seed = 42_u64;
+        let mut vector = || {
+            normalize((0..1024).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((seed >> 32) as i32) as f32 / i32::MAX as f32
+            }))
+            .unwrap()
+        };
+        let queries: Vec<_> = (0..16).map(|_| vector()).collect();
+        let mut index = RetrievalIndex::default();
+        for n in 1..=19_999 {
+            let id = format!("v{n}");
+            index.insert(&id, &id, "", Some(vector()));
+            if ![419, 5000, 19_999].contains(&n) {
+                continue;
+            }
+            let native = ScannVectors::build(&lib, index.vector_entries(), 1024)
+                .unwrap()
+                .unwrap();
+            let mut block_times = Vec::new();
+            let mut native_times = Vec::new();
+            for i in 0..80 {
+                let query = &queries[i % queries.len()];
+                let time = std::time::Instant::now();
+                let hits = index.vectors.scores_batch(&[query], 128).remove(0);
+                let block = time.elapsed();
+                let time = std::time::Instant::now();
+                let ids = native.search(query, 128).unwrap();
+                let native_elapsed = time.elapsed();
+                for (id, score) in &ids {
+                    let row = index.vector(&index.documents[*id]).unwrap();
+                    assert!((score - f64::from(dot(row, query))).abs() < 1e-5);
+                }
+                // FP32 implementations may exchange numerically tied neighbors.
+                let cutoff = hits.last().unwrap().score;
+                let names: HashSet<_> = ids.iter().map(|(id, _)| id.as_str()).collect();
+                assert_eq!(hits.len(), 128);
+                assert_eq!(names.len(), 128);
+                assert!(
+                    hits.iter()
+                        .all(|h| names.contains(h.id.as_str()) || h.score - cutoff < 1e-6)
+                );
+                if i >= queries.len() {
+                    block_times.push(block);
+                    native_times.push(native_elapsed);
+                }
+            }
+            block_times.sort();
+            native_times.sort();
+            eprintln!(
+                "{n} rows, 64 hot calls: block P50 {:?} P95 {:?}, native P50 {:?} P95 {:?}",
+                block_times[31], block_times[60], native_times[31], native_times[60]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the native ScaNN shared library"]
+    fn default_recall_partitions_at_twenty_thousand_active_vectors() {
+        let lib = ScannLibrary::load(&ScannLibrary::default_path(), Default::default()).unwrap();
+        let mut index = RetrievalIndex::default();
+        for i in 0..19_999 {
+            let angle = std::f32::consts::TAU * i as f32 / 20_000.0;
+            let id = i.to_string();
+            index.insert(&id, &id, "", Some(vec![angle.cos(), angle.sin()]));
+        }
+        // Request every row to observe the scope of the default probe, independently of Top K.
+        let probed_count = |index: &RetrievalIndex| {
+            ScannVectors::build(&lib, index.vector_entries(), 2)
+                .unwrap()
+                .unwrap()
+                .search(&[1., 0.], 20_000)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(probed_count(&index), 19_999);
+        index.insert("last", "last", "", Some(vec![1., 0.]));
+        assert!((1..20_000).contains(&probed_count(&index)));
+    }
 
     #[test]
     #[ignore = "requires the native ScaNN shared library"]
@@ -690,7 +1034,8 @@ mod candidate_tests {
                 text: "",
                 embedding: Some(&[1., 0.]),
             };
-            let (ids, _) = index.candidates(&[query], &lib).unwrap();
+            let base = ScannBase::build(&lib, &index).unwrap();
+            let ids = index.candidates(&[query], &lib, &base, None).unwrap().ids;
             assert_eq!(
                 ids,
                 (0..limit).map(|n| format!("v{n:02}")).collect::<Vec<_>>()
@@ -717,6 +1062,7 @@ mod candidate_tests {
             let id = format!("id{n:02}");
             index.insert(&id, &id, "memory", Some(vec![angle.cos(), angle.sin()]));
         }
+        let base = ScannBase::build(&lib, &index).unwrap();
         let nearest = |index: &RetrievalIndex| {
             index
                 .candidates(
@@ -725,9 +1071,11 @@ mod candidate_tests {
                         embedding: Some(&[1., 0.]),
                     }],
                     &lib,
+                    &base,
+                    None,
                 )
                 .unwrap()
-                .0
+                .ids
         };
         assert_eq!(nearest(&index), ["id00"]);
         let old = index.clone();
@@ -753,17 +1101,31 @@ mod candidate_tests {
         let mut index = RetrievalIndex::default();
         index.insert("lex", "k1", "预订编号 NJ042", Some(vec![0., 1.]));
         index.insert("vec", "k2", "其他内容", Some(vec![1., 0.]));
+        let base = ScannBase::build(&lib, &index).unwrap();
         let query = || Query {
             text: "ＮＪ０４２",
             embedding: Some(&[1., 0.]),
         };
-        assert_eq!(
-            index.candidates(&[query(), query()], &lib).unwrap().0,
-            ["lex", "vec"]
-        );
+        let pool = index
+            .candidates(&[query(), query()], &lib, &base, None)
+            .unwrap();
+        assert_eq!(pool.ids, ["lex", "vec"]);
+        assert_eq!(pool.lanes.len(), 2);
+        for lane in pool.lanes {
+            assert_eq!(lane.vector[0].id, "vec");
+            assert_eq!(lane.vector[0].score, 1.);
+            assert_eq!(lane.keyword[0].id, "lex");
+            assert!(lane.keyword[0].score > 0.);
+        }
         let old = index.clone();
         index.remove("vec");
-        assert_eq!(index.candidates(&[query()], &lib).unwrap().0, ["lex"]);
-        assert_eq!(old.candidates(&[query()], &lib).unwrap().0, ["lex", "vec"]);
+        assert_eq!(
+            index.candidates(&[query()], &lib, &base, None).unwrap().ids,
+            ["lex"]
+        );
+        assert_eq!(
+            old.candidates(&[query()], &lib, &base, None).unwrap().ids,
+            ["lex", "vec"]
+        );
     }
 }

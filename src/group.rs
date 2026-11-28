@@ -1,7 +1,7 @@
 //! Opportunistic group commit. The first waiting caller writes on behalf of
 //! its peers. A lone caller never waits for a timer or a background thread.
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use crate::format::encode_batch;
 use crate::{Error, Mutation, Query, Record, Result, SearchMethod, SearchOptions, Store};
@@ -19,6 +19,26 @@ pub struct SharedStore {
 struct Shared {
     store: Mutex<Store>,
     queue: Mutex<Queue>,
+    committed: RwLock<Option<Committed>>,
+    reader: Arc<Mutex<crate::RecordReader>>,
+}
+
+struct Committed {
+    heads: im::HashMap<String, String>,
+    #[cfg(feature = "qwen")]
+    retrieval: Arc<crate::RetrievalIndex>,
+    locations: im::HashMap<String, crate::RecordLocation>,
+}
+
+impl Committed {
+    fn from_store(store: &Store) -> Option<Self> {
+        (!store.recovery_required).then(|| Self {
+            heads: store.index.heads.clone(),
+            #[cfg(feature = "qwen")]
+            retrieval: store.index.retrieval.clone(),
+            locations: store.index.by_id.clone(),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -41,6 +61,8 @@ impl SharedStore {
     pub(crate) fn new(store: Store) -> Self {
         Self {
             inner: Arc::new(Shared {
+                committed: RwLock::new(Committed::from_store(&store)),
+                reader: store.reader.clone(),
                 store: Mutex::new(store),
                 queue: Mutex::default(),
             }),
@@ -102,7 +124,9 @@ impl SharedStore {
             group
         };
         let mut store = self.inner.store.lock().unwrap();
-        commit_group(&mut store, group);
+        commit_group(&mut store, group, |store| {
+            *self.inner.committed.write().unwrap() = Committed::from_store(store);
+        });
         drop(store);
 
         let mut queue = self.inner.queue.lock().unwrap();
@@ -120,11 +144,33 @@ impl SharedStore {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
-        self.read(|store| store.get(key))
+        let record = {
+            let guard = self.inner.committed.read().unwrap();
+            let committed = guard.as_ref().ok_or(Error::RecoveryRequired)?;
+            committed
+                .heads
+                .get(key)
+                .map(|id| (id.clone(), committed.locations[id]))
+        };
+        record
+            .map(|(id, at)| self.inner.reader.lock().unwrap().load(&id, at))
+            .transpose()
     }
 
     pub fn get_by_id(&self, id: &str) -> Result<Option<Record>> {
-        self.read(|store| store.get_by_id(id))
+        let location = self
+            .inner
+            .committed
+            .read()
+            .unwrap()
+            .as_ref()
+            .ok_or(Error::RecoveryRequired)?
+            .locations
+            .get(id)
+            .copied();
+        location
+            .map(|at| self.inner.reader.lock().unwrap().load(id, at))
+            .transpose()
     }
 
     pub fn retrieve(
@@ -133,29 +179,58 @@ impl SharedStore {
         options: &SearchOptions,
         method: SearchMethod,
     ) -> Result<Vec<Record>> {
-        self.read(|store| store.retrieve(queries, options, method))
+        let ids = self.read(|store| store.retrieve_ids(queries, options, method))?;
+        self.recalled_records(&ids)
     }
 
     #[cfg(feature = "qwen")]
-    pub(crate) fn recall(
+    pub(crate) fn retrieval_snapshot(&self) -> Result<Arc<crate::RetrievalIndex>> {
+        self.inner
+            .committed
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|snap| snap.retrieval.clone())
+            .ok_or(Error::RecoveryRequired)
+    }
+
+    #[cfg(feature = "qwen")]
+    pub(crate) fn retrieval_with_heads(
         &self,
-        queries: &[Query<'_>],
-        scann: &Arc<crate::retrieval::scann::ScannLibrary>,
-    ) -> Result<(Vec<Record>, std::time::Duration)> {
-        let snapshot = self.read(|store| Ok(Arc::clone(&store.index.retrieval)))?;
-        let (ids, vector_time) = snapshot.candidates(queries, scann)?;
-        drop(snapshot);
-        // Record IDs are immutable and remain readable even across a correction.
-        self.read(|store| {
-            ids.iter()
-                .map(|id| {
-                    store
-                        .get_by_id(id)?
-                        .ok_or_else(|| Error::Corrupt(format!("missing recalled record {id}")))
-                })
-                .collect::<Result<Vec<_>>>()
-                .map(|records| (records, vector_time))
-        })
+    ) -> Result<(Arc<crate::RetrievalIndex>, im::HashMap<String, String>)> {
+        let guard = self.inner.committed.read().unwrap();
+        let snapshot = guard.as_ref().ok_or(Error::RecoveryRequired)?;
+        Ok((snapshot.retrieval.clone(), snapshot.heads.clone()))
+    }
+
+    pub(crate) fn recalled_records(&self, ids: &[String]) -> Result<Vec<Record>> {
+        let locations = self
+            .inner
+            .committed
+            .read()
+            .unwrap()
+            .as_ref()
+            .ok_or(Error::RecoveryRequired)?
+            .locations
+            .clone();
+        let mut reader = self.inner.reader.lock().unwrap();
+        let mut records = vec![None; ids.len()];
+        let mut misses = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            let at = locations
+                .get(id)
+                .ok_or_else(|| Error::Corrupt(format!("missing recalled record {id}")))?;
+            if reader.cache.contains(id) {
+                records[i] = reader.cache.get(id);
+            } else {
+                misses.push((i, *at));
+            }
+        }
+        misses.sort_unstable_by_key(|(_, at)| at.location);
+        for (i, at) in misses {
+            records[i] = Some(reader.load(&ids[i], at)?);
+        }
+        Ok(records.into_iter().map(Option::unwrap).collect())
     }
 
     pub fn data_syncs(&self) -> Result<u64> {
@@ -163,7 +238,7 @@ impl SharedStore {
     }
 }
 
-fn commit_group(store: &mut Store, group: Vec<Request>) {
+fn commit_group(store: &mut Store, group: Vec<Request>, publish: impl FnOnce(&Store)) {
     let mut replies = Vec::with_capacity(group.len());
     for mut request in group {
         let result = store.append_batch(&mut request.payload, false);
@@ -178,6 +253,7 @@ fn commit_group(store: &mut Store, group: Vec<Request>) {
         store.recovery_required = true;
         sync_error = Some(error);
     }
+    publish(store);
     for (reply, result) in replies {
         let result = if store.recovery_required && result.is_ok() {
             Err(sync_error.take().unwrap_or(Error::RecoveryRequired))
@@ -214,7 +290,7 @@ mod tests {
             });
             receivers.push(receiver);
         }
-        commit_group(store, group);
+        commit_group(store, group, |_| {});
         receivers
             .into_iter()
             .map(|receiver| match receiver.recv().unwrap() {
@@ -222,6 +298,124 @@ mod tests {
                 Reply::Lead => unreachable!(),
             })
             .collect()
+    }
+
+    #[cfg(feature = "qwen")]
+    #[test]
+    fn committed_snapshot_and_original_do_not_take_the_append_lock() {
+        let dir = tempdir().unwrap();
+        let shared = Store::open(dir.path(), Options::default())
+            .unwrap()
+            .into_shared();
+        shared.apply(&[put("a", "a")]).unwrap();
+        let guard = shared.inner.store.lock().unwrap();
+        let peer = shared.clone();
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            assert_eq!(peer.get("a").unwrap().unwrap().memory.id, "a");
+            let snapshot = peer.retrieval_snapshot().unwrap();
+            let ids = snapshot.lexical("a", 1);
+            tx.send(peer.recalled_records(&ids).unwrap()).unwrap();
+        });
+        let originals = rx.recv_timeout(std::time::Duration::from_secs(3));
+        drop(guard);
+        reader.join().unwrap();
+        assert_eq!(originals.unwrap()[0].memory.id, "a");
+    }
+
+    #[test]
+    fn shared_heads_follow_commits_retractions_and_replay() {
+        let dir = tempdir().unwrap();
+        let open = || {
+            Store::open(dir.path(), Options::default())
+                .unwrap()
+                .into_shared()
+        };
+        let shared = open();
+        assert!(shared.get("k").unwrap().is_none());
+        shared.apply(&[put("v1", "k")]).unwrap();
+        let Mutation::Put(memory) = put("v2", "k") else {
+            unreachable!()
+        };
+        shared
+            .apply(&[
+                Mutation::Replace {
+                    expected_id: "v1".into(),
+                    memory,
+                },
+                put("other", "x"),
+            ])
+            .unwrap();
+        assert!(shared.apply(&[put("conflict", "k")]).is_err());
+        assert_eq!(shared.get("k").unwrap().unwrap().memory.id, "v2");
+        assert_eq!(shared.get_by_id("v1").unwrap().unwrap().memory.id, "v1");
+        drop(shared);
+        let shared = open();
+        assert_eq!(shared.get("k").unwrap().unwrap().memory.id, "v2");
+        shared
+            .apply(&[Mutation::Retract {
+                key: "k".into(),
+                expected_id: "v2".into(),
+            }])
+            .unwrap();
+        assert!(shared.get("k").unwrap().is_none());
+        drop(shared);
+        let shared = open();
+        assert!(shared.get("k").unwrap().is_none());
+        assert_eq!(shared.get("x").unwrap().unwrap().memory.id, "other");
+    }
+
+    #[test]
+    fn cold_recalls_restore_rank_order_across_handle_evictions_and_repeated_ids() {
+        let dir = tempdir().unwrap();
+        let shared = Store::open(
+            dir.path(),
+            Options {
+                cache_bytes: 1024,
+                segment_bytes: 20,
+            },
+        )
+        .unwrap()
+        .into_shared();
+        for i in 0..22 {
+            let id = format!("r{i}");
+            shared.apply(&[put(&id, &id)]).unwrap();
+        }
+        shared.get("r10").unwrap();
+        let mut ids: Vec<_> = (0..22).rev().map(|i| format!("r{i}")).collect();
+        ids.push("r1".into());
+        let result = shared.recalled_records(&ids).unwrap();
+        assert_eq!(
+            result.iter().map(|r| &r.memory.id).collect::<Vec<_>>(),
+            ids.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(shared.get("r21").unwrap().unwrap().memory.id, "r21");
+    }
+
+    #[test]
+    fn bulk_import_acknowledges_one_sync_per_request_and_reopens() {
+        let dir = tempdir().unwrap();
+        let shared = Store::open(dir.path(), Options::default())
+            .unwrap()
+            .into_shared();
+        let memories: Vec<_> = (0..480)
+            .map(|n| {
+                let id = n.to_string();
+                put(&id, &id)
+            })
+            .collect();
+        for batch in memories.chunks(128) {
+            shared.apply(batch).unwrap();
+        }
+        assert_eq!(shared.data_syncs().unwrap(), 4);
+        drop(shared);
+        let mut store = Store::open(dir.path(), Options::default()).unwrap();
+        for n in 0..480 {
+            assert_eq!(
+                store.get(&n.to_string()).unwrap().unwrap().memory.body,
+                n.to_string()
+            );
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import locomo_progress
 import longmemeval_everos_progress
+from longmemeval_everos_common import OUT as EVEROS_OUT
 from locomo_mps_report import report as gpu_report
 
 PAGE = Path(__file__).with_name("longmemeval-progress.html")
@@ -125,6 +126,7 @@ def v2_snapshot(root):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--everos-out", type=Path, default=EVEROS_OUT)
     p.add_argument("--port", type=int, default=8765)
     args = p.parse_args()
 
@@ -133,14 +135,11 @@ def main():
             path = urlsplit(self.path).path
             v2 = args.out.resolve().parent / "lme-v2"
             locomo = v2.parent / "locomo-compare"
-            everos = v2.parent / "lme-s-everos-20261128"
-            if path == "/everos" and (everos / "retrieval-status.json").is_file():
+            everos = args.everos_out
+            if path == "/everos":
                 body = PAGE.with_name("longmemeval-everos-progress.html").read_bytes()
                 typ = "text/html; charset=utf-8"
-            elif (
-                path == "/everos-status.json"
-                and (everos / "retrieval-status.json").is_file()
-            ):
+            elif path == "/everos-status.json":
                 body = json.dumps(
                     longmemeval_everos_progress.snapshot(everos, locked)
                 ).encode()

@@ -1,4 +1,4 @@
-//! Persistent QwenStore for one LoCoMo conversation. The worker sees no QA labels.
+//! Keep inference models resident while serving isolated conversation stores.
 use memoryh::qwen::{QueryContext, QwenModels, QwenStore, RecallOptions, session_date};
 use memoryh::{Memory, Mutation, Options};
 use serde::Deserialize;
@@ -17,6 +17,10 @@ struct Turn {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Ready,
+    Reset {
+        dir: PathBuf,
+    },
     Insert {
         turns: Vec<Turn>,
     },
@@ -24,12 +28,26 @@ enum Request {
         question: String,
         date: String,
         top_k: Option<usize>,
+        #[serde(default)]
+        debug_recall: bool,
     },
 }
 
-fn handle(store: &QwenStore, request: Request) -> Result<Value, Box<dyn Error>> {
+fn handle(
+    store: &mut Option<QwenStore>,
+    models: &QwenModels,
+    request: Request,
+) -> Result<Value, Box<dyn Error>> {
     match request {
+        Request::Ready => Ok(json!({"ready": true})),
+        Request::Reset { dir } => {
+            // A failed reset must never serve data from the previous history.
+            drop(store.take());
+            *store = Some(QwenStore::open(dir, Options::default(), models.clone())?);
+            Ok(json!({"reset": true}))
+        }
         Request::Insert { turns } => {
+            let store = store.as_ref().ok_or("no active store, reset required")?;
             let count = turns.len();
             let mutations: Vec<_> = turns
                 .into_iter()
@@ -42,16 +60,16 @@ fn handle(store: &QwenStore, request: Request) -> Result<Value, Box<dyn Error>> 
                     })
                 })
                 .collect();
-            for batch in mutations.chunks(4) {
-                store.apply(batch)?;
-            }
+            store.apply(&mutations)?;
             Ok(json!({"inserted": count}))
         }
         Request::Search {
             question,
             date,
             top_k,
+            debug_recall,
         } => {
+            let store = store.as_ref().ok_or("no active store, reset required")?;
             let context = QueryContext {
                 question_date: Some(session_date(&date).ok_or("invalid question date")?),
                 ..Default::default()
@@ -61,16 +79,38 @@ fn handle(store: &QwenStore, request: Request) -> Result<Value, Box<dyn Error>> 
                 Some(top_k.unwrap_or(200)),
                 &context,
             )?;
-            let timings = json!({
+            let mut timings = json!({
                 "candidates":profile.candidate_count,
                 "variants":profile.variants.len(),
-                "scored_pairs":profile.candidate_count * profile.variants.len(),
+                "intent":format!("{:?}",profile.intent),
+                "scored_pairs":profile.scored_pairs,
+                "inventory_skipped_chunks":profile.inventory_skipped_chunks,
+                "inventory_fallback":profile.inventory_fallback,
+                "inventory_skipped_matches":profile.inventory_skipped_matches,
+                "inventory_budget_exhausted":profile.inventory_budget_exhausted,
+                "inventory_ms":profile.inventory_time.as_secs_f64()*1000.0,
+                "neighbor_candidates":profile.neighbor_candidates,
                 "split_ms":profile.split.as_secs_f64()*1000.0,
                 "encode_ms":profile.encode.as_secs_f64()*1000.0,
                 "recall_ms":profile.recall.as_secs_f64()*1000.0,
+                "vector_ms":profile.vector.as_secs_f64()*1000.0,
                 "rerank_ms":profile.rerank.as_secs_f64()*1000.0,
                 "yuanbao_ms":profile.model_scoring.as_secs_f64()*1000.0
             });
+            if debug_recall {
+                timings["bm25_keywords"] = json!(profile.bm25_keywords);
+                let hits = |lane: &[memoryh::qwen::RecallHit]| {
+                    lane.iter()
+                        .enumerate()
+                        .map(|(i, hit)| json!({"id":hit.id, "rank":i+1, "score":hit.score}))
+                        .collect::<Vec<_>>()
+                };
+                timings["ranked_ids"] = json!(profile.ranked_ids);
+                timings["inventory_facts"] = json!(profile.inventory_facts);
+                timings["recall_lanes"] = json!(profile.variants.iter().zip(&profile.recall_lanes)
+                    .map(|(question, lane)| json!({"query":question, "vector":hits(&lane.vector), "keyword":hits(&lane.keyword)}))
+                    .collect::<Vec<_>>());
+            }
             let hits = profile.records;
             // The upstream formatter sorts by score. Preserve our final reranker order.
             let records: Vec<_> = hits.into_iter().enumerate().map(|(rank, hit)| json!({
@@ -118,11 +158,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let models = PathBuf::from(model_dir);
     let models = QwenModels::load(models.join("qwen"), models.join("yuanbao"), runtime, 4)?
         .with_recall_options(recall);
-    let store = QwenStore::open(dir, Options::default(), models)?;
+    let mut store = Some(QwenStore::open(dir, Options::default(), models.clone())?);
     let mut stdout = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let request = serde_json::from_str(&line?)?;
-        let response = handle(&store, request).unwrap_or_else(|e| json!({"error":e.to_string()}));
+        let response =
+            handle(&mut store, &models, request).unwrap_or_else(|e| json!({"error":e.to_string()}));
         writeln!(stdout, "{response}")?;
         stdout.flush()?;
     }
