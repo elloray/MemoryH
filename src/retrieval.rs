@@ -86,6 +86,8 @@ pub(crate) struct RetrievalIndex {
     // Only live vectors, ordered by insertion generation for bounded delta scans.
     #[cfg(feature = "qwen")]
     vector_ids: im::OrdMap<u64, String>,
+    #[cfg(feature = "qwen")]
+    user_turns: im::HashSet<u64>,
     lexicon: im::HashMap<Arc<str>, u64>,
     postings: im::HashMap<u64, PostingList>,
     names: im::HashMap<u64, String>,
@@ -150,6 +152,13 @@ impl RetrievalIndex {
         }
         let number = self.next_doc;
         self.next_doc += 1;
+        #[cfg(feature = "qwen")]
+        if body
+            .split_once(':')
+            .is_some_and(|(role, _)| role.trim().eq_ignore_ascii_case("user"))
+        {
+            self.user_turns.insert(number);
+        }
         self.names.insert(number, id.to_owned());
         let mut term_ids = Vec::with_capacity(terms.len());
         for (term, frequency) in terms {
@@ -207,6 +216,8 @@ impl RetrievalIndex {
 
     pub(crate) fn remove(&mut self, id: &str) {
         if let Some(document) = self.documents.remove(id) {
+            #[cfg(feature = "qwen")]
+            self.user_turns.remove(&document.number);
             if let Some(row) = document.vector {
                 #[cfg(feature = "qwen")]
                 self.vector_ids.remove(&row);
@@ -250,6 +261,15 @@ impl RetrievalIndex {
     }
 
     fn lexical_scores(&self, text: &str, limit: usize) -> Vec<(&String, f64)> {
+        self.lexical_scores_matching(text, limit, |_| true)
+    }
+
+    fn lexical_scores_matching(
+        &self,
+        text: &str,
+        limit: usize,
+        include: impl Fn(u64) -> bool,
+    ) -> Vec<(&String, f64)> {
         if self.total_terms == 0 || limit == 0 {
             return Vec::new();
         }
@@ -270,6 +290,9 @@ impl RetrievalIndex {
             let idf = ((count - matched + 0.5) / (matched + 0.5)).ln();
             let idf = if idf > 0.0 { idf } else { 1e-6 };
             for posting in postings {
+                if !include(posting.doc) {
+                    continue;
+                }
                 let frequency = f64::from(posting.frequency);
                 let len = f64::from(posting.length);
                 let score =
@@ -316,6 +339,11 @@ impl RetrievalIndex {
         &self.documents[id].key
     }
 
+    #[cfg(feature = "qwen")]
+    pub(crate) fn embedding_of(&self, id: &str) -> Option<&[f32]> {
+        self.vector(self.documents.get(id)?)
+    }
+
     /// Use one immutable generation for both channels and every query variant.
     #[cfg(feature = "qwen")]
     pub(crate) fn candidates(
@@ -323,6 +351,7 @@ impl RetrievalIndex {
         queries: &[Query<'_>],
         lib: &ScannLibrary,
         base: &ScannBase,
+        personal_category: Option<&str>,
     ) -> Result<RecallPool> {
         use std::collections::BTreeSet;
         use std::time::Instant;
@@ -344,8 +373,19 @@ impl RetrievalIndex {
             || {
                 queries
                     .par_iter()
-                    .map(|q| {
-                        self.lexical_scores(q.text, lib.options.keyword_limit)
+                    .enumerate()
+                    .map(|(i, q)| {
+                        let limit = lib.options.keyword_limit;
+                        let matches = if let Some(category) = personal_category
+                            .filter(|_| i + 1 == queries.len() && !self.user_turns.is_empty())
+                        {
+                            self.lexical_scores_matching(category, limit, |n| {
+                                self.user_turns.contains(&n)
+                            })
+                        } else {
+                            self.lexical_scores(q.text, limit)
+                        };
+                        matches
                             .into_iter()
                             .map(|(id, score)| RecallHit {
                                 id: id.clone(),
@@ -594,7 +634,7 @@ pub(crate) fn normalize(values: impl Iterator<Item = f32>) -> Option<Vec<f32>> {
     })
 }
 
-fn dot(left: &[f32], right: &[f32]) -> f32 {
+pub(crate) fn dot(left: &[f32], right: &[f32]) -> f32 {
     let mut sums = [0.; 8];
     let mut a = left.chunks_exact(8);
     let mut b = right.chunks_exact(8);
@@ -843,6 +883,32 @@ fn partition<'a>(mut ids: Vec<&'a str>, vectors: &BTreeMap<&str, &[f32]>) -> [Ve
 #[cfg(test)]
 mod lexical_tests {
     use super::*;
+    #[cfg(feature = "qwen")]
+    #[test]
+    fn personal_keyword_hits_follow_live_speaker_turns_across_corrections() {
+        let mut index = RetrievalIndex::default();
+        index.insert("u", "turn:0", "user: I joined a studio.", None);
+        index.insert("a", "turn:1", "assistant: The studio sounds good.", None);
+        let old = index.clone();
+        index.remove("u");
+        index.insert(
+            "updated",
+            "turn:0",
+            "assistant: The studio is closed.",
+            None,
+        );
+        let personal = |index: &RetrievalIndex| {
+            index
+                .lexical_scores_matching("studio", 1, |n| index.user_turns.contains(&n))
+                .into_iter()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(personal(&old), ["u"]);
+        assert!(personal(&index).is_empty());
+        assert_eq!(index.lexical("studio", 2).len(), 2);
+    }
+
     #[test]
     fn equal_bm25_scores_at_cutoff_keep_lexical_id_order() {
         let mut index = RetrievalIndex::default();
@@ -969,7 +1035,7 @@ mod candidate_tests {
                 embedding: Some(&[1., 0.]),
             };
             let base = ScannBase::build(&lib, &index).unwrap();
-            let ids = index.candidates(&[query], &lib, &base).unwrap().ids;
+            let ids = index.candidates(&[query], &lib, &base, None).unwrap().ids;
             assert_eq!(
                 ids,
                 (0..limit).map(|n| format!("v{n:02}")).collect::<Vec<_>>()
@@ -1006,6 +1072,7 @@ mod candidate_tests {
                     }],
                     &lib,
                     &base,
+                    None,
                 )
                 .unwrap()
                 .ids
@@ -1039,7 +1106,9 @@ mod candidate_tests {
             text: "ＮＪ０４２",
             embedding: Some(&[1., 0.]),
         };
-        let pool = index.candidates(&[query(), query()], &lib, &base).unwrap();
+        let pool = index
+            .candidates(&[query(), query()], &lib, &base, None)
+            .unwrap();
         assert_eq!(pool.ids, ["lex", "vec"]);
         assert_eq!(pool.lanes.len(), 2);
         for lane in pool.lanes {
@@ -1051,11 +1120,11 @@ mod candidate_tests {
         let old = index.clone();
         index.remove("vec");
         assert_eq!(
-            index.candidates(&[query()], &lib, &base).unwrap().ids,
+            index.candidates(&[query()], &lib, &base, None).unwrap().ids,
             ["lex"]
         );
         assert_eq!(
-            old.candidates(&[query()], &lib, &base).unwrap().ids,
+            old.candidates(&[query()], &lib, &base, None).unwrap().ids,
             ["lex", "vec"]
         );
     }

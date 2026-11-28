@@ -316,7 +316,7 @@ mod tests {
         let initial = manager.current();
         let before = store.retrieval_snapshot().unwrap();
         let ids = |base: &ScannBase, data: &RetrievalIndex| {
-            let pool = data.candidates(&[query()], &lib, base).unwrap();
+            let pool = data.candidates(&[query()], &lib, base, None).unwrap();
             pool.lanes[0]
                 .vector
                 .iter()

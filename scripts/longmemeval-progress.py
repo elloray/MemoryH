@@ -136,13 +136,10 @@ def main():
             v2 = args.out.resolve().parent / "lme-v2"
             locomo = v2.parent / "locomo-compare"
             everos = args.everos_out
-            if path == "/everos" and (everos / "retrieval-status.json").is_file():
+            if path == "/everos":
                 body = PAGE.with_name("longmemeval-everos-progress.html").read_bytes()
                 typ = "text/html; charset=utf-8"
-            elif (
-                path == "/everos-status.json"
-                and (everos / "retrieval-status.json").is_file()
-            ):
+            elif path == "/everos-status.json":
                 body = json.dumps(
                     longmemeval_everos_progress.snapshot(everos, locked)
                 ).encode()

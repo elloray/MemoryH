@@ -16,7 +16,7 @@ fn select_inventory(
     options: InventoryOptions,
 ) -> InventorySelection {
     let window = options.select(order, k, |_| true);
-    crate::qwen::select_inventory(splitter, asked, context, records, order, window)
+    crate::qwen::select_inventory(splitter, asked, context, records, order, window, None)
 }
 
 // Exercise the production chat request and JSON decoding on a loopback socket.
@@ -88,6 +88,25 @@ fn record(id: &str, body: String) -> Record {
 
 fn input(request: &Value) -> Value {
     serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn aliases_for_a_single_count_create_only_a_recall_probe() {
+    let query = "How many different libraries have I joined?";
+    with_model(
+        |request| {
+            assert_eq!(request["messages"][0]["content"], PERSONAL_INVENTORY_PLAN);
+            assert_eq!(input(request)["category"], "library");
+            answer(json!({"keywords":["library","reading room"],
+            "subquestions":["Which reading rooms did I visit?", "What library should I join?"]}))
+        },
+        |splitter| {
+            let plan = splitter.plan(query).unwrap();
+            assert_eq!(plan.variants, [query]);
+            assert_eq!(plan.personal_category.as_deref(), Some("library"));
+            assert!(plan.inventory_probe.unwrap().contains("reading room"));
+        },
+    );
 }
 
 #[test]
@@ -255,7 +274,8 @@ fn short_sentence_groups_ground_each_mention_against_its_own_source_and_recover_
                 }
                 other => panic!("unexpected request {other}"),
             },
-            |splitter| {
+            |mut splitter| {
+                splitter.chunk_timeout = Duration::from_millis(300);
                 let records = [
                     record("a", "I have a lamp.".into()),
                     record("b", "I have a chair.".into()),
@@ -283,6 +303,95 @@ fn short_sentence_groups_ground_each_mention_against_its_own_source_and_recover_
                 );
             },
         );
+    }
+}
+
+#[test]
+fn slow_or_budget_limited_groups_skip_four_originals_without_fanning_out() {
+    for timeout in [false, true] {
+        let groups = std::sync::atomic::AtomicUsize::new(0);
+        with_model(
+            |request| {
+                if request["messages"][0]["content"] == SHORT_FACT_INSTRUCTION {
+                    groups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if timeout {
+                        thread::sleep(Duration::from_millis(350));
+                    }
+                    return completion("length", "");
+                }
+                let payload = input(request);
+                assert_eq!(payload["passages"][0]["text"], "I own a radio.");
+                answer(json!({"facts":[fact("radio")]}))
+            },
+            |mut splitter| {
+                splitter.chunk_timeout = if timeout {
+                    Duration::from_millis(150)
+                } else {
+                    Duration::from_secs(8)
+                };
+                let records = ["rug", "cup", "pen", "chair", "radio"]
+                    .map(|name| record(name, format!("I own a {name}.")));
+                let selected = select_inventory(
+                    &splitter,
+                    "What do I own?",
+                    &QueryContext::default(),
+                    &records,
+                    &mut vec![0, 1, 2, 3, 4],
+                    5,
+                    InventoryOptions {
+                        window: 5,
+                        budget: Duration::from_secs(5),
+                    },
+                );
+                assert_eq!(selected.skipped_chunks, 4);
+                assert!(selected.facts["radio"].contains("radio"));
+                assert!(!selected.budget_exhausted);
+            },
+        );
+        assert_eq!(groups.into_inner(), 1);
+    }
+}
+
+#[test]
+fn batched_identity_decisions_use_only_earlier_candidates_and_keep_partial_evidence() {
+    for truncated in [false, true] {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        with_model(
+            |request| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let payload = input(request);
+                assert_eq!(payload["compare"].as_array().unwrap().len(), 2);
+                if truncated {
+                    completion("length", "")
+                } else {
+                    answer(json!({"2":1, "3":2}))
+                }
+            },
+            |splitter| {
+                let facts = [
+                    ("city pass", "I renewed my city pass."),
+                    ("city pass", "I used my city pass."),
+                    ("city pass", "I found my city pass."),
+                    ("kayak", "I bought a kayak."),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, quote))| (i, InventoryFact::new(name, quote, "", None)))
+                .collect::<Vec<_>>();
+                let ids = splitter
+                    .identify_batch(
+                        "What do I own?",
+                        &facts,
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .unwrap();
+                assert_eq!(ids[0].as_deref(), Some("city pass"));
+                assert_eq!(ids[1].as_deref(), (!truncated).then_some("city pass"));
+                assert_eq!(ids[2], ids[1]);
+                assert_eq!(ids[3].as_deref(), Some("kayak"));
+            },
+        );
+        assert_eq!(calls.into_inner(), 1);
     }
 }
 

@@ -76,7 +76,7 @@ impl QueryContext {
 
 /// A dated source can span multiple sessions. Only a structured logical turn
 /// key supplies a session and ordinal (also across replacement record IDs).
-fn turn(key: &str) -> Option<(&str, u64, usize)> {
+pub(super) fn turn(key: &str) -> Option<(&str, u64, usize)> {
     [":", "_c"].into_iter().find_map(|separator| {
         let (session, number) = key.rsplit_once(separator)?;
         if session.is_empty() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {

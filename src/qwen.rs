@@ -1,7 +1,9 @@
 //! Local Qwen semantic recall, independent keyword recall and cross-encoder reranking.
 mod encoder;
 mod evidence;
+mod inventory;
 pub use evidence::{Date, QueryContext, session_date};
+use rayon::prelude::*;
 pub use splitter::QueryIntent;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -116,7 +118,7 @@ impl QwenModels {
             recall: RecallOptions::default(),
             aspect_limit: positive_setting("MEMORYH_ASPECT_CANDIDATES", 40)?,
             inventory: InventoryOptions {
-                window: positive_setting("MEMORYH_INVENTORY_WINDOW", 20)?,
+                window: positive_setting("MEMORYH_INVENTORY_WINDOW", 40)?,
                 budget: Duration::from_secs(
                     positive_setting("MEMORYH_INVENTORY_BUDGET_SECS", 30)? as u64
                 ),
@@ -241,6 +243,7 @@ impl QwenStore {
         });
         let (plan, split) = plan?;
         let (mut vectors, mut encode) = direct?;
+        let personal = plan.personal_category.is_some();
         let mut variants = plan.variants;
         if plan.intent == QueryIntent::Recommendation {
             let angle = if question
@@ -253,6 +256,12 @@ impl QwenStore {
             };
             variants.insert(1, format!("{question}\n{angle}"));
         }
+        let rerank_queries = variants.len();
+        let category_lane = plan
+            .inventory_probe
+            .as_ref()
+            .and(plan.personal_category.as_deref());
+        variants.extend(plan.inventory_probe);
         let k = k.unwrap_or(if plan.intent == QueryIntent::Inventory {
             5
         } else {
@@ -260,15 +269,21 @@ impl QwenStore {
         });
         let now = Instant::now();
         // INT8 query embeddings retain singleton activation ranges.
-        for variant in &variants[1..] {
-            vectors.extend(self.models.encoder.embed(&[variant])?);
-        }
+        let additional: Result<Vec<_>> = variants[1..]
+            .par_iter()
+            .map(|variant| self.models.encoder.embed(&[variant]))
+            .collect();
+        vectors.extend(additional?.into_iter().flatten());
         encode += now.elapsed();
         let start = Instant::now();
-        let lexical = std::iter::once(question)
-            .chain(plan.keywords.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let lexical = if personal {
+            inventory::inventory_lexical(question, &plan.keywords)
+        } else {
+            std::iter::once(question)
+                .chain(plan.keywords.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         let queries: Vec<_> = variants
             .iter()
             .zip(&vectors)
@@ -278,7 +293,7 @@ impl QwenStore {
                 embedding: Some(embedding),
             })
             .collect();
-        let mut pool = snapshot.candidates(&queries, &self.scann.library, &base)?;
+        let mut pool = snapshot.candidates(&queries, &self.scann.library, &base, category_lane)?;
         let whole = &pool.lanes[0];
         let whole_head: BTreeSet<_> = whole
             .vector
@@ -306,19 +321,30 @@ impl QwenStore {
         pool.ids.sort_unstable();
         pool.ids.dedup();
         let neighbor_candidates = pool.ids.len() - original_count;
-        let scopes: Vec<_> = pool.lanes[1..]
+        let scopes: Vec<_> = pool.lanes[1..rerank_queries]
             .iter()
             .map(|lane| aspect_candidates(&pool.ids, lane, &whole_head, self.models.aspect_limit))
             .collect();
         drop(heads);
         drop(base);
-        drop(snapshot);
+        let inventory_index = personal.then_some(snapshot);
         let records = self.store.recalled_records(&pool.ids)?;
         let recall = start.elapsed();
         let candidate_count = records.len();
         let start = Instant::now();
-        let documents = evidence::documents(context, &records);
-        let questions: Vec<_> = variants.iter().map(|q| context.query(q)).collect();
+        let focus =
+            personal.then(|| inventory::InventoryPassages::new(&records, question, &plan.keywords));
+        let documents = match &focus {
+            Some(passages) => passages.documents(context, &records),
+            None => evidence::documents(context, &records),
+        };
+        let mut questions: Vec<_> = variants.iter().map(|q| context.query(q)).collect();
+        let asked = context.query(question);
+        if personal {
+            // Keep the original subject, tense and qualifying actions in the main score.
+            let target = &question.trim_start()["how many ".len()..];
+            questions[0] = context.query(&format!("Which {target}"));
+        }
         let mut pairs: Vec<_> = documents
             .iter()
             .map(|doc| (questions[0].as_str(), doc.as_str()))
@@ -353,18 +379,44 @@ impl QwenStore {
         let mut order = evidence::evidence_order(direct, &aspects);
         evidence::diversify(&mut order, &records, k);
         evidence::retain_channel_winners(&mut order, &pool.ids, &pool.lanes[0], k);
+        if let (Some(passages), Some(index)) = (&focus, inventory_index) {
+            let vectors = pool
+                .ids
+                .iter()
+                .map(|id| index.embedding_of(id))
+                .collect::<Vec<_>>();
+            passages.fuse(&mut order, &records, &pool.lanes[0], &vectors);
+        }
         let inventory_start = Instant::now();
         let inventory = if plan.intent == QueryIntent::Inventory {
-            let window = self.models.inventory.select(&order, k, |i| {
-                !yuanbao || direct[i] >= 0. || aspects.iter().any(|scores| scores[i] >= 0.)
+            let mut window = self.models.inventory.select(&order, k, |i| {
+                !yuanbao
+                    || direct[i] >= 0.
+                    || aspects.iter().any(|scores| scores[i] >= 0.)
+                    || focus.as_ref().is_some_and(|p| p.supports(i))
             });
+            let extraction_focus = focus.as_ref().filter(|p| {
+                candidate_count > self.models.inventory.window
+                    && window
+                        .indices
+                        .iter()
+                        .filter(|&&i| p.best(i).is_some())
+                        .take(4)
+                        .count()
+                        == 4
+            });
+            if let Some(passages) = extraction_focus {
+                window.indices.retain(|&i| passages.best(i).is_some());
+                window.indices.truncate(window.slots.clamp(4, 12));
+            }
             select_inventory(
                 &self.models.splitter,
-                &questions[0],
+                &asked,
                 context,
                 &records,
                 &mut order,
                 window,
+                extraction_focus,
             )
         } else {
             InventorySelection::default()
@@ -465,6 +517,7 @@ fn select_inventory(
     records: &[Record],
     order: &mut Vec<usize>,
     window: InventoryWindow,
+    focus: Option<&inventory::InventoryPassages<'_>>,
 ) -> InventorySelection {
     use splitter::CompletionError;
     let mut result = InventorySelection::default();
@@ -500,22 +553,33 @@ fn select_inventory(
             (
                 (assistant, long),
                 i,
-                splitter::chunks(body).take(if list { 1 } else { usize::MAX }),
+                splitter::chunks(focus.and_then(|p| p.best(i)).unwrap_or(body)).take(if list {
+                    1
+                } else {
+                    usize::MAX
+                }),
             )
         })
         .collect();
     work.sort_by_key(|(priority, _, _)| *priority);
     let mut known = Vec::new();
+    let mut pending = Vec::new();
     let mut facts = vec![BTreeSet::new(); records.len()];
     'rounds: loop {
-        let round: Vec<_> = work
+        let (lists, round): (Vec<_>, Vec<_>) = work
             .iter_mut()
             .filter_map(|(_, i, chunks)| chunks.next().map(|c| (*i, c)))
-            .collect();
-        if round.is_empty() {
+            .partition(|&(i, text)| focus.is_some_and(|p| p.enumerates(i, text)));
+        if lists.is_empty() && round.is_empty() {
             break;
         }
-        for group in round.chunks(4) {
+        // Give an explicit list its own item-array extraction. Group short
+        // statements across the remaining originals to share the request.
+        for (group, compact) in lists
+            .chunks(1)
+            .map(|g| (g, false))
+            .chain(round.chunks(4).map(|g| (g, true)))
+        {
             if Instant::now() >= deadline {
                 result.budget_exhausted = true;
                 break 'rounds;
@@ -523,24 +587,35 @@ fn select_inventory(
             let sources: Vec<_> = group
                 .iter()
                 .map(|&(i, text)| splitter::InventoryChunk {
-                    text,
+                    // A short original can name the category or owner in the sentence before its list.
+                    text: if !compact && records[i].memory.body.len() <= splitter::CHUNK_BYTES {
+                        &records[i].memory.body
+                    } else {
+                        text
+                    },
                     header: context.header(&records[i]),
                     day: context.date_of(&records[i]),
                 })
                 .collect();
-            let extracted = splitter.extract_group(asked, &sources, deadline);
-            for (&(i, _), extraction) in group.iter().zip(extracted) {
-                let items = match extraction {
-                    Ok(items) => items,
-                    Err(CompletionError::Timeout | CompletionError::Truncated) => {
-                        result.skipped_chunks += 1;
-                        continue;
-                    }
-                    Err(CompletionError::Failed(error)) => {
+            let personal_statements = compact
+                && focus.is_some_and(|p| group.iter().all(|&(i, text)| p.best(i) == Some(text)));
+            let extracted =
+                match splitter.extract_group(asked, &sources, deadline, personal_statements) {
+                    Ok(groups) => groups,
+                    Err(error) => {
                         result.fallback = Some(error.to_string());
                         return result;
                     }
                 };
+            for (&(i, _), extraction) in group.iter().zip(extracted) {
+                let splitter::ExtractedChunk::Verified(items) = extraction else {
+                    result.skipped_chunks += 1;
+                    continue;
+                };
+                if focus.is_some() {
+                    pending.extend(items.into_iter().map(|fact| (i, fact)));
+                    continue;
+                }
                 for item in items {
                     match splitter.identify(asked, item, &mut known, deadline) {
                         Ok(identity) => {
@@ -553,6 +628,23 @@ fn select_inventory(
                         }
                     }
                 }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        match splitter.identify_batch(asked, &pending, deadline) {
+            Ok(identities) => {
+                for ((i, _), identity) in pending.into_iter().zip(identities) {
+                    if let Some(id) = identity {
+                        facts[i].insert(id);
+                    } else {
+                        result.skipped_matches += 1;
+                    }
+                }
+            }
+            Err(error) => {
+                result.fallback = Some(error.to_string());
+                return result;
             }
         }
     }

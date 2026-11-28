@@ -1,5 +1,6 @@
 """Run native MemoryH retrieval on the original 500 isolated LongMemEval-S histories."""
 
+import argparse
 import fcntl
 import importlib.util
 import json
@@ -25,8 +26,6 @@ from longmemeval_everos_common import (
     put,
 )
 
-adapter = load_adapter()
-
 LEGACY_SETTINGS = {
     "MEMORYH_ASPECT_CANDIDATES": "128",
     "MEMORYH_INVENTORY_WINDOW": "20",
@@ -34,6 +33,7 @@ LEGACY_SETTINGS = {
 }
 DEFAULT_SETTINGS = {
     **LEGACY_SETTINGS,
+    "MEMORYH_INVENTORY_WINDOW": "40",
     "MEMORYH_ASPECT_CANDIDATES": "40",
     "MEMORYH_YUANBAO_BATCH_SIZE": "16",
     "MEMORYH_ENCODER_INSTANCES": "2",
@@ -86,7 +86,7 @@ class Progress:
 def build_index(unit, address, binary, resources, progress, batch_size, settings):
     number = unit["index"] + 1
     turns = []
-    for session in adapter.sessions_of(unit):
+    for session in load_adapter().sessions_of(unit):
         for msg in session["messages"]:
             date = datetime.fromtimestamp(msg["timestamp_ms"] / 1000, UTC).isoformat()
             turns.append(
@@ -242,13 +242,17 @@ def run_pipeline(units, addr, binary, batch_size, settings):
             previous.result()
 
 
-def main():
-    units = adapter.load_units(str(DATA))
+def main(prepare_only):
+    units = load_adapter().load_units(str(DATA))
     if len(units) != 500 or len({u["qa"][0]["question_id"] for u in units}) != 500:
         raise ValueError("expected 500 unique questions")
     bench = module("scann_bench", ROOT / "scripts/benchmark-scann.py")
     binary = OUT / "memoryh-native"
-    if not binary.exists():
+    mf = OUT / "retrieval-config.json"
+    prior = json.loads(mf.read_text()) if mf.exists() else None
+    if prior is not None and not binary.is_file():
+        raise RuntimeError(f"Frozen native worker missing from {OUT}")
+    if prior is None:
         bench.prepare(ROOT / "target/memoryh-models", example="locomo_qwen")
         temporary = binary.with_suffix(".tmp")
         shutil.copy2(ROOT / "target/release/examples/locomo_qwen", temporary)
@@ -265,8 +269,6 @@ def main():
             ROOT / "Cargo.lock",
         ]
     }
-    mf = OUT / "retrieval-config.json"
-    prior = json.loads(mf.read_text()) if mf.exists() else None
     settings = prior.get("native_settings", LEGACY_SETTINGS) if prior else DEFAULT_SETTINGS
     manifest = {
         "data_sha256": SHA,
@@ -288,6 +290,18 @@ def main():
         "splitter_slots": 4,
         "cache_prompt": True,
     }
+    if prior is None or "runtime_sha256" in prior:
+        mps = ROOT / "target/yuanbao-mps"
+        worker = "yuanbao-mps-v2" if (mps / "yuanbao-mps-v2").is_file() else "yuanbao-mps"
+        models = ROOT / "target/memoryh-models"
+        paths = [mps / worker, mps / f"{worker}.pt", models / "qwen/model_int8.onnx",
+                 models / "qwen/tokenizer.json", models / "yuanbao/tokenizer.json",
+                 models / "splitter" / bench.GGUF, bench.DEPS / "llama/llama-server",
+                 bench.DEPS / "build/libscann_core.dylib",
+                 ROOT / "target/ort-cpu/build/Release/libonnxruntime.1.32.0.dylib"]
+        manifest["runtime_sha256"] = {str(p.relative_to(ROOT)): digest(p) for p in paths}
+        if prior and prior["runtime_sha256"] != manifest["runtime_sha256"]:
+            raise RuntimeError(f"Model or runtime changed for frozen run {OUT}")
     if prior is not None:
         # Resume using the frozen run's original ingestion and inference settings.
         for key, old_default in (("insert_batch", 16), ("splitter_slots", 1), ("cache_prompt", False)):
@@ -308,6 +322,9 @@ def main():
             raise RuntimeError("different retrieval configuration")
     else:
         put(mf, manifest)
+    if prepare_only:
+        print(f"Prepared {OUT} ({manifest['native_sha256']})")
+        return
     execution = OUT / "parallel-start.json"
     if not execution.exists():
         put(
@@ -337,6 +354,11 @@ def main():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prepare-only", action="store_true",
+                        help="verify the inputs and freeze the native worker and settings, then exit")
+    args = parser.parse_args()
+    OUT.mkdir(parents=True, exist_ok=True)
     with (OUT / "retrieval.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        main()
+        main(args.prepare_only)

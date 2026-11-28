@@ -1,5 +1,7 @@
+mod identity;
 use super::evidence::{Date, session_date};
 use crate::{Error, Result};
+use identity::Matches;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{
@@ -20,6 +22,13 @@ const INSTRUCTION: &str = concat!(
     "单个事实，或只有一种收录条件的清点题，subquestions 必须是空数组。清点题若明确并列两种动作或状态，分别检索各自的证据。不要生成背景知识、同义追问或后续任务。",
     "subquestions 为零或二至四条，不补充事实。keywords 写二至四个同语言的核心实体、简称或同义词。英文名词用单数，补充说话者可能使用的另一种动作或身份表达，不写 count 等问题类型，不猜答案。",
 );
+const PERSONAL_INVENTORY_PLAN: &str = concat!(
+    "Find everyday synonyms for the supplied category in a personal history search. In keywords include the category, ",
+    "then two or three alternate nouns, professional terms or abbreviations for the same kind of entity. ",
+    "For example, for 'novel' return ['novel', 'book', 'fiction']; for 'train' return ['train','railway','rail']. ",
+    "Do not put actions, counts, concrete examples, names, or near-identical inflections in keywords. ",
+    "Only return subquestions when the full question has explicitly independent conditions. Keep the language of the question.",
+);
 const FACT_INSTRUCTION: &str = concat!(
     "Read these numbered sentences. An inventory asks for a list of specific items. ",
     "For each evidence sentence, copy all the individual item names from that sentence into its items array. ",
@@ -33,6 +42,14 @@ const SHORT_FACT_INSTRUCTION: &str = concat!(
     "mention 必须是所问类别的物品或活动的具体名词短语。举例：‘昨天买了两把蓝伞’清点购买物时摘‘蓝伞’，日期、地点、用途都不是物品。",
     "保留同一实例在不同原句中的提及，稍后统一去重。类别、主体和状态都符合问题才标 confirmed。问已发生则排除仅有计划，问待办理则保留明确未完成的实例。否定、类别不符或仅有建议标 excluded。",
     "event_day 仅限已发生的单日活动，逐字摘取该句的发生日。原句说昨天就写昨天，不换算成会话日期。其他情况填空字符串。无符合项返回空数组。",
+);
+const PERSONAL_FACT_INSTRUCTION: &str = concat!(
+    "Each numbered passage is a separate personal statement. Return only sources that explicitly ",
+    "describe a qualifying item in the speaker's own experience. Copy the most specific identifying ",
+    "noun phrase for each such item verbatim into items. A standalone category, a count, and a ",
+    "suggestion are insufficient. Respect who did what and whether it is completed or pending. ",
+    "For a dated single-day event copy its occurrence day verbatim into event_day, otherwise use ",
+    "an empty string. Return an empty facts array when none qualify.",
 );
 const MATCH_INSTRUCTION: &str = concat!(
     "合并用户日记中的清点记录。将新条目与候选清单比较，match 返回同一实例的候选编号（从 1 开始），都不匹配返回 0。",
@@ -68,6 +85,11 @@ impl InventoryFact {
     }
 }
 
+pub(super) enum ExtractedChunk {
+    Verified(Vec<InventoryFact>),
+    Skipped,
+}
+
 pub(super) struct InventoryChunk<'a> {
     pub text: &'a str,
     pub header: String,
@@ -76,15 +98,17 @@ pub(super) struct InventoryChunk<'a> {
 
 impl InventoryChunk<'_> {
     fn single_sentence(&self) -> bool {
-        let end = ['.', '?', '!', '。', '？', '！'];
         let text = self.text.trim();
-        text.len() <= 320 && text.ends_with(end) && !text.trim_end_matches(end).contains(end)
+        text.len() <= 480
+            && text.ends_with(['.', '?', '!', '。', '？', '！'])
+            && evidence_sentences(text).nth(1).is_none()
     }
 }
 
 enum Passages {
     OneOriginal,
     SeparateOriginals,
+    PersonalStatements,
 }
 
 pub(super) enum CompletionError {
@@ -144,6 +168,8 @@ pub(super) struct Plan {
     pub intent: QueryIntent,
     pub variants: Vec<String>,
     pub keywords: Vec<String>,
+    pub personal_category: Option<String>,
+    pub inventory_probe: Option<String>,
 }
 
 #[derive(Clone)]
@@ -187,6 +213,47 @@ impl Splitter {
             "subquestions":{"type":"array","items":{"type":"string"},"maxItems":4},
             "keywords":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4}
         },"required":["intent","subquestions","keywords"],"additionalProperties":false});
+        if personal_count(query) {
+            let target = &query.trim_start()["how many ".len()..];
+            let category = super::inventory::counted_category(target);
+            let mut schema = schema;
+            schema["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("intent");
+            schema["required"] = json!(["keywords", "subquestions"]);
+            let input = json!({"category":category, "question":query});
+            let mut output = self.complete(
+                PERSONAL_INVENTORY_PLAN,
+                &input.to_string(),
+                schema,
+                512,
+                None,
+            )?;
+            output["intent"] = json!("inventory");
+            let mut plan = parse(query, &output)?;
+            // Splitting a simple count into synonyms can change what is counted.
+            // Keep only independent clauses grounded in the question's own conditions.
+            let lower = target.to_ascii_lowercase();
+            if lower.contains(" or ") || lower.contains(" and ") {
+                let conditions: HashSet<_> = super::inventory::inventory_terms(target)
+                    .filter(|term| !category.split_whitespace().any(|word| word == term))
+                    .collect();
+                plan.variants.retain(|v| {
+                    v == query
+                        || super::inventory::inventory_terms(v).any(|t| conditions.contains(&t))
+                });
+            } else {
+                plan.variants.truncate(1);
+            }
+            if plan.variants.len() < 3 {
+                plan.variants.truncate(1);
+                let aliases = plan.keywords.join(", ");
+                plan.inventory_probe = Some(format!("Which {target} ({aliases})"));
+            }
+            plan.personal_category = Some(category);
+            return Ok(plan);
+        }
         let output = self.complete(INSTRUCTION, query, schema, 512, None)?;
         parse(query, &output)
     }
@@ -196,25 +263,49 @@ impl Splitter {
         query: &str,
         chunks: &[InventoryChunk<'_>],
         deadline: Instant,
-    ) -> Vec<std::result::Result<Vec<InventoryFact>, CompletionError>> {
-        // The complete sentence is already a verbatim quote. Ask for its
-        // index and mention once for several short originals.
-        if chunks.len() > 1
-            && chunks.iter().all(InventoryChunk::single_sentence)
-            && let Ok(groups) = self.indexed_facts(
-                Passages::SeparateOriginals,
+        personal_statements: bool,
+    ) -> Result<Vec<ExtractedChunk>> {
+        // Every short original has its own source index in the grouped response.
+        let grouped = if personal_statements {
+            Some(Passages::PersonalStatements)
+        } else if chunks.len() > 1 && chunks.iter().all(InventoryChunk::single_sentence) {
+            Some(Passages::SeparateOriginals)
+        } else {
+            None
+        };
+        if let Some(kind) = grouped {
+            match self.indexed_facts(
+                kind,
                 query,
                 chunks,
                 deadline,
                 self.chunk_timeout.saturating_mul(2),
-            )
-        {
-            return groups.into_iter().map(Ok).collect();
+            ) {
+                Ok(groups) => {
+                    return Ok(groups.into_iter().map(ExtractedChunk::Verified).collect());
+                }
+                Err(CompletionError::Failed(error)) => return Err(error),
+                Err(CompletionError::Truncated)
+                    if deadline.saturating_duration_since(Instant::now()) >= self.chunk_timeout => {
+                }
+                // A timed-out request can still be running on the server. Only retry
+                // a truncated reply when a full single-chunk attempt fits.
+                Err(CompletionError::Timeout | CompletionError::Truncated) => {
+                    return Ok(chunks.iter().map(|_| ExtractedChunk::Skipped).collect());
+                }
+            }
         }
-        // Recover individual chunks independently if a grouped reply is incomplete.
         chunks
             .par_iter()
-            .map(|c| self.extract_chunk(query, c.text, &c.header, c.day, deadline))
+            .map(
+                |c| match self.extract_chunk(query, c.text, &c.header, c.day, deadline) {
+                    Ok(items) => Ok(ExtractedChunk::Verified(items)),
+                    Err(CompletionError::Timeout | CompletionError::Truncated) => {
+                        Ok(ExtractedChunk::Skipped)
+                    }
+                    Err(CompletionError::Failed(error)) => Err(error),
+                },
+            )
             .collect()
     }
 
@@ -232,6 +323,11 @@ impl Splitter {
                 "items",
                 json!({"type":"array","items":{"type":"string"}}),
             ),
+            Passages::PersonalStatements => (
+                PERSONAL_FACT_INSTRUCTION,
+                "items",
+                json!({"type":"array","items":{"type":"string"}}),
+            ),
             Passages::SeparateOriginals => {
                 (SHORT_FACT_INSTRUCTION, "mention", json!({"type":"string"}))
             }
@@ -242,10 +338,17 @@ impl Splitter {
             .map(|(i, c)| json!({"source":i,"date":c.day.map(|d| d.to_string()),"text":c.text}))
             .collect();
         let input = json!({"question":query,"passages":passages});
+        let mut properties = json!({"source":{"type":"integer","minimum":0,"maximum":chunks.len()-1},
+            (field):value,"event_day":{"type":"string"}});
+        let mut required = vec!["source", field];
+        let confirmed_only = matches!(kind, Passages::PersonalStatements);
+        if !confirmed_only {
+            properties["status"] = json!({"type":"string","enum":["confirmed","excluded"]});
+            required.push("status");
+        }
+        required.push("event_day");
         let schema = json!({"type":"object","properties":{"facts":{"type":"array","items":{"type":"object",
-            "properties":{"source":{"type":"integer","minimum":0,"maximum":chunks.len()-1},
-            (field):value,"status":{"type":"string","enum":["confirmed","excluded"]},"event_day":{"type":"string"}},
-            "required":["source",field,"status","event_day"],"additionalProperties":false}}},
+            "properties":properties,"required":required,"additionalProperties":false}}},
             "required":["facts"],"additionalProperties":false});
         let result = self.complete(
             instruction,
@@ -265,11 +368,11 @@ impl Splitter {
                 .filter(|&n| n < chunks.len())
                 .ok_or_else(|| CompletionError::failed("invalid inventory source"))?;
             let c = &chunks[i];
-            if item["status"] != "confirmed" {
+            if !confirmed_only && item["status"] != "confirmed" {
                 continue;
             }
             let names = match kind {
-                Passages::OneOriginal => item[field]
+                Passages::OneOriginal | Passages::PersonalStatements => item[field]
                     .as_array()
                     .map(Vec::as_slice)
                     .ok_or_else(|| CompletionError::failed("missing inventory items"))?,
@@ -324,34 +427,10 @@ impl Splitter {
         known: &mut Vec<InventoryFact>,
         deadline: Instant,
     ) -> std::result::Result<String, CompletionError> {
-        let mut candidates = Vec::new();
-        for previous in known.iter() {
-            if matches!((fact.event_day, previous.event_day), (Some(a), Some(b)) if a != b) {
-                continue;
-            }
-            if fact.quote == previous.quote && fact.session == previous.session {
-                if fact.folded_label == previous.folded_label {
-                    return Ok(previous.identity.clone());
-                }
-                // Distinct items explicitly enumerated together are separate instances.
-                continue;
-            }
-            let overlap = previous.terms.intersection(&fact.terms).count();
-            let same_label = previous.folded_label == fact.folded_label;
-            let named_in_evidence = previous.terms.intersection(&fact.terms).any(|term| {
-                previous.folded_label.contains(term) || fact.folded_label.contains(term)
-            });
-            // Sharing only a place or purchase vocabulary is insufficient. A
-            // paraphrase without a shared name needs substantially overlapping evidence.
-            let close_quote =
-                overlap >= 3 && overlap * 4 >= 3 * previous.terms.len().min(fact.terms.len());
-            if same_label || named_in_evidence || close_quote {
-                candidates.push((same_label, overlap, previous));
-            }
-        }
-        candidates
-            .sort_by_key(|&(same_label, overlap, _)| std::cmp::Reverse((same_label, overlap)));
-        candidates.truncate(4);
+        let candidates = match fact.matches(known.iter()) {
+            Matches::Exact(i) => return Ok(known[i].identity.clone()),
+            Matches::Candidates(indices) => indices,
+        };
         if !candidates.is_empty() {
             let summary = |item: &InventoryFact| {
                 json!({"名称":item.label,
@@ -359,7 +438,7 @@ impl Splitter {
                 "发生日":item.event_day.map(|d| d.to_string())})
             };
             let input = json!({"问题":query, "新条目":summary(&fact),
-                "候选":candidates.iter().map(|(_,_,item)| summary(item)).collect::<Vec<_>>()});
+                "候选":candidates.iter().map(|&i| summary(&known[i])).collect::<Vec<_>>()});
             let schema = json!({"type":"object","properties":{"match":{"type":"integer","minimum":0,
                 "maximum":candidates.len()}},"required":["match"],"additionalProperties":false});
             let result = self.complete(
@@ -374,7 +453,7 @@ impl Splitter {
                 .filter(|&n| n <= candidates.len() as u64)
                 .ok_or_else(|| CompletionError::failed("invalid identity match"))?;
             if index > 0 {
-                return Ok(candidates[index as usize - 1].2.identity.clone());
+                return Ok(known[candidates[index as usize - 1]].identity.clone());
             }
         }
         let mut suffix = 2;
@@ -608,7 +687,7 @@ fn occurrence_day(span: &str, quote: &str, session: Option<Date>) -> Option<Date
 
 // A source index lets multiple items share their exact quote without asking the
 // model to generate the same long sentence for each item.
-fn evidence_sentences(mut text: &str) -> impl Iterator<Item = &str> {
+pub(super) fn evidence_sentences(mut text: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         loop {
             if text.is_empty() {
@@ -737,6 +816,8 @@ fn parse(query: &str, decoded: &Value) -> Result<Plan> {
         intent,
         variants,
         keywords,
+        personal_category: None,
+        inventory_probe: None,
     })
 }
 

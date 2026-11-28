@@ -8,12 +8,13 @@ import os
 import shutil
 import sys
 import tempfile
+from functools import cache
 from pathlib import Path
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(
-    os.environ.get("MEMORYH_EVEROS_OUT", ROOT / "target/lme-s-everos-20261128-r2")
+    os.environ.get("MEMORYH_EVEROS_OUT", ROOT / "target/lme-s-everos-optimized")
 ).expanduser().resolve()
 CACHED_INPUTS = ROOT / "target/lme-s-everos-20261128/input"
 UP = OUT / "input/everos"
@@ -68,6 +69,7 @@ def fetch(path, url, expected):
             temp.unlink(missing_ok=True)
 
 
+@cache
 def load_adapter():
     OUT.mkdir(parents=True, exist_ok=True)
     with (OUT / "inputs.lock").open("a") as lock:
