@@ -18,12 +18,12 @@ mod retrieval;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub use cache::CacheStats;
 use cache::{BLOCK_SIZE, BlockCache, Cache};
 use format::{Entry, Operation, decode_batch, decode_operation, encode_batch};
-use log::{Location, Log};
+use log::{Location, Log, LogReader};
 pub use retrieval::{
     PrefixLeaf, Query, Ranking, SearchMethod, SearchOptions, SearchResult, TreeLayout,
     query_variants,
@@ -109,9 +109,14 @@ impl Default for Options {
 pub struct Store {
     log: Log,
     index: Index,
+    reader: Arc<Mutex<RecordReader>>,
+    recovery_required: bool,
+}
+
+struct RecordReader {
+    log: LogReader,
     cache: Cache,
     blocks: Option<BlockCache>,
-    recovery_required: bool,
 }
 
 impl Store {
@@ -148,10 +153,13 @@ impl Store {
             Ok(())
         })?;
         Ok(Self {
+            reader: Arc::new(Mutex::new(RecordReader {
+                log: log.reader(),
+                cache: Cache::new(record_cache_bytes),
+                blocks,
+            })),
             log,
             index,
-            cache: Cache::new(record_cache_bytes),
-            blocks,
             recovery_required: false,
         })
     }
@@ -250,7 +258,22 @@ impl Store {
         options: &SearchOptions,
         method: SearchMethod,
     ) -> Result<Vec<Record>> {
-        let ids = match method {
+        self.retrieve_ids(queries, options, method)?
+            .iter()
+            .map(|id| {
+                self.get_by_id(id)?
+                    .ok_or_else(|| Error::Corrupt(format!("missing indexed record {id:?}")))
+            })
+            .collect()
+    }
+
+    fn retrieve_ids(
+        &mut self,
+        queries: &[Query<'_>],
+        options: &SearchOptions,
+        method: SearchMethod,
+    ) -> Result<Vec<String>> {
+        let mut ids = match method {
             SearchMethod::Keywords => {
                 let question = queries
                     .first()
@@ -260,13 +283,8 @@ impl Store {
             SearchMethod::Flat => self.search(queries, options)?.flat_vector_first,
             SearchMethod::Tree => self.search(queries, options)?.tree_vector_first,
         };
-        ids.iter()
-            .take(options.top_k)
-            .map(|id| {
-                self.get_by_id(id)?
-                    .ok_or_else(|| Error::Corrupt(format!("missing indexed record {id:?}")))
-            })
-            .collect()
+        ids.truncate(options.top_k);
+        Ok(ids)
     }
 
     pub fn get(&mut self, key: &str) -> Result<Option<Record>> {
@@ -279,7 +297,7 @@ impl Store {
         match self.index.head_at(key, revision) {
             Some(id) => {
                 let location = self.index.by_id[id];
-                load_record(&self.log, &mut self.cache, &mut self.blocks, id, location).map(Some)
+                self.reader.lock().unwrap().load(id, location).map(Some)
             }
             None => Ok(None),
         }
@@ -292,7 +310,7 @@ impl Store {
             .by_id
             .get(id)
             .copied()
-            .map(|location| load_record(&self.log, &mut self.cache, &mut self.blocks, id, location))
+            .map(|location| self.reader.lock().unwrap().load(id, location))
             .transpose()
     }
 
@@ -357,14 +375,18 @@ impl Store {
     }
 
     pub fn cache_stats(&self) -> CacheStats {
-        self.cache.stats()
+        self.reader.lock().unwrap().cache.stats()
     }
 
     /// On macOS, request uncached I/O for disk-tier reads. The RAM cache remains
     /// controlled by `Options::cache_bytes`.
     pub fn set_uncached_reads(&mut self, enabled: bool) -> Result<()> {
         self.ensure_available()?;
-        self.log.set_uncached_reads(enabled)?;
+        self.reader
+            .lock()
+            .unwrap()
+            .log
+            .set_uncached_reads(enabled)?;
         Ok(())
     }
 
@@ -388,7 +410,8 @@ struct RecordLocation {
 struct Index {
     revision: u64,
     versions: BTreeMap<String, Vec<Version>>,
-    by_id: HashMap<String, RecordLocation>,
+    heads: im::HashMap<String, String>,
+    by_id: im::HashMap<String, RecordLocation>,
     retrieval: Arc<RetrievalIndex>,
 }
 
@@ -398,6 +421,9 @@ impl Index {
     }
 
     fn head_at(&self, key: &str, revision: u64) -> Option<&str> {
+        if revision == self.revision {
+            return self.heads.get(key).map(String::as_str);
+        }
         visible_version(self.versions.get(key)?, revision)
     }
 
@@ -493,6 +519,14 @@ impl Index {
                     None
                 }
             };
+            match &id {
+                Some(id) => {
+                    self.heads.insert(key.to_owned(), id.clone());
+                }
+                None => {
+                    self.heads.remove(key);
+                }
+            }
             self.versions
                 .entry(key.to_owned())
                 .or_default()
@@ -513,48 +547,45 @@ fn visible_version(versions: &[Version], revision: u64) -> Option<&str> {
     versions.get(end.checked_sub(1)?)?.id.as_deref()
 }
 
-fn load_record(
-    log: &Log,
-    cache: &mut Cache,
-    blocks: &mut Option<BlockCache>,
-    id: &str,
-    record: RecordLocation,
-) -> Result<Record> {
-    if let Some(record) = cache.get(id) {
-        return Ok(record);
-    }
-    let (data, disk_read, block_reads) = match blocks {
-        Some(blocks) if record.len <= BLOCK_SIZE => {
-            let (data, loads) = blocks.read(log, record.location, record.len)?;
-            (data, loads > 0, loads)
+impl RecordReader {
+    fn load(&mut self, id: &str, record: RecordLocation) -> Result<Record> {
+        let Self { log, cache, blocks } = self;
+        if let Some(record) = cache.get(id) {
+            return Ok(record);
         }
-        _ => (log.read(record.location, record.len)?, true, 0),
-    };
-    if crc32fast::hash(&data) != record.checksum {
-        return Err(Error::Corrupt(format!(
-            "record checksum mismatch for {id:?}"
-        )));
+        let (data, disk_read, block_reads) = match blocks {
+            Some(blocks) if record.len <= BLOCK_SIZE => {
+                let (data, loads) = blocks.read(log, record.location, record.len)?;
+                (data, loads > 0, loads)
+            }
+            _ => (log.read(record.location, record.len)?, true, 0),
+        };
+        if crc32fast::hash(&data) != record.checksum {
+            return Err(Error::Corrupt(format!(
+                "record checksum mismatch for {id:?}"
+            )));
+        }
+        let Operation::Write {
+            id,
+            key,
+            source,
+            body,
+            supersedes,
+        } = decode_operation(&data)?
+        else {
+            return Err(Error::Corrupt("record index points to a retraction".into()));
+        };
+        let record = Record {
+            memory: Memory {
+                id: id.into(),
+                key: key.into(),
+                source: source.into(),
+                body: body.into(),
+            },
+            revision: record.revision,
+            supersedes: supersedes.map(str::to_owned),
+        };
+        cache.loaded(&record, disk_read, block_reads);
+        Ok(record)
     }
-    let Operation::Write {
-        id,
-        key,
-        source,
-        body,
-        supersedes,
-    } = decode_operation(&data)?
-    else {
-        return Err(Error::Corrupt("record index points to a retraction".into()));
-    };
-    let record = Record {
-        memory: Memory {
-            id: id.into(),
-            key: key.into(),
-            source: source.into(),
-            body: body.into(),
-        },
-        revision: record.revision,
-        supersedes: supersedes.map(str::to_owned),
-    };
-    cache.loaded(&record, disk_read, block_reads);
-    Ok(record)
 }

@@ -1,44 +1,46 @@
 use super::evidence::{Date, session_date};
 use crate::{Error, Result};
+use rayon::prelude::*;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
+
+pub(super) const CHUNK_BYTES: usize = 896;
 
 const INSTRUCTION: &str = concat!(
     "你负责记忆检索。",
     "只分析问题，不作答，检索用语保持与原问题同一语言。",
     "intent 选 lookup（普通事实、时间、计算和比较）、recommendation（用户要适合自己情况的建议、选择或方案）、inventory（需要清点、列举不同物件或事件，包括数有几件或几次）。",
+    "清点用户拥有、参与或待办理的项目一律选 inventory。计算时间间隔或数量差选 lookup。子问保留原问题的人称和条件，不泛化成通常情况。",
     "比较或计算若依赖分别存储的事实，把每个必要操作数写成独立子问题，保留对象与时间；",
     "并列问题也拆开。",
-    "单一事实和清点目标不强行拆分。",
-    "subquestions 为零或二至四条，不补充事实。",
+    "单个事实，或只有一种收录条件的清点题，subquestions 必须是空数组。清点题若明确并列两种动作或状态，分别检索各自的证据。不要生成背景知识、同义追问或后续任务。",
+    "subquestions 为零或二至四条，不补充事实。keywords 写二至四个同语言的核心实体、简称或同义词。英文名词用单数，补充说话者可能使用的另一种动作或身份表达，不写 count 等问题类型，不猜答案。",
 );
 const FACT_INSTRUCTION: &str = concat!(
-    "逐段核对清点题，只提取原文明确满足提问条件的物品或事件。",
-    "无关的段落返回空数组。",
-    "每条先逐字摘录包括动作、时态和否定词的完整证据句 quote，再逐字摘录其中指向物品或事件的短语 mention。",
-    "按证据判断 status：confirmed 表示原文证实它满足问题的条件；",
-    "不符合所问状态的为 excluded，例如问已发生时排除仅有计划的事。",
-    "label 写能区分实例的具体名称或场合。",
-    "event_day 仅用于清点一次性活动，逐字抄录证据句中指明活动发生日的词（如今天、昨天、绝对日期）。",
-    "清点物品、跨日事件、日期缺失或含糊时填空字符串。",
-    "不要补全原文缺失的信息。",
+    "Read these numbered sentences. An inventory asks for a list of specific items. ",
+    "For each evidence sentence, copy all the individual item names from that sentence into its items array. ",
+    "For example, if the text says 'I own a red tent, a two-room tent and a camping hammock', the array is ['red tent','two-room tent','camping hammock']. ",
+    "If the question asks how many, still extract the names. Never put a general category or a number in items. ",
+    "Confirm only the owner, kind and state asked for. A pending task counts if asked for outstanding items. ",
+    "For single-day events only, copy the occurrence day into event_day. Leave event_day empty for possessions.",
 );
-const SCOPE_INSTRUCTION: &str = concat!(
-    "逐条审查清点清单中的一个条目。",
-    "一条原文只要贡献一个符合条件的例子就选入（accept），不要求列出所有答案。",
-    "先摘出原文对该条目的动作或状态，再判断条目是否属于所问类别、是否符合所问行为。",
-    "不同类别、状态不符或无证据时为 reject。",
-    "reason 限一句。",
+const SHORT_FACT_INSTRUCTION: &str = concat!(
+    "从多条各自独立的原句中，清点已经符合问题条件的物品或活动。每个结果给出原句编号 source（从 0 开始）和原句中的名称 mention。",
+    "mention 必须是所问类别的物品或活动的具体名词短语。举例：‘昨天买了两把蓝伞’清点购买物时摘‘蓝伞’，日期、地点、用途都不是物品。",
+    "保留同一实例在不同原句中的提及，稍后统一去重。类别、主体和状态都符合问题才标 confirmed。问已发生则排除仅有计划，问待办理则保留明确未完成的实例。否定、类别不符或仅有建议标 excluded。",
+    "event_day 仅限已发生的单日活动，逐字摘取该句的发生日。原句说昨天就写昨天，不换算成会话日期。其他情况填空字符串。无符合项返回空数组。",
 );
 const MATCH_INSTRUCTION: &str = concat!(
-    "你在合并用户日记的清点记录。",
-    "比较两段中给出的具体条目。",
-    "先对比物品种类或事件、地点和能区分实例的线索，用一句话说明。",
-    "物品种类不同一定是 different。",
+    "合并用户日记中的清点记录。将新条目与候选清单比较，match 返回同一实例的候选编号（从 1 开始），都不匹配返回 0。",
+    "不同种类的物品分别计数。",
     "同一物品的购买、送到、保养是它的不同阶段；",
-    "‘那张’等回指与名称、位置吻合时判 same。",
+    "‘那张’等回指与名称、位置吻合时可以合并。",
     "两段信息详略不同本身不是矛盾。",
-    "对于活动，用会话日期解释相对时间，同一次事件的回顾为 same，不同日期又做一次为 different。",
+    "对于活动，用会话日期解释相对时间，合并同一次事件的回顾，区分不同日期重复参加的场次。",
     "有证据为同一实例才合并。",
 );
 
@@ -48,6 +50,86 @@ pub(super) struct InventoryFact {
     session: String,
     event_day: Option<Date>,
     identity: String,
+    terms: HashSet<String>,
+    folded_label: String,
+}
+
+impl InventoryFact {
+    fn new(label: &str, quote: &str, session: &str, event_day: Option<Date>) -> Self {
+        Self {
+            identity: label.into(),
+            terms: match_terms(label, quote),
+            folded_label: label.to_lowercase(),
+            label: label.into(),
+            quote: quote.into(),
+            session: session.into(),
+            event_day,
+        }
+    }
+}
+
+pub(super) struct InventoryChunk<'a> {
+    pub text: &'a str,
+    pub header: String,
+    pub day: Option<Date>,
+}
+
+impl InventoryChunk<'_> {
+    fn single_sentence(&self) -> bool {
+        let end = ['.', '?', '!', '。', '？', '！'];
+        let text = self.text.trim();
+        text.len() <= 320 && text.ends_with(end) && !text.trim_end_matches(end).contains(end)
+    }
+}
+
+enum Passages {
+    OneOriginal,
+    SeparateOriginals,
+}
+
+pub(super) enum CompletionError {
+    Timeout,
+    Truncated,
+    Failed(Error),
+}
+
+impl CompletionError {
+    fn failed(reason: impl std::fmt::Display) -> Self {
+        Self::Failed(split_error(reason))
+    }
+
+    fn transport(error: ureq::Error) -> Self {
+        match error {
+            ureq::Error::Timeout(_) | ureq::Error::StatusCode(408 | 504) => Self::Timeout,
+            ureq::Error::Io(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Self::Timeout
+            }
+            other => Self::failed(other),
+        }
+    }
+
+    fn json(err: serde_json::Error) -> Self {
+        if err.is_eof() {
+            Self::Truncated
+        } else {
+            Self::failed(err)
+        }
+    }
+}
+
+impl From<CompletionError> for Error {
+    fn from(error: CompletionError) -> Self {
+        match error {
+            CompletionError::Timeout => split_error("request timed out"),
+            CompletionError::Truncated => split_error("incomplete response"),
+            CompletionError::Failed(error) => error,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -61,12 +143,14 @@ pub enum QueryIntent {
 pub(super) struct Plan {
     pub intent: QueryIntent,
     pub variants: Vec<String>,
+    pub keywords: Vec<String>,
 }
 
 #[derive(Clone)]
 pub(super) struct Splitter {
     agent: ureq::Agent,
     url: String,
+    chunk_timeout: Duration,
 }
 
 impl Splitter {
@@ -94,75 +178,203 @@ impl Splitter {
         Ok(Self {
             agent,
             url: format!("http://{addr}/v1/chat/completions"),
+            chunk_timeout: Duration::from_secs(12),
         })
     }
     pub(super) fn plan(&self, query: &str) -> Result<Plan> {
         let schema = json!({"type":"object","properties":{
             "intent":{"type":"string","enum":["lookup","recommendation","inventory"]},
-            "subquestions":{"type":"array","items":{"type":"string"},"maxItems":4}
-        },"required":["intent","subquestions"],"additionalProperties":false});
-        let output = self.complete(INSTRUCTION, query, schema, 384)?;
+            "subquestions":{"type":"array","items":{"type":"string"},"maxItems":4},
+            "keywords":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4}
+        },"required":["intent","subquestions","keywords"],"additionalProperties":false});
+        let output = self.complete(INSTRUCTION, query, schema, 512, None)?;
         parse(query, &output)
     }
 
-    pub(super) fn facts(
+    pub(super) fn extract_group(
         &self,
         query: &str,
-        body: &str,
-        date_header: &str,
-        session_day: Option<Date>,
-        known: &mut Vec<InventoryFact>,
-    ) -> Result<BTreeSet<String>> {
-        let schema = json!({"type":"object","properties":{"facts":{"type":"array","items":{
-            "type":"object","properties":{"quote":{"type":"string"},"mention":{"type":"string"},
-            "status":{"type":"string","enum":["confirmed","excluded"]},"label":{"type":"string"},"event_day":{"type":"string"}},
-            "required":["quote","mention","status","label","event_day"],"additionalProperties":false}}},"required":["facts"],"additionalProperties":false});
-        let mut found = BTreeSet::new();
-        for part in chunks(body) {
-            let data = json!({"question":query, "session":date_header, "text":part});
-            let output = self.complete(FACT_INSTRUCTION, &data.to_string(), schema.clone(), 640)?;
-            let items = output["facts"]
-                .as_array()
-                .ok_or_else(|| split_error("missing facts"))?;
-            for item in items {
-                let Some((label, quote)) = grounded_fact(item, part) else {
-                    continue;
-                };
-                let candidate = json!({"问题":query, "候选条目":label, "证据句":quote, "会话":date_header, "原文":part});
-                if !self.verdict(SCOPE_INSTRUCTION, &candidate, "reject", "accept")? {
-                    continue;
-                }
-                let day = item["event_day"]
-                    .as_str()
-                    .and_then(|span| occurrence_day(span, quote, session_day));
-                let fact = InventoryFact {
-                    identity: label.into(),
-                    label: label.into(),
-                    quote: quote.into(),
-                    session: date_header.into(),
-                    event_day: day,
-                };
-                let key = self.identify(query, fact, known)?;
-                found.insert(key);
+        chunks: &[InventoryChunk<'_>],
+        deadline: Instant,
+    ) -> Vec<std::result::Result<Vec<InventoryFact>, CompletionError>> {
+        // The complete sentence is already a verbatim quote. Ask for its
+        // index and mention once for several short originals.
+        if chunks.len() > 1
+            && chunks.iter().all(InventoryChunk::single_sentence)
+            && let Ok(groups) = self.indexed_facts(
+                Passages::SeparateOriginals,
+                query,
+                chunks,
+                deadline,
+                self.chunk_timeout.saturating_mul(2),
+            )
+        {
+            return groups.into_iter().map(Ok).collect();
+        }
+        // Recover individual chunks independently if a grouped reply is incomplete.
+        chunks
+            .par_iter()
+            .map(|c| self.extract_chunk(query, c.text, &c.header, c.day, deadline))
+            .collect()
+    }
+
+    fn indexed_facts(
+        &self,
+        kind: Passages,
+        query: &str,
+        chunks: &[InventoryChunk<'_>],
+        deadline: Instant,
+        cap: Duration,
+    ) -> std::result::Result<Vec<Vec<InventoryFact>>, CompletionError> {
+        let (instruction, field, value) = match kind {
+            Passages::OneOriginal => (
+                FACT_INSTRUCTION,
+                "items",
+                json!({"type":"array","items":{"type":"string"}}),
+            ),
+            Passages::SeparateOriginals => {
+                (SHORT_FACT_INSTRUCTION, "mention", json!({"type":"string"}))
+            }
+        };
+        let passages: Vec<_> = chunks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| json!({"source":i,"date":c.day.map(|d| d.to_string()),"text":c.text}))
+            .collect();
+        let input = json!({"question":query,"passages":passages});
+        let schema = json!({"type":"object","properties":{"facts":{"type":"array","items":{"type":"object",
+            "properties":{"source":{"type":"integer","minimum":0,"maximum":chunks.len()-1},
+            (field):value,"status":{"type":"string","enum":["confirmed","excluded"]},"event_day":{"type":"string"}},
+            "required":["source",field,"status","event_day"],"additionalProperties":false}}},
+            "required":["facts"],"additionalProperties":false});
+        let result = self.complete(
+            instruction,
+            &input.to_string(),
+            schema,
+            768,
+            Some((deadline, cap)),
+        )?;
+        let mut found: Vec<Vec<_>> = (0..chunks.len()).map(|_| Vec::new()).collect();
+        for item in result["facts"]
+            .as_array()
+            .ok_or_else(|| CompletionError::failed("missing facts"))?
+        {
+            let i = item["source"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n < chunks.len())
+                .ok_or_else(|| CompletionError::failed("invalid inventory source"))?;
+            let c = &chunks[i];
+            if item["status"] != "confirmed" {
+                continue;
+            }
+            let names = match kind {
+                Passages::OneOriginal => item[field]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .ok_or_else(|| CompletionError::failed("missing inventory items"))?,
+                Passages::SeparateOriginals => std::slice::from_ref(&item[field]),
+            };
+            let day = item["event_day"]
+                .as_str()
+                .and_then(|span| extracted_day(span, c.text, c.day));
+            for mention in names
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|m| verbatim_mention(c.text, m))
+            {
+                found[i].push(InventoryFact::new(mention, c.text.trim(), &c.header, day));
             }
         }
         Ok(found)
     }
 
-    fn identify(
+    pub(super) fn extract_chunk(
+        &self,
+        query: &str,
+        part: &str,
+        date_header: &str,
+        session_day: Option<Date>,
+        deadline: Instant,
+    ) -> std::result::Result<Vec<InventoryFact>, CompletionError> {
+        let sentences: Vec<_> = evidence_sentences(part)
+            .map(|text| InventoryChunk {
+                text,
+                header: date_header.to_owned(),
+                day: session_day,
+            })
+            .collect();
+        if sentences.is_empty() {
+            return Ok(Vec::new());
+        }
+        let items = self.indexed_facts(
+            Passages::OneOriginal,
+            query,
+            &sentences,
+            deadline,
+            self.chunk_timeout,
+        )?;
+        Ok(items.into_iter().flatten().collect())
+    }
+
+    pub(super) fn identify(
         &self,
         query: &str,
         mut fact: InventoryFact,
         known: &mut Vec<InventoryFact>,
-    ) -> Result<String> {
+        deadline: Instant,
+    ) -> std::result::Result<String, CompletionError> {
+        let mut candidates = Vec::new();
         for previous in known.iter() {
             if matches!((fact.event_day, previous.event_day), (Some(a), Some(b)) if a != b) {
                 continue;
             }
-            let input = json!({"问题":query, "新条目":{"名称":fact.label,"证据":fact.quote,"会话":fact.session,"发生日":fact.event_day.map(|d| d.to_string())},
-                "已有条目":{"名称":previous.label,"证据":previous.quote,"会话":previous.session,"发生日":previous.event_day.map(|d| d.to_string())}});
-            if self.verdict(MATCH_INSTRUCTION, &input, "different", "same")? {
-                return Ok(previous.identity.clone());
+            if fact.quote == previous.quote && fact.session == previous.session {
+                if fact.folded_label == previous.folded_label {
+                    return Ok(previous.identity.clone());
+                }
+                // Distinct items explicitly enumerated together are separate instances.
+                continue;
+            }
+            let overlap = previous.terms.intersection(&fact.terms).count();
+            let same_label = previous.folded_label == fact.folded_label;
+            let named_in_evidence = previous.terms.intersection(&fact.terms).any(|term| {
+                previous.folded_label.contains(term) || fact.folded_label.contains(term)
+            });
+            // Sharing only a place or purchase vocabulary is insufficient. A
+            // paraphrase without a shared name needs substantially overlapping evidence.
+            let close_quote =
+                overlap >= 3 && overlap * 4 >= 3 * previous.terms.len().min(fact.terms.len());
+            if same_label || named_in_evidence || close_quote {
+                candidates.push((same_label, overlap, previous));
+            }
+        }
+        candidates
+            .sort_by_key(|&(same_label, overlap, _)| std::cmp::Reverse((same_label, overlap)));
+        candidates.truncate(4);
+        if !candidates.is_empty() {
+            let summary = |item: &InventoryFact| {
+                json!({"名称":item.label,
+                "证据":item.quote.chars().take(150).collect::<String>(), "会话":item.session,
+                "发生日":item.event_day.map(|d| d.to_string())})
+            };
+            let input = json!({"问题":query, "新条目":summary(&fact),
+                "候选":candidates.iter().map(|(_,_,item)| summary(item)).collect::<Vec<_>>()});
+            let schema = json!({"type":"object","properties":{"match":{"type":"integer","minimum":0,
+                "maximum":candidates.len()}},"required":["match"],"additionalProperties":false});
+            let result = self.complete(
+                MATCH_INSTRUCTION,
+                &input.to_string(),
+                schema,
+                32,
+                Some((deadline, self.chunk_timeout)),
+            )?;
+            let index = result["match"]
+                .as_u64()
+                .filter(|&n| n <= candidates.len() as u64)
+                .ok_or_else(|| CompletionError::failed("invalid identity match"))?;
+            if index > 0 {
+                return Ok(candidates[index as usize - 1].2.identity.clone());
             }
         }
         let mut suffix = 2;
@@ -175,46 +387,53 @@ impl Splitter {
         Ok(identity)
     }
 
-    fn verdict(&self, instruction: &str, input: &Value, no: &str, yes: &str) -> Result<bool> {
-        let schema = json!({"type":"object","properties":{"reason":{"type":"string"},
-            "verdict":{"type":"string","enum":[no,yes]}},
-            "required":["reason","verdict"],"additionalProperties":false});
-        let result = self.complete(instruction, &input.to_string(), schema, 256)?;
-        match result["verdict"].as_str() {
-            Some(v) if v == yes => Ok(true),
-            Some(v) if v == no => Ok(false),
-            _ => Err(split_error("invalid evidence verdict")),
-        }
-    }
-
     fn complete(
         &self,
         instruction: &str,
         user: &str,
         schema: Value,
         max_tokens: u32,
-    ) -> Result<Value> {
+        deadline: Option<(Instant, Duration)>,
+    ) -> std::result::Result<Value, CompletionError> {
         let format = json!({"type":"json_schema","json_schema":{"name":"result","strict":true,"schema":schema}});
         let payload = json!({"model":"memoryh-qwen3.5-2b","messages":[
             {"role":"system","content":instruction},{"role":"user","content":user}],
-            "response_format":format,"temperature":0,"seed":42,"max_tokens":max_tokens,"cache_prompt":false,
+            "response_format":format,"temperature":0,"seed":42,"max_tokens":max_tokens,"cache_prompt":true,
             "chat_template_kwargs":{"enable_thinking":false}});
-        let response: Value = self
+        let timeout = match deadline {
+            Some((end, cap)) => end
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(CompletionError::Timeout)?
+                .min(cap),
+            None => Duration::from_secs(120),
+        };
+        let bytes = self
             .agent
             .post(&self.url)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
             .send_json(payload)
-            .map_err(split_error)?
+            .map_err(CompletionError::transport)?
             .body_mut()
-            .read_json()
-            .map_err(split_error)?;
+            .read_to_vec()
+            .map_err(CompletionError::transport)?;
+        let response: Value = serde_json::from_slice(&bytes).map_err(CompletionError::json)?;
         let choice = &response["choices"][0];
-        if choice["finish_reason"] != "stop" {
-            return Err(split_error("incomplete response"));
+        match choice["finish_reason"].as_str() {
+            Some("stop") => {}
+            Some("length") => return Err(CompletionError::Truncated),
+            reason => {
+                return Err(CompletionError::failed(format!(
+                    "unexpected finish reason {reason:?}"
+                )));
+            }
         }
         let body = choice["message"]["content"]
             .as_str()
-            .ok_or_else(|| split_error("missing content"))?;
-        serde_json::from_str(body).map_err(split_error)
+            .ok_or_else(|| CompletionError::failed("missing content"))?;
+        serde_json::from_str(body).map_err(CompletionError::json)
     }
 }
 
@@ -223,12 +442,12 @@ fn split_error(err: impl std::fmt::Display) -> Error {
 }
 
 // Bound each extraction prompt without silently dropping the rest of a long original.
-fn chunks(mut body: &str) -> impl Iterator<Item = &str> {
+pub(super) fn chunks(mut body: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if body.is_empty() {
             return None;
         }
-        let mut end = 1200.min(body.len());
+        let mut end = CHUNK_BYTES.min(body.len());
         while !body.is_char_boundary(end) {
             end -= 1;
         }
@@ -243,6 +462,100 @@ fn chunks(mut body: &str) -> impl Iterator<Item = &str> {
         body = rest;
         Some(chunk)
     })
+}
+
+// Only discriminating words are useful when shortlisting previous instances.
+fn match_terms(label: &str, quote: &str) -> HashSet<String> {
+    const STOP_WORDS: &[&str] = &[
+        "the",
+        "and",
+        "for",
+        "was",
+        "that",
+        "this",
+        "with",
+        "have",
+        "from",
+        "some",
+        "my",
+        "of",
+        "to",
+        "in",
+        "an",
+        "at",
+        "on",
+        "it",
+        "is",
+        "today",
+        "yesterday",
+        "我的",
+        "一个",
+        "已经",
+        "今天",
+        "昨天",
+    ];
+    let text = crate::retrieval::normalized_text(&format!("{label} {quote}")).into_owned();
+    crate::retrieval::tokenize(&text)
+        .into_iter()
+        .filter(|term| term.chars().count() >= 2 && !STOP_WORDS.contains(term))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Return the literal source span. Chinese names sometimes lose the particle
+/// 的 in model output. No content word, qualifier or negation may be skipped.
+fn verbatim_mention<'a>(quote: &'a str, mention: &str) -> Option<&'a str> {
+    let mention = mention.trim();
+    if mention.is_empty() || mention.len() > 180 {
+        return None;
+    }
+    if let Some(start) = quote.find(mention) {
+        return Some(&quote[start..start + mention.len()]);
+    }
+    let name: Vec<_> = mention.chars().filter(|&c| c != '的').collect();
+    if name.len() < 4 || !name.iter().all(|c| ('\u{3400}'..='\u{9fff}').contains(c)) {
+        return None;
+    }
+    for (start, _) in quote.match_indices(name[0]) {
+        let mut required = name.iter();
+        for (offset, c) in quote[start..].char_indices().filter(|&(_, c)| c != '的') {
+            if required.next() != Some(&c) {
+                break;
+            }
+            if required.len() == 0 {
+                return Some(&quote[start..start + offset + c.len_utf8()]);
+            }
+        }
+    }
+    None
+}
+
+fn extracted_day(span: &str, quote: &str, session: Option<Date>) -> Option<Date> {
+    if let Some(day) = occurrence_day(span, quote, session) {
+        return Some(day);
+    }
+    // Some model replies echo an ISO session date for a quoted relative day.
+    // Resolve only one unambiguous expression in the actual sentence.
+    session_date(span)?;
+    let days: std::collections::BTreeSet<_> = [
+        "今天",
+        "昨天",
+        "前天",
+        "明天",
+        "后天",
+        "today",
+        "yesterday",
+        "tomorrow",
+        "last night",
+    ]
+    .iter()
+    .filter_map(|word| occurrence_day(word, quote, session))
+    .collect();
+    if days.len() == 1 {
+        days.first().copied()
+    } else {
+        None
+    }
 }
 
 // Only resolve time expressions the extractor can point to in the event's original sentence.
@@ -293,23 +606,84 @@ fn occurrence_day(span: &str, quote: &str, session: Option<Date>) -> Option<Date
     None
 }
 
-fn grounded_fact<'a>(item: &'a Value, part: &str) -> Option<(&'a str, &'a str)> {
-    let quote = item["quote"].as_str()?.trim();
-    let mention = item["mention"].as_str()?.trim();
-    let label = item["label"].as_str()?.trim();
-    // A generic generated class such as “家具” can collapse unrelated objects.
-    // Use a more specific label only when the original quote supports it verbatim.
-    let name = if label.contains(mention) && quote.contains(label) {
-        label
-    } else {
-        mention
+// A source index lets multiple items share their exact quote without asking the
+// model to generate the same long sentence for each item.
+fn evidence_sentences(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        loop {
+            if text.is_empty() {
+                return None;
+            }
+            let end = text
+                .char_indices()
+                .find_map(|(i, c)| {
+                    let end = i + c.len_utf8();
+                    if c == '.' {
+                        let word = text[..i]
+                            .rsplit(|c: char| !c.is_ascii_alphabetic())
+                            .next()
+                            .unwrap();
+                        if (word.len() == 1 && word.as_bytes()[0].is_ascii_uppercase())
+                            || ["Dr", "Mr", "Mrs", "Ms", "Prof", "Sr", "Jr", "St"]
+                                .iter()
+                                .any(|title| word.eq_ignore_ascii_case(title))
+                        {
+                            return None;
+                        }
+                    }
+                    match c {
+                        '。' | '！' | '？' | '\n' => Some(end),
+                        '.' | '!' | '?'
+                            if text[end..].chars().next().is_none_or(char::is_whitespace) =>
+                        {
+                            Some(end)
+                        }
+                        _ => None,
+                    }
+                })
+                .unwrap_or(text.len());
+            let (sentence, rest) = text.split_at(end);
+            text = rest;
+            if !sentence.trim().is_empty() {
+                return Some(sentence.trim());
+            }
+        }
+    })
+}
+
+// A direct personal item count stays an inventory even if the planner
+// interprets a qualifier such as a pending action as a request for advice.
+fn personal_count(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    let Some(target) = lower.trim_start().strip_prefix("how many ") else {
+        return false;
     };
-    (item["status"] == "confirmed"
-        && !mention.is_empty()
-        && quote.contains(mention)
-        && part.contains(quote)
-        && name.len() <= 180)
-        .then_some((name, quote))
+    let unit = target.split_ascii_whitespace().next().unwrap_or_default();
+    !matches!(
+        unit,
+        "more"
+            | "fewer"
+            | "less"
+            | "seconds"
+            | "minutes"
+            | "hours"
+            | "days"
+            | "weeks"
+            | "months"
+            | "years"
+            | "dollars"
+            | "pounds"
+            | "miles"
+            | "kilometers"
+            | "grams"
+            | "cups"
+            | "ounces"
+            | "calories"
+            | "degrees"
+            | "percent"
+    ) && target
+        .split(|c: char| !c.is_alphabetic())
+        .any(|w| matches!(w, "i" | "my" | "we" | "our"))
 }
 
 fn parse(query: &str, decoded: &Value) -> Result<Plan> {
@@ -318,6 +692,11 @@ fn parse(query: &str, decoded: &Value) -> Result<Plan> {
         Some("recommendation") => QueryIntent::Recommendation,
         Some("inventory") => QueryIntent::Inventory,
         _ => return Err(split_error("invalid query intent")),
+    };
+    let intent = if personal_count(query) {
+        QueryIntent::Inventory
+    } else {
+        intent
     };
     let list = decoded["subquestions"]
         .as_array()
@@ -340,7 +719,25 @@ fn parse(query: &str, decoded: &Value) -> Result<Plan> {
     if clauses.len() > 1 {
         variants.extend(clauses.into_iter().map(str::to_owned));
     }
-    Ok(Plan { intent, variants })
+    let mut keywords = Vec::new();
+    if let Some(items) = decoded["keywords"].as_array() {
+        for item in items.iter().take(4) {
+            if let Some(term) = item.as_str().map(str::trim)
+                && !term.is_empty()
+                && term.chars().count() <= 64
+                && !keywords
+                    .iter()
+                    .any(|k: &String| k.eq_ignore_ascii_case(term))
+            {
+                keywords.push(term.to_owned());
+            }
+        }
+    }
+    Ok(Plan {
+        intent,
+        variants,
+        keywords,
+    })
 }
 
 #[cfg(test)]
@@ -348,20 +745,20 @@ mod tests {
     use super::*;
     #[test]
     fn extracted_fact_requires_an_observed_mention_in_quoted_evidence() {
-        let memory = "上月买了一盏台灯。";
-        let mut item = json!({"mention":"台灯","quote":"上月买了一盏台灯","status":"confirmed","label":"书桌台灯"});
+        let source = "上月买了一盏台灯。\nIt cost 2.50 euros! I visited Dr. Patel.";
         assert_eq!(
-            grounded_fact(&item, memory),
-            Some(("台灯", "上月买了一盏台灯"))
+            evidence_sentences(source).collect::<Vec<_>>(),
+            [
+                "上月买了一盏台灯。",
+                "It cost 2.50 euros!",
+                "I visited Dr. Patel."
+            ]
         );
-        item["mention"] = json!("吊灯");
-        assert!(grounded_fact(&item, memory).is_none());
-        item["mention"] = json!("台灯");
-        item["status"] = json!("excluded");
-        assert!(grounded_fact(&item, memory).is_none());
+        assert_eq!(verbatim_mention("上月买了一盏台灯。", "台灯"), Some("台灯"));
+        assert!(verbatim_mention("上月买了一盏台灯。", "吊灯").is_none());
         let long = "转了一圈，看到了日出。".repeat(170);
         assert_eq!(chunks(&long).collect::<String>(), long);
-        assert!(chunks(&long).all(|chunk| chunk.len() <= 1200));
+        assert!(chunks(&long).all(|chunk| chunk.len() <= CHUNK_BYTES));
     }
 
     #[test]
@@ -374,6 +771,42 @@ mod tests {
         assert_eq!(occurrence_day("今天", "今天又去了公园", day), day);
         assert!(occurrence_day("昨天", "下次再去", day).is_none());
         assert!(occurrence_day("昨天到今天", "昨天到今天", day).is_none());
+        assert_eq!(
+            extracted_day("2025-06-02", "昨天早上去了公园", day),
+            session_date("2025-06-01")
+        );
+        assert_eq!(extracted_day("2025-06-02", "昨天到今天", day), None);
+        assert_eq!(
+            verbatim_mention("参加了南山的越野跑活动。", "南山越野跑活动"),
+            Some("南山的越野跑活动")
+        );
+        assert_eq!(
+            verbatim_mention("昨天没有参加南山越野跑", "昨天参加南山越野跑"),
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_personal_counts_keep_inventory_through_qualifiers() {
+        let output = json!({"intent":"lookup","subquestions":[]});
+        assert_eq!(
+            parse("How many deliveries do I still need to collect?", &output)
+                .unwrap()
+                .intent,
+            QueryIntent::Inventory
+        );
+        assert_eq!(
+            parse("How many weeks since my last delivery?", &output)
+                .unwrap()
+                .intent,
+            QueryIntent::Lookup
+        );
+        assert_eq!(
+            parse("How many more books did I read this year?", &output)
+                .unwrap()
+                .intent,
+            QueryIntent::Lookup
+        );
     }
 
     #[test]
@@ -387,3 +820,6 @@ mod tests {
         assert!(parse("整题", &json!({})).is_err());
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;

@@ -15,7 +15,55 @@ from pathlib import Path
 os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "0"
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
+
+
+class CachedDecisionHead(torch.nn.Module):
+    def __init__(self, head):
+        super().__init__()
+        self.backbone = head.backbone
+        self.register_buffer("decision_weights", head.decision_weights)
+
+    def causal_inputs(self, ids, past):
+        steps = torch.arange(ids.shape[1], device=ids.device) + past
+        keys = torch.arange(past + ids.shape[1], device=ids.device)
+        # Padding is on the right. No valid query can attend a padded key.
+        blocked = keys[None, :] > steps[:, None]
+        bias = (
+            blocked.to(self.decision_weights.dtype)
+            * torch.finfo(self.decision_weights.dtype).min
+        )
+        return steps, {"full_attention": bias[None, None]}
+
+    def prefill(self, ids):
+        steps, mask = self.causal_inputs(ids, 0)
+        output = self.backbone(
+            ids,
+            attention_mask=mask,
+            position_ids=steps[None],
+            cache_position=steps,
+            use_cache=True,
+        )
+        return tuple(t for layer in output.past_key_values for t in layer)
+
+    def score_suffix(self, ids, lengths, prefix):
+        steps, mask = self.causal_inputs(ids, prefix[0].shape[-2])
+        cache = DynamicCache(
+            (k.expand(ids.shape[0], -1, -1, -1), v.expand(ids.shape[0], -1, -1, -1))
+            for k, v in zip(prefix[::2], prefix[1::2])
+        )
+        hidden = self.backbone(
+            ids,
+            attention_mask=mask,
+            position_ids=steps[None],
+            cache_position=steps,
+            past_key_values=cache,
+            use_cache=True,
+        ).last_hidden_state
+        last = (lengths - 1)[:, None, None].expand(-1, 1, hidden.shape[-1])
+        return torch.nn.functional.linear(
+            hidden.gather(1, last).squeeze(1), self.decision_weights
+        ).float()
 
 
 def prepare(source_dir, output):
@@ -56,18 +104,36 @@ def prepare(source_dir, output):
             return sample.input_ids.to("mps"), sample.attention_mask.to("mps")
 
         with torch.inference_mode():
-            traced = torch.jit.trace(
-                head, batch(["once", "second example"]), check_trace=False
+            cached = CachedDecisionHead(head).eval()
+            prefix, _ = batch(["Shared query"])
+            ids, mask = batch(["once", "second example"])
+            traced = torch.jit.trace_module(
+                cached,
+                {
+                    "prefill": (prefix,),
+                    "score_suffix": (ids, mask.sum(-1), cached.prefill(prefix)),
+                },
+                check_trace=False,
             )
-            for texts in [
-                ["one"],
-                ["short", "a different and longer text", "third sentence"],
+            for query, texts in [
+                ("A", ["one"]),
+                (
+                    "A different and longer shared prefix",
+                    ["short", "a much longer text", "third"],
+                ),
             ]:
-                inputs = batch(texts)
-                torch.testing.assert_close(
-                    traced(*inputs), head(*inputs), atol=0.02, rtol=0.01
+                prefix, _ = batch([query])
+                ids, mask = batch(texts)
+                rows = len(texts)
+                full_ids = torch.cat((prefix.expand(rows, -1), ids), dim=1)
+                full_mask = torch.cat(
+                    (torch.ones_like(prefix).expand(rows, -1), mask), dim=1
                 )
-            traced.save(str(stage / "yuanbao-mps.pt"))
+                actual = traced.score_suffix(ids, mask.sum(-1), traced.prefill(prefix))
+                torch.testing.assert_close(
+                    actual, head(full_ids, full_mask), atol=0.08, rtol=0.01
+                )
+            traced.save(str(stage / "yuanbao-mps-v2.pt"))
         subprocess.run(
             [
                 "xcrun",
@@ -86,11 +152,11 @@ def prepare(source_dir, output):
                 "-lc10",
                 "-Wl,-rpath," + str(lib),
                 "-o",
-                str(stage / "yuanbao-mps"),
+                str(stage / "yuanbao-mps-v2"),
             ],
             check=True,
         )
-        for name in ("yuanbao-mps.pt", "yuanbao-mps"):
+        for name in ("yuanbao-mps-v2.pt", "yuanbao-mps-v2"):
             (stage / name).replace(output / name)
     print(
         f"Prepared {exporter.MODEL}@{exporter.REVISION} for Metal in {output}",

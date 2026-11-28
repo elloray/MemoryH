@@ -12,7 +12,10 @@ from pathlib import Path
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "target/lme-s-everos-20261128"
+OUT = Path(
+    os.environ.get("MEMORYH_EVEROS_OUT", ROOT / "target/lme-s-everos-20261128-r2")
+).expanduser().resolve()
+CACHED_INPUTS = ROOT / "target/lme-s-everos-20261128/input"
 UP = OUT / "input/everos"
 DATA = OUT / "input/longmemeval_s.json"
 DATA_REV = "2ec2a557f339b6c0369619b1ed5793734cc87533"
@@ -50,10 +53,12 @@ def fetch(path, url, expected):
             raise ValueError(f"unexpected content in {path}")
         return
     path.parent.mkdir(parents=True, exist_ok=True)
+    cached = CACHED_INPUTS / path.relative_to(OUT / "input")
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         temp = Path(tmp.name)
         try:
-            with urlopen(url, timeout=120) as src:
+            with (cached.open("rb") if cached.is_file() and digest(cached) == expected
+                  else urlopen(url, timeout=120)) as src:
                 shutil.copyfileobj(src, tmp)
             tmp.flush()
             if digest(temp) != expected:

@@ -16,7 +16,7 @@ python3 scripts/benchmark-scann.py
 
 脚本通过 `QwenModels::load` 和 `QwenStore` 运行全部 21 道题，每题预热后默认计时 10 次。`--rounds 1` 可进行短测。每次运行在 `target/scann-eval/runs/` 下新建结果目录，包含 `report.md`、`summary.json`、逐题候选和计时数据 `queries.json`。可用 `--models-dir` 指向已有模型目录，或用 `--output-dir` 指定新的结果目录。[历史四组对照](scann-results.md)
 
-默认每个检索角度分别取最多 32 条向量候选和 32 条 BM25 候选，再按有效记录 ID 去重。向量索引由原生 ScaNN 构建，最多 64 条活跃向量时直接精确打分，超过阈值时用 k-means 分区，默认搜索半数分区（向上取整）。更新后按有效版本重新建索引。用 `QwenModels::with_recall_options(RecallOptions { vector_limit, keyword_limit, exact_threshold, partitions_to_search })` 配置。分区数超过实际叶子数时搜索全部分区。已有安装需要重新运行 `scripts/build-scann.sh` 构建新版桥接库，一键复测脚本会自动处理。[ScaNN 上游](https://github.com/google-research/google-research/tree/master/scann)
+默认每个检索角度分别取最多 128 条向量候选和 32 条 BM25 候选，再按有效记录 ID 去重。活跃向量少于 20,000 条时，Rust 直接扫描分块保存的原始向量，每块 128 行。macOS 用 Accelerate 将同一批查询做矩阵乘法，每个查询用限长堆保留得分最高的记录。从 20,000 条起在后台构建原生 ScaNN k-means 分区索引，默认搜索半数分区（向上取整）。大库打开时从有效版本建立主索引。运行中，已提交的新向量立即做精确点积，查询按同一快照过滤更正、撤回的旧记录。后台约 50 ms 合并写入通知、构建增量索引并切换。自上次主索引起的向量增删累计达到 512 次与主索引规模 1/8 中的较大值，或跨过精确搜索规模阈值时，后台合并为新的主索引。用 `QwenModels::with_recall_options(RecallOptions { vector_limit, keyword_limit, exact_threshold, partitions_to_search })` 配置。分区数超过实际叶子数时搜索全部分区。已有安装需要重新运行 `scripts/build-scann.sh` 构建新版桥接库，一键复测脚本会自动处理。[ScaNN 上游](https://github.com/google-research/google-research/tree/master/scann)
 
 测试脚本自动启停本地 llama.cpp 服务。应用集成时，查询默认连接 `127.0.0.1:8080` 的拆题服务。打开 `QwenStore` 时从当前目录的 `target/scann-eval/deps/build/` 加载 ScaNN 动态库。可用 `MEMORYH_SPLITTER_ADDR` 指定其他本机地址，用 `MEMORYH_SCANN_LIB` 指定动态库文件。每个实例也可用 `with_splitter` 和 `with_scann` 修改地址和路径。库加载失败时打开存储报错，拆题请求失败时查询返回错误。准备好上述模型后，可用以下命令在独立终端启动服务。
 
@@ -24,17 +24,18 @@ python3 scripts/benchmark-scann.py
 target/scann-eval/deps/llama/llama-server \
   -m target/memoryh-models/splitter/Qwen3.5-2B-Q4_K_M.gguf \
   -a memoryh-qwen3.5-2b --host 127.0.0.1 --port 8080 \
-  -ngl 0 -t 2 -tb 2 -np 1 -c 2048 --reasoning off --no-cache-prompt --cache-ram 0
+  -ngl 0 -t 2 -tb 2 -np 4 -c 8192 --reasoning off --cache-prompt --cache-ram 64
 ```
 
 ## 本地 Qwen 检索
 
-调用方把记忆原文传给 `QwenStore::apply`，把问题文本传给 `retrieve`，普通问题默认拿回三条带 ID、来源和版本的原文，清点问题默认拿回五条。`retrieve_top_k` 可显式指定条数。拆题由本机 llama.cpp 服务执行，编码和重排在 Rust 进程中通过 ONNX Runtime CPU 执行。
+调用方把记忆原文传给 `QwenStore::apply`，把问题文本传给 `retrieve`，普通问题默认拿回三条带 ID、来源和版本的原文，清点问题默认拿回五条。`retrieve_top_k` 可显式指定条数。拆题由本机 llama.cpp 服务执行，编码使用 CPU ONNX Runtime，重排可选 CPU ONNX 或 Apple Silicon Metal。
 
 1. 写入时，Qwen3-Embedding-0.6B 用模型自带的 tokenizer 直接编码原文。引擎取最后一个有效 token 的隐藏状态，L2 归一化成 1,024 维向量，随原文一起提交。BM25 另外用 Rust 的 Jieba 词典分词，并保留连续的字母数字编号。
-2. 查询时，Qwen3.5-2B 先判断是否需要拆题。编码器随后处理整题和实际生成的子问题。文档和问题都使用原始文本，无额外指令前缀。本地编码入口最多接收 2,048 个 token，较长输入会截断，存储的原文保持完整。
-3. 在同一批当前有效版本上，整题及各子句分别做 BM25 和向量近邻搜索，每路默认各取最多 32 条。合并候选时按不可复用的记录 ID 去重。
-4. Yuanbao-Reranker-0.6B 在本地用记忆检索提示词逐条判断候选，输入包含整题和候选原文。取最后一个有效 token 的 `yes` 与 `no` 的 logit 差作为分数。这个顺序与官方双标签 softmax 概率相同。含模板的输入上限为 512 token，截断时保留判断后缀。保留整题逐条打分，再用各个子问题分别重排候选，优先保留各角度的首条证据。个性化建议额外从已有设备、习惯和偏好补召回并独立重排。清点题逐段抽取物品或事件并校验原文引句。Qwen 先检查每个条目的类别和状态，再比较它与已有条目是否指向同一实例。对于单日活动，原文中可核实的日期或相对日用于区分不同场次。选取前五条时，每一步优先选能补充最多新事实的原文，新增数相同时沿用重排名次。[Qwen 模型卡](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) · [Yuanbao 重排模型卡](https://huggingface.co/Yuanbao-Search/Yuanbao-Reranker-0.6B)
+2. Qwen3.5-2B 拆题与整题编码并行。每个子问独立编码，保留单条输入的 INT8 激活范围。拆题同时给出 2–4 个核心词或同义词，补充整题的 BM25 查询。
+3. 各角度在同一快照上分别召回最多 32 条 BM25 结果和 128 条向量结果。整题给合并候选全部打分，子问从自己的两张榜中交替选取最多 40 条，优先补充整题头部以外的证据。逻辑键采用 `会话:轮次` 或 LoCoMo 的 `session_N_cM` 格式的记录会从召回头部补入同一会话的前后各一轮。短轮次的重排文本会附上邻近候选的简短摘录。返回的记录保留原文、来源和版本。
+4. Yuanbao 用最后一个有效 token 的 `yes` 与 `no` logit 差打分，512 token 的预算内保留判断后缀。整题和各子问分别保留头部证据。排序时延后同一会话的重复原文与密集连续轮次。Top 20 最多留两个位置给同时获得另一通道支持的榜首。个性化建议另行检索用户已有的设备、习惯和偏好。[Qwen 模型卡](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) · [Yuanbao 重排模型卡](https://huggingface.co/Yuanbao-Search/Yuanbao-Reranker-0.6B)
+5. 清点题默认检查前 20 条候选，优先处理用户轮次和短证据。大候选池中有 Yuanbao 判为相关的证据时，事实抽取只处理整题或任一子问判为相关的记录。小候选池或全部低分时检查整个窗口。每块一次提取并核验类别、主体和状态，短单句可跨记录合批。模型返回原句编号和实例名称，Rust 从指定原句核实名称并取得引文。长篇 assistant 列表只检查首块。同一会话中名称与引句都相同的条目直接复用身份，其他条目按词面重合和可核实的活动日期筛选，一次最多比较四个已有条目。清点阶段共用 30 秒，单块调用最多 12 秒，短句合批最多 24 秒，单块超时仍保留已经核实的证据。按新增事实数覆盖 `min(k, 清点窗口)` 个位置，其余位置沿用原排序。
 
 ```rust
 use memoryh::{Memory, Mutation, Options};
@@ -85,6 +86,12 @@ cargo run --locked --release --features qwen --example qwen_benchmark -- \
 
 可用 `scripts/fetch-qwen-models.sh target/memoryh-models minilm` 准备旧 mMARCO 对照，加载目录为 `target/memoryh-models/reranker`。要替换 Yuanbao 的任务提示词，可调用 `QwenModels::load_with_instruction`。基准程序支持把提示词文件路径作为最后一个可选参数。
 
+可用正整数环境变量 `MEMORYH_ASPECT_CANDIDATES`（默认 40）、`MEMORYH_INVENTORY_WINDOW`（20）和 `MEMORYH_INVENTORY_BUDGET_SECS`（30）调节子问打分上限、清点窗口与清点阶段的秒数。`SearchProfile` 提供原始召回榜、实际打分对数、邻轮补入数、清点耗时、超时或截断的块数及预算耗尽标志。LoCoMo worker 的 `debug_recall` 可输出各路召回、BM25 扩展词、候选的完整排序和已经核实的事实。
+
+批量导入时，`MEMORYH_ENCODER_INSTANCES` 默认使用两个 ONNX 会话，上限为加载模型时指定的 CPU 线程数。每个会话的线程数取加载参数和可用 CPU 数除以实例数的较小值。各会话共享长度分桶，先派发工作量大的批次，第二个会话在有并行批次时才加载。设为 1 可在内存受限的机器上使用单会话。
+
+Yuanbao 按每个问题预分词并对不同文档长度分批。CPU 每批默认 8 条。运行 `uv run scripts/prepare-yuanbao-mps.py target/yuanbao-mps` 后，将 `MEMORYH_YUANBAO_MPS_DIR` 指向该目录即可启用新版 Metal worker。每个问题只预填一次前缀 KV，后续以 32 位 token ID 和行长传递文档及判断后缀，默认每批 16 条。`MEMORYH_YUANBAO_BATCH_SIZE` 可设置为 1–32。旧版 Metal worker 可继续使用原协议。
+
 已有 BGE 或来源未知的向量库需要从原文重编码。关闭源库后运行下面的命令，`OUTPUT_PARENT` 指向已存在的输出父目录。工具按事务顺序导入原文、更正和撤回，成功后打印新库目录。应用切换到这个目录即可使用 Qwen。
 
 ```sh
@@ -95,7 +102,7 @@ cargo run --locked --release --features qwen --example qwen_reindex -- \
 
 ## Rust 存储引擎
 
-- **内存层**按记录 ID 缓存热原文，用字节预算约束 LRU。冷读按内存索引里的段号和偏移从磁盘取原文，再回填内存。可通过 `cache_stats()` 查看命中、磁盘读取和淘汰次数。
+- **内存层**按记录 ID 缓存热原文，用字节预算约束 LRU。批量召回把冷读按段号和偏移排序，读完按请求顺序返回。每个读句柄缓存最多 16 个打开的段文件，Unix 上按偏移直接读取。可通过 `cache_stats()` 查看命中、磁盘读取和淘汰次数。
 - **块缓存**可通过 `Store::open_with_block_cache` 从同一 RAM 预算划出一部分。原文 LRU 未命中时，小记录可复用同一段文件的 4 KiB 对齐块，解码后进入原文 LRU。超过 4 KiB 的编码记录走原有精确读取路径。
 - **磁盘层**使用 MemoryH 自定义的二进制追加日志。每批操作共用一个修订号，通过长度与 CRC 校验，落盘后才对读操作可见。达到目标段大小后追加到新文件，旧段保留历史版本。
 - **记忆版本**由逻辑键和不可复用的记录 ID 标识。更正和撤回要求传入当前记录 ID。用 `get_at` 读取某个修订号的可见版本，用 `get_by_id` 读取保留的历史原文。
@@ -270,10 +277,10 @@ python3 scripts/longmemeval-everos-supervise.py
 ```
 
 ```sh
-python3 scripts/longmemeval-progress.py --out target/lme-s-everos-20261128 --port 8766
+python3 scripts/longmemeval-progress.py --out target/lme-qwen-main --port 8766
 ```
 
-[本机实时进度](http://127.0.0.1:8766/everos) 显示正在处理的题目、已判样本量和官宣参照。检查点保存在 `target/lme-s-everos-20261128/`，续跑会复用已完成的题目。收齐 500 道判分后生成 `report.md`，答对至少 471 题即超过 94.0%。
+[本机实时进度](http://127.0.0.1:8766/everos) 显示正在处理的题目、已判样本量、清点降级次数和官宣参照。默认的 r2 结果目录为 `target/lme-s-everos-20261128-r2/`。每个结果目录会冻结首次检索时使用的程序与参数。要用新版检索器复测，可在评测和进度页两个终端中设置同一新目录，例如 `export MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-optimized"`。首次运行会校验并复用已有的原始数据与上游评测代码。每批导入 128 条，拆题模型开启 4 个槽位和提示词缓存。清点时跳过截断的原文块；事实抽取或归并失败时，已完成的 Yuanbao 排序仍可用于作答。收齐 500 道判分后生成 `report.md`。
 
 ## 实验方法
 

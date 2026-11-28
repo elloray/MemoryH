@@ -55,9 +55,9 @@ extern "C" __attribute__((visibility("default"))) void* memoryh_scann_build_v2(
   }
 }
 
-extern "C" __attribute__((visibility("default"))) int memoryh_scann_search_v1(
+extern "C" __attribute__((visibility("default"))) int memoryh_scann_search_v2(
     const void* handle, const float* query, uint32_t dim, int k,
-    uint32_t* ids, char* error, size_t capacity) noexcept {
+    uint32_t* ids, float* scores, char* error, size_t capacity) noexcept {
   try {
     const auto* index = static_cast<const ScannInterface*>(handle);
     research_scann::DatapointPtr<float> point(nullptr, query, dim, dim);
@@ -67,7 +67,11 @@ extern "C" __attribute__((visibility("default"))) int memoryh_scann_search_v1(
       error_message(error, capacity, status.ok() ? "invalid ScaNN result size" : status.ToString());
       return -1;
     }
-    for (size_t i = 0; i < hits.size(); ++i) ids[i] = hits[i].first;
+    if (scores) {
+      index->ReshapeNNResult(hits, ids, scores);
+    } else {
+      for (size_t i = 0; i < hits.size(); ++i) ids[i] = hits[i].first;
+    }
     return static_cast<int>(hits.size());
   } catch (const std::exception& ex) {
     error_message(error, capacity, ex.what());
@@ -76,6 +80,13 @@ extern "C" __attribute__((visibility("default"))) int memoryh_scann_search_v1(
     error_message(error, capacity, "ScaNN search failed");
     return -1;
   }
+}
+
+// Retain the ID-only ABI for already-built clients.
+extern "C" __attribute__((visibility("default"))) int memoryh_scann_search_v1(
+    const void* handle, const float* query, uint32_t dim, int k,
+    uint32_t* ids, char* error, size_t capacity) noexcept {
+  return memoryh_scann_search_v2(handle, query, dim, k, ids, nullptr, error, capacity);
 }
 
 extern "C" __attribute__((visibility("default"))) void memoryh_scann_drop_v1(void* handle) noexcept {

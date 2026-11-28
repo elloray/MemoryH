@@ -27,6 +27,7 @@
   </div>
   <div class="stages" id="stages"></div>
   <p id="active" aria-live="polite"></p>
+  <p id="inventory"></p>
   <section class="benchmark" aria-labelledby="comparison-title">
     <h2 id="comparison-title">MemoryH 与 EverOS 实时对比</h2>
     <div class="compare-grid">
@@ -106,6 +107,7 @@ function comparison(correct, judged, total) {
 function draw(d) {
   el("live").textContent = d.complete ? "评测完成" : !d.retrieving && d.retrieved<d.total ? "检索已停止" : !d.grading ? "判分已停止" : "运行中";
   el("updated").textContent = "更新于 " + new Date(d.time).toLocaleTimeString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false});
+  if (d.native_sha256) el("updated").textContent += " · 引擎 " + d.native_sha256.slice(0, 12);
   el("done").textContent = d.judged + " / " + d.total;
   el("grade").textContent = d.judged ? "已判 " + d.judged + " 题，答对 " + d.correct + "，答错 " + (d.judged-d.correct) : "等待首条判分";
   if (d.graded_search_errors) el("grade").textContent += "（含 " + d.graded_search_errors + " 题检索失败）";
@@ -144,6 +146,7 @@ function draw(d) {
   if (d.grading && d.answered > d.judged) activity.push("第 "+(d.judged+1)+" 题待判分或正在判分");
   else if (d.grading && d.retrieved > d.answered) activity.push("第 "+(d.answered+1)+" 题待作答或正在作答");
   el("active").textContent = activity.join(" · ");
+  el("inventory").textContent = "清点抽取累计跳过 " + d.inventory_skipped_chunks + " 个截断块，" + d.inventory_fallbacks + " 题退回重排结果。";
   el("last").textContent = d.last ? "最近判分　第 "+d.last.number+" 题 · "+(d.last.label==="CORRECT"?"答对":"答错")+" · 作答输入 "+d.last.input_tokens.toLocaleString()+" token" : "";
   el("index-time").textContent=mins(d.median_index_s);
   el("search-time").textContent=mins(d.median_search_s);

@@ -27,6 +27,19 @@ from longmemeval_everos_common import (
 
 adapter = load_adapter()
 
+LEGACY_SETTINGS = {
+    "MEMORYH_ASPECT_CANDIDATES": "128",
+    "MEMORYH_INVENTORY_WINDOW": "20",
+    "MEMORYH_YUANBAO_BATCH_SIZE": "8",
+}
+DEFAULT_SETTINGS = {
+    **LEGACY_SETTINGS,
+    "MEMORYH_ASPECT_CANDIDATES": "40",
+    "MEMORYH_YUANBAO_BATCH_SIZE": "16",
+    "MEMORYH_ENCODER_INSTANCES": "2",
+    "MEMORYH_INVENTORY_BUDGET_SECS": "30",
+}
+
 
 def module(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -70,7 +83,7 @@ class Progress:
             )
 
 
-def build_index(unit, address, binary, resources, progress):
+def build_index(unit, address, binary, resources, progress, batch_size, settings):
     number = unit["index"] + 1
     turns = []
     for session in adapter.sessions_of(unit):
@@ -85,6 +98,7 @@ def build_index(unit, address, binary, resources, progress):
             )
     env = dict(
         os.environ,
+        **settings,
         MEMORYH_YUANBAO_MPS_DIR=str(ROOT / "target/yuanbao-mps"),
         MEMORYH_SPLITTER_ADDR=address,
         MEMORYH_SCANN_EXACT_THRESHOLD="19999",
@@ -114,8 +128,8 @@ def build_index(unit, address, binary, resources, progress):
         )
     )
     resources.callback(proc.stdin.close)
-    for first in range(0, len(turns), 16):
-        chunk = turns[first : first + 16]
+    for first in range(0, len(turns), batch_size):
+        chunk = turns[first : first + batch_size]
         progress.update(number, "index", written=first, turns=len(turns))
         if request(proc, {"op": "insert", "turns": chunk})["inserted"] != len(chunk):
             raise ValueError("incomplete native ingest")
@@ -188,7 +202,7 @@ def search_and_checkpoint(unit, prepared, resources, progress):
         print(f"{number}/500 retrieval finished: {outcome}", flush=True)
 
 
-def run_pipeline(units, addr, binary):
+def run_pipeline(units, addr, binary, batch_size, settings):
     # Each native store stays with its own history from ingestion through retrieval.
     # A single executor serializes GPU searches. The main thread ingests one history ahead.
     progress = Progress()
@@ -209,7 +223,7 @@ def run_pipeline(units, addr, binary):
                 previous.result()
             print(f"{index + 1}/500 indexing", flush=True)
             with ExitStack() as resources:
-                prepared = build_index(unit, addr, binary, resources, progress)
+                prepared = build_index(unit, addr, binary, resources, progress, batch_size, settings)
                 if previous is not None:
                     previous.result()
                 search_resources = resources.pop_all()
@@ -236,21 +250,30 @@ def main():
     binary = OUT / "memoryh-native"
     if not binary.exists():
         bench.prepare(ROOT / "target/memoryh-models", example="locomo_qwen")
-        shutil.copy2(ROOT / "target/release/examples/locomo_qwen", binary)
+        temporary = binary.with_suffix(".tmp")
+        shutil.copy2(ROOT / "target/release/examples/locomo_qwen", temporary)
+        temporary.replace(binary)
     hashes = {
         str(p.relative_to(ROOT)): digest(p)
         for p in [
             *sorted((ROOT / "src").rglob("*.rs")),
             ROOT / "examples/locomo_qwen.rs",
+            ROOT / "scripts/yuanbao-mps.cpp",
+            ROOT / "scripts/prepare-yuanbao-mps.py",
+            ROOT / "native/scann/bridge.cc",
             ROOT / "Cargo.toml",
             ROOT / "Cargo.lock",
         ]
     }
+    mf = OUT / "retrieval-config.json"
+    prior = json.loads(mf.read_text()) if mf.exists() else None
+    settings = prior.get("native_settings", LEGACY_SETTINGS) if prior else DEFAULT_SETTINGS
     manifest = {
         "data_sha256": SHA,
         "data_revision": DATA_REV,
         "everos_revision": EVEROS_REV,
         "native_sha256": digest(binary),
+        "native_settings": settings,
         "build_inputs_sha256": hashes,
         "git_head": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
@@ -261,10 +284,14 @@ def main():
         "exact_threshold": 19_999,
         "unit": "one dated speaker turn",
         "reranker": "Yuanbao MPS",
+        "insert_batch": 128,
+        "splitter_slots": 4,
+        "cache_prompt": True,
     }
-    mf = OUT / "retrieval-config.json"
-    if mf.exists():
-        prior = json.loads(mf.read_text())
+    if prior is not None:
+        # Resume using the frozen run's original ingestion and inference settings.
+        for key, old_default in (("insert_batch", 16), ("splitter_slots", 1), ("cache_prompt", False)):
+            manifest[key] = prior.get(key, old_default)
         # The first run used this threshold in its frozen native worker's defaults.
         if prior.get("exact_threshold", 19_999) != manifest["exact_threshold"] or any(
             prior[k] != manifest[k]
@@ -300,8 +327,9 @@ def main():
         bench.DEPS / "llama/llama-server",
         ROOT / "target/memoryh-models/splitter" / bench.GGUF,
         OUT,
+        slots=manifest["splitter_slots"], cache_prompt=manifest["cache_prompt"],
     ) as addr:
-        run_pipeline(units, addr, binary)
+        run_pipeline(units, addr, binary, manifest["insert_batch"], settings)
     put(
         OUT / "retrieval-status.json",
         {"phase": "complete", "ranked": 500, "updated": time.time()},

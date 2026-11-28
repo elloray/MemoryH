@@ -146,10 +146,14 @@ def prepare(models, example="scann_benchmark"):
 
 
 @contextmanager
-def local_splitter(binary, model, out):
+def local_splitter(binary, model, out, *, slots=None, cache_prompt=True):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+    if slots is None:
+        slots = int(os.environ.get("MEMORYH_SPLITTER_SLOTS", "4"))
+    if not 1 <= slots <= 4:
+        raise ValueError("MEMORYH_SPLITTER_SLOTS must be 1..4")
     address = f"127.0.0.1:{port}"
     with (out / "splitter.log").open("w") as log:
         proc = subprocess.Popen(
@@ -170,14 +174,14 @@ def local_splitter(binary, model, out):
                 "-tb",
                 "2",
                 "-np",
-                "1",
+                str(slots),
                 "-c",
-                "2048",
+                str(2048 * slots),
                 "--reasoning",
                 "off",
-                "--no-cache-prompt",
+                "--cache-prompt" if cache_prompt else "--no-cache-prompt",
                 "--cache-ram",
-                "0",
+                "64" if cache_prompt else "0",
             ],
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -326,7 +330,7 @@ def summary(run, out, fixture_path):
             [s[field] / 1e6 for s in samples]
         )
     counts.update(
-        pairs=sum(len(c["pool"]) for c in rows.values()),
+        pairs=sum(c.get("scored_pairs", len(c["pool"]) * len(c["variants"])) for c in rows.values()),
         reopened=run["reopened"],
         samples=len(samples),
         questions=len(questions),

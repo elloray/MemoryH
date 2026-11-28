@@ -89,19 +89,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         for q in &questions {
             set_date(&mut context, q)?;
-            let p = store.retrieve_profiled_with_context(&q.text, Some(usize::MAX), &context)?;
-            let pool: Vec<_> = p.records.iter().map(|r| &r.memory.id).collect();
+            let p = store.retrieve_profiled_with_context(&q.text, Some(5), &context)?;
+            let pool = &p.ranked_ids;
             let unique: std::collections::HashSet<_> = pool.iter().collect();
             assert_eq!(pool.len(), unique.len(), "{} repeated ID", q.id);
+            assert!(
+                pool.iter().all(|id| live.contains_key(id)),
+                "{} stale ID",
+                q.id
+            );
             for r in &p.records {
                 let expected = live.get(&r.memory.id).expect("active record");
                 assert_eq!(r.memory.body, expected.text);
                 assert_eq!(r.memory.source, expected.source);
             }
-            let top = pool.iter().take(3).copied().collect::<Vec<_>>();
+            let top5: Vec<_> = p.records.iter().map(|r| &r.memory.id).collect();
+            let top: Vec<_> = top5.iter().copied().take(3).collect();
             cases.insert(
                 q.id.clone(),
-                json!({"intent":format!("{:?}",p.intent), "facts":p.inventory_facts, "variants":p.variants, "pool":pool, "top5":pool.iter().take(5).collect::<Vec<_>>(),"top":top,"samples":[]}),
+                json!({"scored_pairs":p.scored_pairs, "inventory_ms":p.inventory_time.as_secs_f64()*1000.,
+                    "inventory_skipped_chunks":p.inventory_skipped_chunks, "inventory_fallback":p.inventory_fallback,
+                    "inventory_budget_exhausted":p.inventory_budget_exhausted, "intent":format!("{:?}",p.intent), "facts":p.inventory_facts, "variants":p.variants, "pool":pool, "top5":top5,"top":top,"samples":[]}),
             );
             if stage == "after" {
                 reopen_checks.push((*q, p.records.into_iter().take(5).collect::<Vec<_>>()));
