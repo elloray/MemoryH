@@ -18,10 +18,19 @@ struct Statement<'a> {
 }
 
 impl<'a> InventoryPassages<'a> {
-    pub(super) fn new(records: &'a [Record], question: &str, keywords: &[String]) -> Self {
+    pub(super) fn new(
+        records: &'a [Record],
+        question: &str,
+        category: &str,
+        keywords: &[String],
+    ) -> Self {
         let terms: HashSet<_> = std::iter::once(question)
             .chain(keywords.iter().map(String::as_str))
             .flat_map(inventory_terms)
+            .collect();
+        let category_nouns: HashSet<_> = std::iter::once(category)
+            .chain(keywords.iter().map(String::as_str))
+            .filter_map(|phrase| inventory_terms(phrase).last())
             .collect();
         let sentences = records
             .iter()
@@ -35,16 +44,11 @@ impl<'a> InventoryPassages<'a> {
                 let mut statements: Vec<_> = evidence_sentences(body)
                     .filter(|s| !s.ends_with(['?', '？']))
                     .map(|s| {
-                        let mut matched = HashSet::new();
-                        let mut mentions = 0;
-                        for term in inventory_terms(s).filter(|term| terms.contains(term)) {
-                            matched.insert(term);
-                            mentions += 1;
-                        }
-                        let overlap = matched.len();
-                        let enumerated = mentions > overlap
-                            && s.matches(',').count() >= 2
-                            && (s.contains(", and ") || s.contains(", or "));
+                        let overlap = inventory_terms(s)
+                            .filter(|term| terms.contains(term))
+                            .collect::<HashSet<_>>()
+                            .len();
+                        let enumerated = lists_category_items(s, &category_nouns);
                         let firsthand = s.split(|c: char| !c.is_alphabetic()).any(|t| {
                             ["i", "my", "we", "our"]
                                 .iter()
@@ -243,6 +247,21 @@ impl<'a> InventoryPassages<'a> {
     }
 }
 
+// Reserve full-original list extraction for coordinated items of the counted kind.
+// An unrelated list of actions at one event still belongs in the short-statement batch.
+fn lists_category_items(sentence: &str, nouns: &HashSet<String>) -> bool {
+    let Some((leading, last)) = sentence
+        .rsplit_once(", and ")
+        .or_else(|| sentence.rsplit_once(", or "))
+    else {
+        return false;
+    };
+    let names_item = |part: &str| inventory_terms(part).any(|term| nouns.contains(&term));
+    leading
+        .rsplit_once(',')
+        .is_some_and(|(_, previous)| names_item(previous) && names_item(last))
+}
+
 pub(super) fn counted_category(target: &str) -> String {
     const END: &[&str] = &[
         "did", "do", "does", "have", "has", "had", "are", "am", "was", "were", "that", "which",
@@ -378,7 +397,8 @@ mod tests {
                 supersedes: None,
             })
             .collect();
-        let focus = InventoryPassages::new(&records, "How many studios have I joined?", &[]);
+        let focus =
+            InventoryPassages::new(&records, "How many studios have I joined?", "studio", &[]);
         assert_eq!(focus.best(0), Some("I joined the Elm studio last week."));
         assert!(focus.supports(0));
         assert!(focus.best(1).is_none());
@@ -402,8 +422,21 @@ mod tests {
             supersedes: None,
         };
         let records = [record];
-        let focus = InventoryPassages::new(&records, "How many bags do I own?", &[]);
+        let focus = InventoryPassages::new(&records, "How many bags do I own?", "bag", &[]);
         assert!(focus.enumerates(0, text));
         assert!(!focus.enumerates(0, "I have a sleeping bag,"));
+    }
+
+    #[test]
+    fn enumerating_actions_at_an_event_does_not_list_several_events() {
+        let nouns = HashSet::from(["festival".into(), "event".into()]);
+        assert!(!lists_category_items(
+            "At a film festival, we planned, shot, and edited a short film.",
+            &nouns
+        ));
+        assert!(lists_category_items(
+            "I attended the spring festival, the park event, and the winter festival.",
+            &nouns
+        ));
     }
 }

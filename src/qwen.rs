@@ -332,8 +332,9 @@ impl QwenStore {
         let recall = start.elapsed();
         let candidate_count = records.len();
         let start = Instant::now();
-        let focus =
-            personal.then(|| inventory::InventoryPassages::new(&records, question, &plan.keywords));
+        let focus = plan.personal_category.as_deref().map(|category| {
+            inventory::InventoryPassages::new(&records, question, category, &plan.keywords)
+        });
         let documents = match &focus {
             Some(passages) => passages.documents(context, &records),
             None => evidence::documents(context, &records),
