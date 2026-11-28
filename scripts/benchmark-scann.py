@@ -63,7 +63,7 @@ def fetch(url, path, digest, cached_paths=()):
         temporary.unlink(missing_ok=True)
 
 
-def prepare(models, example="scann_benchmark"):
+def prepare(models, example="scann_benchmark", target_dir=None):
     subprocess.run(
         [ROOT / "scripts/fetch-qwen-models.sh", models, "yuanbao"], check=True
     )
@@ -132,6 +132,7 @@ def prepare(models, example="scann_benchmark"):
         [
             "cargo",
             "build",
+            *(["--target-dir", str(target_dir)] if target_dir is not None else []),
             "--locked",
             "--release",
             "--features",

@@ -2,6 +2,7 @@
 
 import argparse
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -252,11 +253,6 @@ def main(prepare_only):
     prior = json.loads(mf.read_text()) if mf.exists() else None
     if prior is not None and not binary.is_file():
         raise RuntimeError(f"Frozen native worker missing from {OUT}")
-    if prior is None:
-        bench.prepare(ROOT / "target/memoryh-models", example="locomo_qwen")
-        temporary = binary.with_suffix(".tmp")
-        shutil.copy2(ROOT / "target/release/examples/locomo_qwen", temporary)
-        temporary.replace(binary)
     hashes = {
         str(p.relative_to(ROOT)): digest(p)
         for p in [
@@ -264,11 +260,21 @@ def main(prepare_only):
             ROOT / "examples/locomo_qwen.rs",
             ROOT / "scripts/yuanbao-mps.cpp",
             ROOT / "scripts/prepare-yuanbao-mps.py",
+            ROOT / "scripts/benchmark-scann.py",
             ROOT / "native/scann/bridge.cc",
             ROOT / "Cargo.toml",
             ROOT / "Cargo.lock",
         ]
     }
+    if prior is None:
+        # Cargo can reuse a previous example when two source snapshots share a
+        # target directory. Key the private build by the actual inputs being frozen.
+        source_hash = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+        build = OUT / "native-build" / source_hash
+        bench.prepare(ROOT / "target/memoryh-models", example="locomo_qwen", target_dir=build)
+        temporary = binary.with_suffix(".tmp")
+        shutil.copy2(build / "release/examples/locomo_qwen", temporary)
+        temporary.replace(binary)
     settings = prior.get("native_settings", LEGACY_SETTINGS) if prior else DEFAULT_SETTINGS
     manifest = {
         "data_sha256": SHA,

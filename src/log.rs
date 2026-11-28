@@ -27,7 +27,17 @@ pub(crate) struct Log {
     pub(crate) data_syncs: u64,
     #[cfg(test)]
     pub(crate) fail_next_sync: bool,
-    _lock: File,
+    _lock: DirectoryLock,
+}
+
+struct DirectoryLock(File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain this open file description until exec.
+        // Releasing our lock explicitly makes a subsequent open deterministic.
+        let _ = self.0.unlock();
+    }
 }
 
 impl Log {
@@ -60,6 +70,7 @@ impl Log {
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
 
+        let lock = DirectoryLock(lock);
         let segments = list_segments(&directory)?;
         let mut active = None;
         for (index, segment) in segments.iter().copied().enumerate() {
@@ -366,4 +377,24 @@ fn replay_segment(
 
 fn at_batch(error: Error, segment: u64, offset: u64) -> Error {
     Error::Corrupt(format!("segment {segment} at byte {offset}: {error}"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use crate::{Error, Options, Store};
+
+    #[test]
+    fn dropping_store_releases_lock_with_a_duplicated_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || Store::open(directory.path(), Options::default());
+        let store = open().unwrap();
+        let duplicate = store.log._lock.0.try_clone().unwrap();
+        assert!(matches!(open(), Err(Error::Locked)));
+        drop(store);
+        let reopened = open().unwrap();
+        drop(duplicate);
+        assert!(matches!(open(), Err(Error::Locked)));
+        drop(reopened);
+        assert!(open().is_ok());
+    }
 }
