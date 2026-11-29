@@ -230,8 +230,7 @@ class ResidentRunTest(unittest.TestCase):
         class BridgePlanner(BaseHTTPRequestHandler):
             def do_POST(self):
                 msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                props = msg["response_format"]["json_schema"]["schema"].get("properties", {})
-                if "bridge_needed" in props:
+                if "bridge_needed" in msg.get("grammar", ""):
                     requests.append("plan")
                     answer = dict(
                         intent="lookup",

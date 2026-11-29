@@ -277,7 +277,9 @@ impl HttpAdapter {
                 if let super::SchemaSpec::Compact { fields, .. } = &req.schema {
                     instruction.push_str(&format!("\nIn the output, write each fact as a JSON object with named fields ({}) in place of the positional fact tuples described above.",fields.join(", ")));
                 }
-                if let super::SchemaSpec::Alternatives { .. } = &req.schema {
+                if req.role == super::LlmRole::FollowUp
+                    && matches!(req.schema, super::SchemaSpec::Alternatives { .. })
+                {
                     instruction.push_str(
                         "\nFor sufficient evidence return empty keywords and queries arrays.",
                     );

@@ -641,26 +641,11 @@ impl Worker<'_> {
                 if self.stop.load(Ordering::Acquire) {
                     break;
                 }
-                let items = result?;
-                let mut groups = Vec::new();
-                for ((w, rows), summaries) in pack.iter().zip(items) {
-                    // Overlap supplies context to summaries. A raw item belongs to exactly one core.
-                    let mut atoms = WindowAtoms::new();
-                    let mut fresh = Vec::new();
-                    for r in rows
-                        .iter()
-                        .filter(|r| Window::of(&r.memory.key).0 == windows[*w])
-                    {
-                        if let Some(items) = previous.atoms.get(&r.memory.id) {
-                            atoms.insert(r.memory.id.clone(), items.as_ref().clone());
-                        } else if r.revision > previous.through_revision {
-                            fresh.push(r);
-                        }
-                    }
-                    atoms.extend(self.models.splitter.distill_atoms(&fresh, self.stop)?);
-                    groups.push((summaries, atoms));
-                }
-                collected.push((i, groups));
+                let summaries = result?;
+                let atoms = packed_atoms(pack, windows, previous, |fresh| {
+                    self.models.splitter.distill_atoms(fresh, self.stop)
+                })?;
+                collected.push((i, summaries.into_iter().zip(atoms).collect::<Vec<_>>()));
             }
             Ok(collected)
         };
@@ -695,6 +680,40 @@ impl Worker<'_> {
         }
         Ok(Some(batch))
     }
+}
+
+fn packed_atoms(
+    pack: &[(usize, &[Record])],
+    windows: &[Window],
+    previous: &Snapshot,
+    extract: impl FnOnce(&[&Record]) -> Result<WindowAtoms>,
+) -> Result<Vec<WindowAtoms>> {
+    let mut groups = vec![WindowAtoms::new(); pack.len()];
+    let mut fresh = Vec::new();
+    let mut owners = Vec::new();
+    for (slot, &(w, rows)) in pack.iter().enumerate() {
+        // Overlap supplies context to summaries. Only the core owns atoms.
+        for r in rows
+            .iter()
+            .filter(|r| Window::of(&r.memory.key).0 == windows[w])
+        {
+            if let Some(items) = previous.atoms.get(&r.memory.id) {
+                groups[slot].insert(r.memory.id.clone(), items.as_ref().clone());
+            } else if r.revision > previous.through_revision {
+                fresh.push(r);
+                owners.push(slot);
+            }
+        }
+    }
+    if !fresh.is_empty() {
+        let mut extracted = extract(&fresh)?;
+        for (r, slot) in fresh.into_iter().zip(owners) {
+            if let Some(items) = extracted.remove(&r.memory.id) {
+                groups[slot].insert(r.memory.id.clone(), items);
+            }
+        }
+    }
+    Ok(groups)
 }
 
 // A burst of single-turn commits belongs to the same conversation window.
@@ -848,6 +867,38 @@ impl Drop for Distiller {
 mod tests {
     use super::*;
     use crate::Memory;
+    #[test]
+    fn packed_extraction_only_requests_new_core_versions_and_routes_them_to_their_window() {
+        let row = |key: &str, revision| Record {
+            revision,
+            supersedes: None,
+            memory: Memory {
+                id: format!("{key}@{revision}"),
+                key: key.into(),
+                source: String::new(),
+                body: String::new(),
+            },
+        };
+        let a = [row("A:19", 2), row("A:20", 1), row("A:21", 2)];
+        let b = [row("B:0", 2), row("B:1", 2)];
+        let windows = [Window::of("A:20").0, Window::of("B:0").0];
+        let mut previous = Snapshot {
+            through_revision: 1,
+            ..Default::default()
+        };
+        previous
+            .atoms
+            .insert(b[0].memory.id.clone(), Arc::new(Vec::new()));
+        let groups = packed_atoms(&[(1, &b), (0, &a)], &windows, &previous, |fresh| {
+            let ids: Vec<_> = fresh.iter().map(|r| r.memory.id.as_str()).collect();
+            assert_eq!(ids, ["B:1@2", "A:21@2"]);
+            Ok(ids.iter().map(|id| (id.to_string(), Vec::new())).collect())
+        })
+        .unwrap();
+        assert_eq!(groups[0].keys().collect::<Vec<_>>(), ["B:0@2", "B:1@2"]);
+        assert_eq!(groups[1].keys().collect::<Vec<_>>(), ["A:21@2"]);
+    }
+
     #[test]
     fn interrupted_generation_reopens_with_vectors_and_rejects_a_different_wal() {
         let dir = tempfile::tempdir().unwrap();

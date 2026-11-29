@@ -908,6 +908,90 @@ fn misattributed_inventory_mentions_are_rechecked_against_individual_originals()
 }
 
 #[test]
+fn assistant_prefilter_keeps_named_people_and_modal_tasks_in_the_packed_sources() {
+    let rows = [
+        record("one", "assistant: Use a tripod. Asha won the relay.".into()),
+        record("two", "助手：您还需办理签证。".into()),
+        record(
+            "three",
+            "assistant: You might still need to collect the pass.".into(),
+        ),
+    ];
+    with_model(
+        |r| {
+            let system = r["messages"][0]["content"].as_str().unwrap();
+            if system.starts_with("These are sentences") {
+                let rows = input(r);
+                assert_eq!(rows.as_array().unwrap().len(), 3);
+                assert_eq!(rows[0][1], "Asha won the relay.");
+                return answer(json!({"sources":[0,1,2]}));
+            }
+            answer(
+                json!({"atoms":[[0,"Asha","completed","won the relay",["race"],""],
+            [1,"user","pending","办理签证",["visa"],""],
+            [2,"user","pending","collect the pass",["pass"],""]]}),
+            )
+        },
+        |splitter| {
+            let found = splitter
+                .distill_atoms(&rows.iter().collect::<Vec<_>>(), &Default::default())
+                .unwrap();
+            for r in &rows {
+                assert_eq!(found[&r.memory.id].len(), 1);
+            }
+        },
+    );
+}
+
+#[test]
+fn a_full_source_run_revisits_only_that_sentence_and_keeps_the_other_window() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = AtomicUsize::new(0);
+    with_model(
+        |r| {
+            let input = r["messages"][1]["content"].as_str().unwrap();
+            let row = |i, name| json!([i, "user", "owned", name, ["object"], ""]);
+            let rows = match calls.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    assert!(
+                        r["grammar"]
+                            .as_str()
+                            .unwrap()
+                            .contains(r#"rows0 ::= atom0 ("," atom0){0,2}"#)
+                    );
+                    vec![
+                        row(0, "bench"),
+                        row(0, "desk"),
+                        row(0, "chair"),
+                        row(1, "piano"),
+                    ]
+                }
+                1 => {
+                    assert!(
+                        input.contains("Already recorded:")
+                            && input.contains("chair")
+                            && !input.contains("piano")
+                    );
+                    vec![row(0, "stool")]
+                }
+                _ => panic!("unexpected extra request"),
+            };
+            answer(json!({"atoms":rows}))
+        },
+        |splitter| {
+            let a = record("A:0", "user: I own a bench, desk, chair and stool.".into());
+            let b = record("B:0", "user: I own a piano.".into());
+            let found = splitter
+                .distill_atoms(&[&a, &b], &Default::default())
+                .unwrap();
+            assert_eq!(found["A:0"].len(), 4);
+            assert_eq!(found["B:0"].len(), 1);
+        },
+    );
+    assert_eq!(calls.into_inner(), 2);
+}
+
+#[test]
 fn truncated_single_sentence_atom_generation_retries_with_one_row() {
     with_model(
         |r| {
@@ -936,7 +1020,7 @@ fn caught_up_inventory_checks_quotes_and_extracts_only_the_new_revision() {
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     let calls = AtomicUsize::new(0);
-    let existing = record("camera", "I own a Canon camera and a red chair.".into());
+    let existing = record("camera", "I own a Canon camera M6 and a red chair.".into());
     let empty = record("empty", "No acquisitions.".into());
     let mut new = record("new", "I own a Leica camera.".into());
     new.revision = 2;
@@ -950,12 +1034,13 @@ fn caught_up_inventory_checks_quotes_and_extracts_only_the_new_revision() {
             if r["messages"][0]["content"]
                 .as_str()
                 .unwrap()
-                .starts_with("List EVERYTHING")
+                .starts_with("Extract inventory facts.")
             {
-                let atom = |source, name, topic| json!({"source":source,"subject":"user","state":"owned","name":name,"topics":[topic],"day":""});
+                let atom =
+                    |source, name, topic| json!([source, "user", "owned", name, [topic], ""]);
                 return answer(json!({"atoms":[
-                    atom(0,"Canon camera","camera"),atom(0,"red chair","furniture"),
-                    atom(1,"Canon camera","camera"),atom(0,"Leica camera","camera")
+                    atom(0,"Canon camera M6","photography"),atom(0,"red chair","furniture"),
+                    atom(1,"Canon camera M6","camera"),atom(0,"Leica camera","camera")
                 ]}));
             }
             calls.fetch_add(1, Ordering::Relaxed);
@@ -991,13 +1076,17 @@ fn caught_up_inventory_checks_quotes_and_extracts_only_the_new_revision() {
                     &records[..len],
                     &mut order,
                     window,
-                    Some((&side, &selector)),
+                    Some(crate::qwen::CachedInventory {
+                        side: &side,
+                        filters: &selector,
+                        yuanbao_scores: Some(&[2., -2., -2.]),
+                    }),
                 );
                 assert_eq!(result.cached_records, 2);
                 assert_eq!(result.online_records, len - 2);
                 assert_eq!(
                     result.facts["camera"].iter().collect::<Vec<_>>(),
-                    ["Canon camera"]
+                    ["Canon camera M6"]
                 );
                 assert!(result.facts["empty"].is_empty());
                 if len == 3 {
@@ -1033,7 +1122,14 @@ fn local_model_indexes_a_camera_ownership_premise_for_both_inventory_questions()
             .unwrap();
         let labels: Vec<_> = atoms["D12:0"]
             .iter()
-            .filter_map(|a| a.fact(&camera, &QueryContext::default(), &plan.inventory))
+            .filter_map(|a| {
+                a.fact(
+                    &camera,
+                    &QueryContext::default(),
+                    &plan.inventory,
+                    atoms::TopicSupport::Tags,
+                )
+            })
             .map(|f| f.label)
             .collect();
         assert!(
@@ -1042,8 +1138,13 @@ fn local_model_indexes_a_camera_ownership_premise_for_both_inventory_questions()
             plan.inventory
         );
         assert!(atoms.get("D12:1").into_iter().flatten().all(|a| {
-            a.fact(&advice, &QueryContext::default(), &plan.inventory)
-                .is_none()
+            a.fact(
+                &advice,
+                &QueryContext::default(),
+                &plan.inventory,
+                atoms::TopicSupport::Tags,
+            )
+            .is_none()
         }));
     }
 }
