@@ -24,6 +24,7 @@ struct Shared {
 }
 
 struct Committed {
+    revision: u64,
     #[cfg(feature = "qwen")]
     cursor: crate::RevisionCursor,
     heads: im::HashMap<String, String>,
@@ -35,6 +36,7 @@ struct Committed {
 impl Committed {
     fn from_store(store: &Store) -> Option<Self> {
         (!store.recovery_required).then(|| Self {
+            revision: store.revision(),
             #[cfg(feature = "qwen")]
             cursor: crate::RevisionCursor {
                 position: store.log.end(),
@@ -56,6 +58,7 @@ struct Queue {
 }
 
 struct Request {
+    prepared: Vec<Option<crate::retrieval::PreparedText>>,
     payload: Vec<u8>,
     reply: mpsc::Sender<Reply>,
 }
@@ -90,15 +93,33 @@ impl SharedStore {
     }
 
     fn submit(&self, mutations: &[Mutation], embeddings: Option<&[Option<&[f32]>]>) -> Result<u64> {
+        self.submit_prepared(mutations, embeddings, Vec::new())
+    }
+
+    pub(crate) fn submit_prepared(
+        &self,
+        mutations: &[Mutation],
+        embeddings: Option<&[Option<&[f32]>]>,
+        prepared: Vec<Option<crate::retrieval::PreparedText>>,
+    ) -> Result<u64> {
         // The commit leader assigns the revision in FIFO order.
         let payload = encode_batch(mutations, embeddings)?;
         if mutations.is_empty() {
             return self.read(|store| Ok(store.revision()));
         }
+        let prepared = if prepared.is_empty() {
+            crate::retrieval::PreparedText::batch(mutations)
+        } else {
+            prepared
+        };
         let (reply, receiver) = mpsc::channel();
         let lead = {
             let mut queue = self.inner.queue.lock().unwrap();
-            queue.pending.push_back(Request { payload, reply });
+            queue.pending.push_back(Request {
+                payload,
+                reply,
+                prepared,
+            });
             let lead = !queue.writing;
             queue.writing = true;
             lead
@@ -112,6 +133,55 @@ impl SharedStore {
                 Reply::Done(result) => return result,
             }
         }
+    }
+
+    #[cfg(feature = "qwen")]
+    pub(crate) fn import_frames(
+        &self,
+        mut frames: impl Iterator<Item = Result<(Vec<u8>, Vec<Option<crate::retrieval::PreparedText>>)>>,
+        notify: impl FnOnce(),
+    ) -> Result<u64> {
+        // Appends overlap the next encode. Another writer may sync and publish this
+        // prefix while the encoder is busy. Only committed snapshots serve reads.
+        let mut last = None;
+        let result = frames.try_for_each(|frame| {
+            let (mut bytes, mut text) = frame?;
+            let mut store = self.inner.store.lock().unwrap();
+            let result = store.append_prepared(&mut bytes, false, &mut text.iter_mut());
+            if store.recovery_required {
+                *self.inner.committed.write().unwrap() = None;
+            }
+            last = Some(result?);
+            Ok(())
+        });
+        let mut store = self.inner.store.lock().unwrap();
+        self.publish_pending(&mut store)?;
+        let revision = last.unwrap_or_else(|| store.revision());
+        drop(store);
+        if last.is_some() {
+            notify();
+        }
+        result.map(|()| revision)
+    }
+
+    fn publish_pending(&self, store: &mut Store) -> Result<()> {
+        store.ensure_available()?;
+        let published = self
+            .inner
+            .committed
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.revision);
+        if published != Some(store.revision()) {
+            if let Err(e) = store.log.sync_pending() {
+                store.recovery_required = true;
+                *self.inner.committed.write().unwrap() = None;
+                return Err(e);
+            }
+            *self.inner.committed.write().unwrap() = Committed::from_store(store);
+        }
+        Ok(())
     }
 
     fn write_group(&self) {
@@ -147,7 +217,7 @@ impl SharedStore {
 
     fn read<T>(&self, read: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
         let mut store = self.inner.store.lock().unwrap();
-        store.ensure_available()?;
+        self.publish_pending(&mut store)?;
         read(&mut store)
     }
 
@@ -268,7 +338,11 @@ impl SharedStore {
 fn commit_group(store: &mut Store, group: Vec<Request>, publish: impl FnOnce(&Store)) {
     let mut replies = Vec::with_capacity(group.len());
     for mut request in group {
-        let result = store.append_batch(&mut request.payload, false);
+        let result = store.append_prepared(
+            &mut request.payload,
+            false,
+            &mut request.prepared.iter_mut(),
+        );
         replies.push((request.reply, result));
     }
     // An append or rotation error makes the entire unpublished prefix uncertain.
@@ -306,6 +380,39 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "qwen")]
+    #[test]
+    fn another_writer_can_publish_while_bulk_waits_for_encoding() {
+        let dir = tempdir().unwrap();
+        let db = Store::open(dir.path(), Options::default())
+            .unwrap()
+            .into_shared();
+        let (sent, pending) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let import =
+                scope.spawn(|| {
+                    let frames = [put("a", "a"), put("b", "b")].into_iter().enumerate().map(
+                        move |(i, m)| {
+                            if i == 1 {
+                                sent.send(()).unwrap();
+                                gate.recv().unwrap();
+                            }
+                            Ok((encode_batch(&[m], None)?, Vec::new()))
+                        },
+                    );
+                    db.import_frames(frames, || {})
+                });
+            pending.recv().unwrap();
+            assert!(db.get("a").unwrap().is_none());
+            assert_eq!(db.apply(&[put("c", "c")]).unwrap(), 2);
+            assert!(db.get("a").unwrap().is_some());
+            release.send(()).unwrap();
+            assert_eq!(import.join().unwrap().unwrap(), 3);
+        });
+        assert_eq!(db.data_syncs().unwrap(), 2);
+    }
+
     fn run_group(store: &mut Store, batches: &[&[Mutation]]) -> Vec<Result<u64>> {
         let mut group = Vec::new();
         let mut receivers = Vec::new();
@@ -313,6 +420,7 @@ mod tests {
             let (reply, receiver) = mpsc::channel();
             group.push(Request {
                 payload: encode_batch(batch, None).unwrap(),
+                prepared: Vec::new(),
                 reply,
             });
             receivers.push(receiver);
@@ -341,7 +449,7 @@ mod tests {
         let reader = std::thread::spawn(move || {
             assert_eq!(peer.get("a").unwrap().unwrap().memory.id, "a");
             let snapshot = peer.retrieval_snapshot().unwrap();
-            let ids = snapshot.lexical("a", 1);
+            let ids = snapshot.lexical("a", 1).unwrap();
             tx.send(peer.recalled_records(&ids).unwrap()).unwrap();
         });
         let originals = rx.recv_timeout(std::time::Duration::from_secs(3));

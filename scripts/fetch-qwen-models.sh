@@ -37,7 +37,9 @@ fetch() {
     fi
 }
 hf=https://huggingface.co
-fetch "$hf/onnx-community/Qwen3-Embedding-0.6B-ONNX/resolve/c25a394dd583836952667c12f008335071b3f43d/onnx/model_int8.onnx" 6d0ea863f78b4a84afa3c7fcba1ec341572b5e28121aef77b7092b1dfdf679c7 "$root/qwen/model_int8.onnx"
+if [[ -z "${MEMORYH_EMBED_BASE_URL:-}" ]]; then
+    fetch "$hf/onnx-community/Qwen3-Embedding-0.6B-ONNX/resolve/c25a394dd583836952667c12f008335071b3f43d/onnx/model_int8.onnx" 6d0ea863f78b4a84afa3c7fcba1ec341572b5e28121aef77b7092b1dfdf679c7 "$root/qwen/model_int8.onnx"
+fi
 fetch "$hf/Qwen/Qwen3-Embedding-0.6B/resolve/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3/tokenizer.json" def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a "$root/qwen/tokenizer.json"
 yuanbao_ready() (
     cd "$1" 2>/dev/null || return 1
@@ -53,6 +55,11 @@ f590b383701c13d48f0d7e3a9c1dd59e6ce166b4275cfc3a5504776e08e1f582  yuanbao.onnx
 DIGESTS
     fi
 )
+if [[ "$ranker" == yuanbao && -n "${MEMORYH_RERANK_BASE_URL:-}" ]]; then
+    mkdir -p "$root/yuanbao"
+    fetch "$hf/Yuanbao-Search/Yuanbao-Reranker-0.6B/resolve/0101299a7937a016848d8d55b092f6e31cfa312d/tokenizer.json" be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506 "$root/yuanbao/tokenizer.json"
+    exit 0
+fi
 if [[ "$ranker" == yuanbao ]]; then
     if ! yuanbao_ready "$root/yuanbao"; then
         if [[ "$root" != "$canonical" ]] && yuanbao_ready "$canonical/yuanbao"; then

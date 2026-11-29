@@ -180,9 +180,14 @@ fn strict_distill_objects_and_json_object_followups_reach_the_grounding_core() {
         supersedes: None,
     };
     let rows = [record];
-    let results = splitter.distill(&rows, 1, &AtomicBool::default()).unwrap();
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].1.source_ids, [("tea".into(), "tea-v1".into())]);
+    let results = splitter
+        .distill(&[&rows], 1, &AtomicBool::default())
+        .unwrap();
+    assert_eq!(results[0].len(), 1);
+    assert_eq!(
+        results[0][0].1.source_ids,
+        [("tea".into(), "tea-v1".into())]
+    );
     for _ in 0..2 {
         assert!(
             splitter

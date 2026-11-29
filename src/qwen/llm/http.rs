@@ -35,7 +35,7 @@ pub struct ProviderConfig {
     pub max_completion_tokens: Option<bool>,
 }
 
-fn loopback(url: &Url) -> bool {
+pub(in crate::qwen) fn loopback(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
@@ -44,7 +44,7 @@ fn loopback(url: &Url) -> bool {
     }
 }
 
-fn endpoint(base: &str) -> Result<Url> {
+pub(in crate::qwen) fn endpoint(base: &str) -> Result<Url> {
     let url = Url::parse(base).map_err(|_| config_error("invalid provider base URL"))?;
     if !url.username().is_empty()
         || url.password().is_some()
@@ -355,6 +355,40 @@ fn retry_after(s: &str) -> Option<Duration> {
                 .map(|d| d.duration_since(SystemTime::now()).unwrap_or_default())
         })
 }
+// Recover only complete window arrays preceding a cut in a packed Distill reply.
+// A partial string, tuple, or window never becomes evidence.
+fn completed_windows(body: &str, schema: &super::SchemaSpec) -> Option<Value> {
+    let super::SchemaSpec::Compact { schema, .. } = schema else {
+        return None;
+    };
+    let fields = schema.get("properties")?.as_object()?;
+    let mut rest = body.trim_start().strip_prefix('{')?;
+    let mut output = serde_json::Map::new();
+    loop {
+        let mut keys = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let Some(Ok(key)) = keys.next() else { break };
+        if !key
+            .strip_prefix('w')
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+            || !fields.contains_key(&key)
+            || output.contains_key(&key)
+        {
+            break;
+        }
+        let Some(input) = rest[keys.byte_offset()..].trim_start().strip_prefix(':') else {
+            break;
+        };
+        let mut values = serde_json::Deserializer::from_str(input).into_iter::<Vec<Value>>();
+        let Some(Ok(rows)) = values.next() else { break };
+        output.insert(key, Value::Array(rows));
+        let Some(next) = input[values.byte_offset()..].trim_start().strip_prefix(',') else {
+            break;
+        };
+        rest = next;
+    }
+    (!output.is_empty()).then_some(Value::Object(output))
+}
+
 impl LlmAdapter for HttpAdapter {
     fn resource_kind(&self) -> ResourceKind {
         self.config.resource
@@ -437,6 +471,7 @@ impl LlmAdapter for HttpAdapter {
         let choice = &response["choices"][0];
         match choice["finish_reason"].as_str() {
             Some("stop") => {}
+            Some("length") if req.role == super::LlmRole::Distill => {}
             Some("length") => return Err(CompletionError::Truncated),
             _ => return Err(CompletionError::failed("unexpected finish reason")),
         }
@@ -453,7 +488,11 @@ impl LlmAdapter for HttpAdapter {
                     .trim_start();
             }
         }
-        let value = serde_json::from_str(body).map_err(CompletionError::json)?;
+        let value = if choice["finish_reason"] == "length" {
+            completed_windows(body, &req.schema).ok_or(CompletionError::Truncated)?
+        } else {
+            serde_json::from_str(body).map_err(CompletionError::json)?
+        };
         Ok(
             if self.config.output_mode == StructuredOutputMode::Grammar {
                 value
@@ -461,5 +500,26 @@ impl LlmAdapter for HttpAdapter {
                 req.schema.canonicalize(value)
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod partial_tests {
+    use super::*;
+
+    #[test]
+    fn truncated_distill_recovers_only_fully_closed_window_arrays() {
+        let schema = super::super::SchemaSpec::Compact {
+            schema: json!({"properties":{"w0":{},"w1":{}}}),
+            grammar: String::new(),
+            fields: &[],
+        };
+        let body = r#"{ "w0": [["quoted \"name\""]], "w1": [[7,"cut"#;
+        assert_eq!(
+            completed_windows(body, &schema),
+            Some(json!({"w0":[["quoted \"name\""]]}))
+        );
+        assert_eq!(completed_windows(r#"{"w3":[],"w0":[]"#, &schema), None);
+        assert_eq!(completed_windows(r#"{"w0":[[1]"#, &schema), None);
     }
 }

@@ -137,25 +137,37 @@ pub(super) fn acknowledgement(body: &str) -> bool {
         .any(|s| text.eq_ignore_ascii_case(s))
 }
 
+pub(super) fn uses_neighbors(record: &Record, bridge: bool) -> bool {
+    record.memory.body.len() <= 512 && !(bridge && acknowledgement(&record.memory.body))
+}
+
+pub(super) fn neighbors<'a>(
+    record: &Record,
+    bridge: bool,
+    turns: &HashMap<&str, &'a Record>,
+) -> Vec<&'a Record> {
+    if !uses_neighbors(record, bridge) {
+        return Vec::new();
+    }
+    neighbor_keys(&record.memory.key)
+        .filter_map(|key| turns.get(key.as_str()).copied())
+        .collect()
+}
+
+pub(super) fn passage(context: &QueryContext, record: &Record, adjacent: &[&Record]) -> String {
+    let mut text = context.document(record);
+    for neighbor in adjacent {
+        append_adjacent(&mut text, &neighbor.memory.body);
+    }
+    text
+}
+
+#[cfg(test)]
 pub(super) fn documents(context: &QueryContext, records: &[Record], bridge: bool) -> Vec<String> {
-    let turns: HashMap<_, _> = records
-        .iter()
-        .map(|r| (r.memory.key.as_str(), &r.memory.body))
-        .collect();
+    let turns = records.iter().map(|r| (r.memory.key.as_str(), r)).collect();
     records
         .iter()
-        .map(|record| {
-            let mut text = context.document(record);
-            if record.memory.body.len() <= 512 && !(bridge && acknowledgement(&record.memory.body))
-            {
-                for key in neighbor_keys(&record.memory.key) {
-                    if let Some(body) = turns.get(key.as_str()) {
-                        append_adjacent(&mut text, body);
-                    }
-                }
-            }
-            text
-        })
+        .map(|r| passage(context, r, &neighbors(r, bridge, &turns)))
         .collect()
 }
 

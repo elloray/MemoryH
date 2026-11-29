@@ -2,29 +2,6 @@
 use super::*;
 use crate::retrieval::RecallPool;
 
-pub(super) fn structural_hint(q: &str) -> bool {
-    let lower = q.to_lowercase();
-    [
-        "the person who",
-        "the colleague who",
-        " who introduced",
-        "who recommended",
-        "my sister",
-        "my brother",
-        "before i moved",
-        "after i moved",
-        "的同事",
-        "介绍我",
-        "推荐给我",
-        "我姐",
-        "我哥",
-        "搬进",
-        "搬家之前",
-    ]
-    .iter()
-    .any(|s| lower.contains(s))
-}
-
 // Keep both the original and its closing/adjacent evidence within the 2B context.
 pub(super) fn snippet(text: &str) -> String {
     if text.len() <= 1024 {
@@ -42,10 +19,10 @@ pub(super) fn snippet(text: &str) -> String {
 }
 
 /// Give the planner the ranked anchor and the live originals behind a matched card.
-pub(super) fn snippets(
+pub(super) fn snippets<'a>(
     order: &[usize],
     records: &[Record],
-    documents: &[String],
+    document: impl Fn(usize) -> &'a str,
     proof: &[String],
     context: &QueryContext,
 ) -> Vec<String> {
@@ -72,7 +49,8 @@ pub(super) fn snippets(
         .into_iter()
         .map(|i| {
             let header = context.header(&records[i]);
-            let body = documents[i].strip_prefix(&header).unwrap_or(&documents[i]);
+            let text = document(i);
+            let body = text.strip_prefix(&header).unwrap_or(text);
             let mut text = snippet(body);
             if let Some(date) = context.date_of(&records[i]) {
                 text.push_str(&format!("\n[Session date: {date}]"));
@@ -235,10 +213,15 @@ impl HopSearch<'_> {
             expansion,
         ) = self
             .read
-            .recall(&qs, None, self.intent, distilled::Stage::FollowUp)?;
+            .recall(&qs, self.intent, distilled::Stage::FollowUp)?;
         let old: std::collections::HashSet<_> =
             original.iter().map(|r| r.memory.id.as_str()).collect();
         // Admit complete groups. An original already scored in hop one costs no new pair.
+        let budget = if self.store.models.yuanbao {
+            self.store.models.main_limit.min(24)
+        } else {
+            48
+        };
         let mut selected = Vec::new();
         let mut seen = old.clone();
         for id in &expansion.priority {
@@ -250,7 +233,7 @@ impl HopSearch<'_> {
                 .iter()
                 .filter(|id| !seen.contains(id.as_str()))
                 .count();
-            if selected.len() + cost > 32 {
+            if selected.len() + cost > budget * 2 / 3 {
                 continue;
             }
             for member in group {
@@ -276,16 +259,16 @@ impl HopSearch<'_> {
             }
         }
         out.records = self.read.records(&selected, &expansion)?;
-        let capacity = 48 - out.records.len();
+        let capacity = budget - out.records.len();
         for chunk in raw_ids.chunks(capacity.max(1)) {
-            if out.records.len() == 48 {
+            if out.records.len() == budget {
                 break;
             }
             out.records.extend(
                 self.read
                     .records(chunk, &expansion)?
                     .into_iter()
-                    .take(48 - out.records.len()),
+                    .take(budget - out.records.len()),
             );
         }
         for (id, children) in expansion.groups {
@@ -317,12 +300,14 @@ impl HopSearch<'_> {
             .iter()
             .map(|q| self.read.context.query(q))
             .collect();
-        let mut pairs: Vec<_> = delta.iter().map(|d| (asked, d.as_str())).collect();
+        let mut pairs: Vec<_> = (0..delta.len()).map(|i| (asked, i)).collect();
         for q in &questions {
-            pairs.extend(delta.iter().map(|d| (q.as_str(), d.as_str())));
+            pairs.extend((0..delta.len()).map(|i| (q.as_str(), i)));
         }
-        let mut scores = self.store.models.reranker.lock().unwrap().score_timed(
+        let mut scores = self.store.models.reranker.score_timed(
             &pairs,
+            |i| delta[i].as_str(),
+            None,
             &mut out.scoring,
             &mut out.pairs,
         )?;

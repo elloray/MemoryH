@@ -26,6 +26,11 @@ def p95(values):
     return sorted(values)[math.ceil(0.95 * len(values)) - 1] if values else None
 
 
+def recall_limits(retrieval):
+    legacy = retrieval.get("recall_width", 200)
+    return retrieval.get("vector_limit", legacy), retrieval.get("keyword_limit", legacy)
+
+
 def latency_stats(search, refs, ids):
     ours = [search[q]["latency_ms"] for q in ids]
     theirs = [refs[q]["latency_ms"] for q in ids]
@@ -54,15 +59,17 @@ def snapshot(root):
     widths = {}
     for q, result in search.items():
         widths.setdefault(
-            (result.get("recall_width", 200), result.get("reranker", "cpu")), []
+            (*recall_limits(result), result.get("reranker", "cpu")), []
         ).append(q)
     cohorts = []
-    for (width, backend), ids in sorted(widths.items()):
+    for (vector, keyword, backend), ids in sorted(widths.items()):
         graded = [q for q in ids if q in judgments]
         usage = [answers[q]["input_tokens"] for q in ids if q in answers]
         cohorts.append(
             {
-                "width": width,
+                "width": vector if vector == keyword else None,
+                "vector_limit": vector,
+                "keyword_limit": keyword,
                 "reranker": backend,
                 "searched": len(ids),
                 "judged": len(graded),
@@ -129,10 +136,13 @@ def per_question_csv(root):
             "memoryh_scored_pairs",
             "memoryh_recall_width_per_lane",
             "memoryh_reranker",
+            "memoryh_vector_limit",
+            "memoryh_keyword_limit",
         ]
     )
     for q, r in refs.items():
         s = search.get(q, {})
+        vector, keyword = recall_limits(s) if s else (None, None)
         writer.writerow(
             [
                 q,
@@ -145,8 +155,10 @@ def per_question_csv(root):
                 s.get("count"),
                 (s.get("profile") or {}).get("yuanbao_ms"),
                 (s.get("profile") or {}).get("scored_pairs"),
-                s.get("recall_width", 200) if s else None,
+                vector if vector == keyword else None,
                 s.get("reranker", "cpu") if s else None,
+                vector,
+                keyword,
             ]
         )
     return out.getvalue().encode("utf-8-sig")

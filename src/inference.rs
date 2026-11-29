@@ -49,13 +49,14 @@ pub(crate) fn apply_encoded(
 }
 
 pub(crate) struct EncodedBatch {
+    pub(crate) prepared: Vec<Option<crate::retrieval::PreparedText>>,
     values: Vec<Vec<f32>>,
     positions: Vec<Option<usize>>,
 }
 
 impl EncodedBatch {
     pub(crate) fn commit(
-        &self,
+        mut self,
         store: &SharedStore,
         mutations: &[Mutation],
         chunk: usize,
@@ -69,8 +70,13 @@ impl EncodedBatch {
             return store.apply_with_embeddings(&[], &[]);
         }
         let mut revision = 0;
+        let mut prepared = self.prepared.drain(..);
         for (batch, rows) in mutations.chunks(chunk).zip(vectors.chunks(chunk)) {
-            revision = store.apply_with_embeddings(batch, rows)?;
+            revision = store.submit_prepared(
+                batch,
+                Some(rows),
+                prepared.by_ref().take(batch.len()).collect(),
+            )?;
         }
         Ok(revision)
     }
@@ -111,7 +117,11 @@ pub(crate) fn encode_inputs<'a>(
     if values.len() != texts.len() {
         return Err(inference_error("incorrect embedding count"));
     }
-    Ok(EncodedBatch { values, positions })
+    Ok(EncodedBatch {
+        values,
+        positions,
+        prepared: Vec::new(),
+    })
 }
 
 #[cfg(feature = "qwen")]
@@ -124,22 +134,28 @@ pub(crate) fn ingest_encoded(
     if mutations.is_empty() {
         return store.apply(&[]);
     }
-    // A 495-turn history is one inference window. Longer imports overlap WAL commits.
-    let window = 512;
+    const WINDOW: usize = 128;
     std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::sync_channel(0);
-        let writer = scope.spawn(move || -> Result<u64> {
-            let mut revision = 0;
-            for (batch, encoded) in receive {
-                let encoded: EncodedBatch = encoded;
-                let committed = encoded.commit(store, batch, 128);
-                notify();
-                revision = committed?;
-            }
-            Ok(revision)
+        let writer = scope.spawn(move || {
+            let frames =
+                receive
+                    .into_iter()
+                    .map(|(batch, encoded): (&[Mutation], EncodedBatch)| {
+                        let rows: Vec<_> = encoded
+                            .positions
+                            .iter()
+                            .map(|p| p.map(|i| encoded.values[i].as_slice()))
+                            .collect();
+                        Ok((
+                            crate::format::encode_batch(batch, Some(&rows))?,
+                            encoded.prepared,
+                        ))
+                    });
+            store.import_frames(frames, notify)
         });
         let mut result = Ok(());
-        for batch in mutations.chunks(window) {
+        for batch in mutations.chunks(WINDOW) {
             match encode(batch) {
                 Ok(encoded) => {
                     if send.send((batch, encoded)).is_err() {
@@ -162,6 +178,38 @@ pub(crate) fn ingest_encoded(
 mod tests {
     use super::*;
     use crate::{Memory, Options, Store};
+
+    #[test]
+    fn bulk_syncs_once_and_notifies_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open(dir.path(), Options::default())
+            .unwrap()
+            .into_shared();
+        let ops: Vec<_> = (0..300)
+            .map(|i| {
+                Mutation::Put(Memory {
+                    id: i.to_string(),
+                    key: i.to_string(),
+                    source: String::new(),
+                    body: "same".into(),
+                })
+            })
+            .collect();
+        let notifications = std::sync::atomic::AtomicUsize::default();
+        let rev = ingest_encoded(
+            &db,
+            &ops,
+            |m| encode_mutations(m, |_| Ok(vec![vec![1.]])),
+            || {
+                notifications.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (rev, db.data_syncs().unwrap(), notifications.into_inner()),
+            (3, 1, 1)
+        );
+    }
 
     #[test]
     fn bulk_error_leaves_only_the_durable_prefix_in_order() {

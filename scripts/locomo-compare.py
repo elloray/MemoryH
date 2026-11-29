@@ -21,6 +21,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.request import urlopen
 
+from locomo_progress import recall_limits
+
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target/locomo-compare"
 UP = OUT / "upstream"
@@ -132,8 +134,9 @@ def load_data():
 
 
 class Native:
-    def __init__(self, process, date, reranker):
+    def __init__(self, process, date, reranker, keyword_limit):
         self.reranker = reranker
+        self.keyword_limit = keyword_limit
         self.process, self.date = process, date
 
     def request(self, cmd):
@@ -156,7 +159,10 @@ class Native:
 
 
 @contextmanager
-def open_native(index, date, runtime, address, library, width, *, mps_dir=None):
+def open_native(
+    index, date, runtime, address, library, vector_limit, *, keyword_limit=None, mps_dir=None
+):
+    keyword_limit = vector_limit if keyword_limit is None else keyword_limit
     env = os.environ.copy()
     env.pop("MEMORYH_YUANBAO_MPS_DIR", None)
     if mps_dir is not None:
@@ -168,7 +174,8 @@ def open_native(index, date, runtime, address, library, width, *, mps_dir=None):
                 index,
                 ROOT / "target/memoryh-models",
                 runtime,
-                str(width),
+                str(vector_limit),
+                str(keyword_limit),
             ],
             env={
                 **env,
@@ -181,7 +188,7 @@ def open_native(index, date, runtime, address, library, width, *, mps_dir=None):
             text=True,
         )
         try:
-            engine = Native(p, date, "mps" if mps_dir is not None else "cpu")
+            engine = Native(p, date, "mps" if mps_dir is not None else "cpu", keyword_limit)
             engine.request({"op": "insert", "turns": []})
             yield engine
         finally:
@@ -209,7 +216,7 @@ def runtime_context():
         yield runtime, address, library
 
 
-async def search_one(engine, qa, qi, conversation, reference, width):
+async def search_one(engine, qa, qi, conversation, reference, vector_limit):
     row = await locomo.process_question(
         qa,
         qi,
@@ -227,8 +234,13 @@ async def search_one(engine, qa, qi, conversation, reference, width):
         None,
     )
     row["retrieval"].update(
-        profile=engine.profile, recall_width=width, reranker=engine.reranker
+        profile=engine.profile,
+        vector_limit=vector_limit,
+        keyword_limit=engine.keyword_limit,
+        reranker=engine.reranker,
     )
+    if vector_limit == engine.keyword_limit:
+        row["retrieval"]["recall_width"] = vector_limit
     return row
 
 
@@ -246,7 +258,7 @@ def adopt_gpu_rows(items, width):
         row = read(probe)
         r = row["retrieval"]
         if (
-            r.get("recall_width") != width
+            recall_limits(r) != (width, width)
             or row["question_id"] != qid
             or row["question"] != qa["question"]
             or r.get("reranker", "mps") != "mps"
@@ -256,13 +268,15 @@ def adopt_gpu_rows(items, width):
         publish_search(qid, row)
 
 
-async def retrieve(data, items, width, compare_id, backend, pilot):
+async def retrieve(data, items, vector_limit, keyword_limit, compare_id, backend, pilot):
     mps_dir = ROOT / "target/yuanbao-mps" if backend == "mps" else None
     if backend not in {"cpu", "mps"}:
         raise ValueError(f"Unknown Yuanbao reranker backend {backend}")
     device = "M4 GPU" if mps_dir else "CPU"
+    pilot = pilot and vector_limit == keyword_limit == 32
+    limits_label = f"向量 {vector_limit} 条，关键词 {keyword_limit} 条"
     if mps_dir is not None and pilot:
-        adopt_gpu_rows(items, width)
+        adopt_gpu_rows(items, vector_limit)
     with runtime_context() as (runtime, address, library):
         for c, entry in enumerate(data):
             jobs = [(qid, qi, qa) for qid, ci, qi, qa in items if ci == c]
@@ -289,15 +303,14 @@ async def retrieve(data, items, width, compare_id, backend, pilot):
                         runtime,
                         address,
                         library,
-                        width,
+                        vector_limit,
+                        keyword_limit=keyword_limit,
                         mps_dir=mps_dir,
                     )
                 )
                 controls = []
                 control_engine = None
-                compare_devices = (
-                    c == 0 and mps_dir is not None and pilot and width == 32
-                )
+                compare_devices = c == 0 and mps_dir is not None and pilot
                 if compare_devices:
                     from locomo_mps_report import COUNT, FIRST
                     from locomo_mps_report import report as gpu_report
@@ -336,15 +349,19 @@ async def retrieve(data, items, width, compare_id, backend, pilot):
                         raise RuntimeError("incomplete insert")
                     put(marker, {"turns": len(rows)})
                 if compare_id and any(qid == compare_id for qid, _, _ in jobs):
-                    probe_path = file_at(f"width{width}", compare_id)
+                    group = (
+                        f"width{vector_limit}" if vector_limit == keyword_limit
+                        else f"v{vector_limit}-k{keyword_limit}"
+                    )
+                    probe_path = file_at(group, compare_id)
                     previous = read(file_at("search_metrics", compare_id))
                     if (
-                        previous.get("recall_width", 200) != width
+                        recall_limits(previous) != (vector_limit, keyword_limit)
                         and not probe_path.exists()
                     ):
                         _, qi, qa = next(job for job in jobs if job[0] == compare_id)
-                        status("retrieve", f"同题测速 {compare_id} · 每路 {width} 条")
-                        row = await search_one(engine, qa, qi, c, reference, width)
+                        status("retrieve", f"同题测速 {compare_id} · {limits_label}")
+                        row = await search_one(engine, qa, qi, c, reference, vector_limit)
                         put(
                             probe_path,
                             {
@@ -356,9 +373,9 @@ async def retrieve(data, items, width, compare_id, backend, pilot):
                 for seq, (qid, qi, qa) in enumerate(pending, 1):
                     status(
                         "retrieve",
-                        f"对话 {c + 1}/10 正在检索 {qid} · {device} · 每路 {width} 条",
+                        f"对话 {c + 1}/10 正在检索 {qid} · {device} · {limits_label}",
                     )
-                    row = await search_one(engine, qa, qi, c, reference, width)
+                    row = await search_one(engine, qa, qi, c, reference, vector_limit)
                     if compare_devices and FIRST <= qi < FIRST + COUNT:
                         put(file_at("yuanbao-gpu/rows", qid), row)
                     publish_search(qid, row)
@@ -377,14 +394,15 @@ async def retrieve(data, items, width, compare_id, backend, pilot):
                                     runtime,
                                     address,
                                     library,
-                                    width,
+                                    vector_limit,
+                                    keyword_limit=keyword_limit,
                                 )
                             )
                             await search_one(
-                                control_engine, entry["qa"][5], 5, c, reference, width
+                                control_engine, entry["qa"][5], 5, c, reference, vector_limit
                             )
                         baseline = await search_one(
-                            control_engine, entry["qa"][ix], ix, c, reference, width
+                            control_engine, entry["qa"][ix], ix, c, reference, vector_limit
                         )
                         put(file_at("yuanbao-gpu/cpu", key), baseline)
                         put(OUT / "yuanbao-gpu/report.json", gpu_report(OUT))
@@ -399,21 +417,24 @@ def save_search_metrics(qid, row):
 
 def metrics(row):
     s = row["retrieval"]
+    vector, keyword = recall_limits(s)
     return {
         "latency_ms": s["search_latency_ms"],
         "count": s["total_results"],
         "profile": s.get("profile"),
         "reranker": s.get("reranker", "cpu"),
-        "recall_width": s.get(
-            "recall_width", 200
-        ),  # Older checkpoints used 200 per lane.
+        "vector_limit": vector,
+        "keyword_limit": keyword,
+        **({"recall_width": vector} if vector == keyword else {}),
     }
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=["retrieve", "grade"])
-    parser.add_argument("--recall-width", type=int, default=32)
+    parser.add_argument("--recall-width", type=int, help="Set both recall limits")
+    parser.add_argument("--vector-limit", type=int, help="Vector candidates (default 128)")
+    parser.add_argument("--keyword-limit", type=int, help="BM25 candidates (default 32)")
     parser.add_argument(
         "--compare-id", help="Time a completed question at this width without regrading"
     )
@@ -423,8 +444,15 @@ if __name__ == "__main__":
         help="Override the saved run configuration",
     )
     args = parser.parse_args()
-    if args.recall_width < 1:
-        parser.error("--recall-width must be positive")
+    if args.recall_width is not None and (
+        args.vector_limit is not None or args.keyword_limit is not None
+    ):
+        parser.error("--recall-width cannot be combined with separate recall limits")
+    limits = (args.recall_width, args.vector_limit, args.keyword_limit)
+    if any(n is not None and n < 1 for n in limits):
+        parser.error("recall limits must be positive")
+    vector_limit = args.recall_width or args.vector_limit or 128
+    keyword_limit = args.recall_width or args.keyword_limit or 32
     locomo = setup()
     with (OUT / (args.stage + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -438,7 +466,8 @@ if __name__ == "__main__":
                     retrieve(
                         data,
                         items,
-                        args.recall_width,
+                        vector_limit,
+                        keyword_limit,
                         args.compare_id,
                         backend,
                         protocol.get("gpu_comparison", False),

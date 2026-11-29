@@ -48,6 +48,7 @@ impl<'a> Operation<'a> {
 }
 
 pub(crate) struct Entry<'a> {
+    pub(crate) indexed: bool,
     pub(crate) operation: Operation<'a>,
     pub(crate) span: Range<usize>,
     pub(crate) embedding: &'a [u8],
@@ -151,6 +152,7 @@ pub(crate) fn decode_batch(payload: &[u8]) -> Result<(u64, Vec<Entry<'_>>)> {
             &[]
         };
         entries.push(Entry {
+            indexed: !matches!(payload[start], 6 | 7),
             operation,
             span,
             embedding,
@@ -195,12 +197,12 @@ impl<'a> Decoder<'a> {
     fn operation(&mut self) -> Result<Operation<'a>> {
         let tag = self.take(1)?[0];
         match tag {
-            1 | 2 | 4 | 5 => Ok(Operation::Write {
+            1 | 2 | 4 | 5 | 6 | 7 => Ok(Operation::Write {
                 id: self.string()?,
                 key: self.string()?,
                 source: self.string()?,
                 body: self.string()?,
-                supersedes: if matches!(tag, 2 | 5) {
+                supersedes: if matches!(tag, 2 | 5 | 7) {
                     Some(self.string()?)
                 } else {
                     None

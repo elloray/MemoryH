@@ -80,10 +80,16 @@ impl Log {
                 .read(true)
                 .write(last)
                 .open(segment_path(&directory, segment))?;
+            // Replay only truncates an incomplete tail; no published row refers to it.
+            let mapping = unsafe { memmap2::Mmap::map(&file) }
+                .ok()
+                .map(std::sync::Arc::new);
             let (file, length) = replay_segment(file, segment, last, &mut |location, payload| {
-                state.replay(location, payload).map_err(|err| {
-                    at_batch(err, segment, location.offset - FRAME_HEADER_SIZE as u64)
-                })
+                state
+                    .replay(location, payload, mapping.as_ref())
+                    .map_err(|err| {
+                        at_batch(err, segment, location.offset - FRAME_HEADER_SIZE as u64)
+                    })
             })?;
             if last {
                 active = Some((segment, file, length));
@@ -111,6 +117,22 @@ impl Log {
             fail_next_sync: false,
             _lock: lock,
         })
+    }
+
+    pub(crate) fn vector_frame(
+        &self,
+        at: Location,
+        len: usize,
+    ) -> Option<std::sync::Arc<memmap2::Mmap>> {
+        // Published frame bytes are immutable. Only the suffix beyond this range is appended.
+        unsafe {
+            memmap2::MmapOptions::new()
+                .offset(at.offset)
+                .len(len)
+                .map(&self.active)
+        }
+        .ok()
+        .map(std::sync::Arc::new)
     }
 
     pub(crate) fn end(&self) -> Location {
@@ -318,7 +340,7 @@ fn create_segment(directory: &Path, id: u64) -> Result<File> {
     file.sync_all()?;
     fs::rename(temporary, &path)?;
     sync_directory(directory)?;
-    Ok(OpenOptions::new().append(true).open(path)?)
+    Ok(OpenOptions::new().read(true).append(true).open(path)?)
 }
 
 pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {

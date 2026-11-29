@@ -21,7 +21,11 @@ impl ScannBase {
     pub(crate) fn build(lib: &Arc<ScannLibrary>, snapshot: &RetrievalIndex) -> Result<Self> {
         let main = match snapshot.dimension {
             Some(dim) if snapshot.vector_ids.len() > lib.options.exact_threshold as usize => {
-                ScannVectors::build(lib, snapshot.vector_entries(), dim)?.map(Arc::new)
+                snapshot.vectors.verify()?;
+                let (ids, rows) = snapshot.vectors.pack(snapshot.vector_ids.len(), dim, |g| {
+                    snapshot.vector_ids.get(&g)
+                });
+                ScannVectors::build_packed(lib, ids, rows, dim)?.map(Arc::new)
             }
             _ => None,
         };
@@ -38,6 +42,7 @@ impl ScannBase {
         lib: &Arc<ScannLibrary>,
         snapshot: &RetrievalIndex,
     ) -> Result<Self> {
+        snapshot.vectors.verify()?;
         let main_count = self.main.as_ref().map_or(0, |s| s.ids.len());
         let partitioned = |n: usize| n > lib.options.exact_threshold as usize;
         let edits = snapshot.vector_generation - self.main_through;
@@ -50,7 +55,12 @@ impl ScannBase {
         let additions = snapshot
             .vector_ids
             .range((Excluded(self.main_through), Unbounded))
-            .map(|(_, id)| (id, snapshot.vector(&snapshot.documents[id]).unwrap()));
+            .map(|g| {
+                (
+                    snapshot.vector_ids.get(&g),
+                    snapshot.vectors.get(g, snapshot.dimension.unwrap()),
+                )
+            });
         let tail = ScannVectors::build(
             lib,
             additions,
@@ -70,11 +80,14 @@ impl ScannBase {
         queries: &[&[f32]],
         opts: RecallOptions,
     ) -> Result<Vec<Vec<RecallHit>>> {
-        if snapshot.vector_ids.len() <= opts.exact_threshold as usize
-            || self.main.is_none()
-            || self.generation > snapshot.vector_generation
-        {
-            return Ok(snapshot.vectors.scores_batch(queries, opts.vector_limit));
+        snapshot.vectors.verify()?;
+        let exact = snapshot.vector_ids.len() <= opts.exact_threshold as usize;
+        if exact || self.main.is_none() || self.generation > snapshot.vector_generation {
+            return Ok(snapshot
+                .vectors
+                .scores_batch(queries, opts.vector_limit, exact, |g| {
+                    snapshot.vector_name(g)
+                }));
         }
         use rayon::prelude::*;
         queries
@@ -110,25 +123,24 @@ impl ScannBase {
                 let Some(segment) = segment else { continue };
                 // A retired ID can consume a native top-K slot before filtering.
                 let removed = segment.ids.len() - live;
-                for (id, score) in
+                for (doc, score) in
                     segment.search(query, opts.vector_limit.saturating_add(removed))?
                 {
-                    if removed == 0 || snapshot.documents.contains_key(id) {
+                    if let Some(id) = snapshot.names.get(doc) {
                         scores.push((id, score));
                     }
                 }
             }
         }
-        for (_, id) in delta {
-            let v = snapshot
-                .vector(&snapshot.documents[id])
-                .expect("live delta vector");
-            scores.push((id, f64::from(dot(query, v))));
+        for generation in delta {
+            let id = snapshot.vector_name(generation);
+            let v = snapshot.vectors.get(generation, query.len());
+            scores.push((id, f64::from(dot(query, &v))));
         }
         Ok(top_scores(scores, opts.vector_limit)
             .into_iter()
             .map(|(id, score)| RecallHit {
-                id: id.clone(),
+                id: id.to_owned(),
                 score,
             })
             .collect())
@@ -329,7 +341,7 @@ mod tests {
         };
         let before = store.retrieval_snapshot().unwrap();
         let ids = |base: &ScannBase, data: &RetrievalIndex| {
-            let pool = data.candidates(&[query()], &lib, base, None).unwrap();
+            let pool = data.candidates(&[query()], &lib, base).unwrap();
             pool.lanes[0]
                 .vector
                 .iter()

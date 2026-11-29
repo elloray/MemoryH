@@ -195,21 +195,24 @@ impl SessionAnchors {
     pub(crate) fn envelope<'a>(
         &mut self,
         m: &'a crate::Mutation,
-    ) -> Option<std::borrow::Cow<'a, str>> {
+        anchors: &[String],
+        index_body: impl FnOnce(&'a str) -> crate::Result<std::borrow::Cow<'a, str>>,
+    ) -> crate::Result<Option<std::borrow::Cow<'a, str>>> {
         use crate::Mutation;
         let m = match m {
             Mutation::Put(m) | Mutation::Replace { memory: m, .. } => m,
             Mutation::Retract { key, .. } => {
                 self.set(key, None);
-                return None;
+                return Ok(None);
             }
         };
+        let body = index_body(&m.body)?;
         if turn(&m.key).is_none() {
-            return Some((&m.body).into());
+            return Ok(Some(body));
         }
         let names = self.context(&m.key);
         let date = crate::qwen::session_date(&m.source);
-        self.set(&m.key, Some((0, entities(&m.body))));
+        self.set(&m.key, Some((0, anchors.to_vec())));
         let mut header = Vec::new();
         if let Some(date) = date {
             header.push(format!("Date: {date}"));
@@ -218,9 +221,9 @@ impl SessionAnchors {
             header.push(format!("Session context: {}", names.join(", ")));
         }
         if header.is_empty() {
-            return Some((&m.body).into());
+            return Ok(Some(body));
         }
-        Some(format!("[{}]\n{}", header.join(" | "), m.body).into())
+        Ok(Some(format!("[{}]\n{body}", header.join(" | ")).into()))
     }
 
     #[cfg(feature = "qwen")]
@@ -294,20 +297,30 @@ fn preceding(rows: &Session, n: u64) -> Vec<String> {
 #[derive(Clone, Default)]
 pub(crate) struct ContextIndex {
     pub(crate) sessions: SessionAnchors,
-    pub(crate) postings: im::HashMap<String, im::OrdSet<u64>>,
+    pub(crate) postings: im::HashMap<String, im::OrdMap<u64, usize>>,
+    inherited: im::HashMap<u64, Vec<String>>,
 }
 
 impl ContextIndex {
-    pub(crate) fn set(&mut self, key: &str, entry: Option<(u64, Vec<String>)>) {
+    pub(crate) fn set(
+        &mut self,
+        key: &str,
+        entry: Option<(u64, Vec<String>)>,
+        weight: impl Fn(u64, &str) -> Option<usize>,
+    ) {
         let Some((session, n, _)) = turn(key) else {
             return;
         };
         // Only a short forward range can change when an anchor is corrected,
         // withdrawn, or inserted out of chronological order.
-        for (doc, terms) in self.sessions.affected(session, n) {
-            for term in terms {
-                if let Some(list) = self.postings.get_mut(&term) {
-                    list.remove(&doc);
+        if let Some(rows) = self.sessions.0.get(session) {
+            for (_, row) in rows
+                .range((n, String::new())..)
+                .take_while(|((seq, _), _)| seq.saturating_sub(n) <= MAX_DISTANCE)
+            {
+                for term in self.inherited.remove(&row.number).unwrap_or_default() {
+                    let list = self.postings.get_mut(&term).expect("inherited posting");
+                    list.remove(&row.number);
                     if list.is_empty() {
                         self.postings.remove(&term);
                     }
@@ -317,7 +330,10 @@ impl ContextIndex {
         self.sessions.set(key, entry);
         for (doc, terms) in self.sessions.affected(session, n) {
             for term in terms {
-                self.postings.entry(term).or_default().insert(doc);
+                if let Some(len) = weight(doc, &term) {
+                    self.inherited.entry(doc).or_default().push(term.clone());
+                    self.postings.entry(term).or_default().insert(doc, len);
+                }
             }
         }
     }

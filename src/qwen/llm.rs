@@ -1,5 +1,5 @@
 //! Role-based routing for structured generation. Retrieval and evidence validation live in Rust.
-mod http;
+pub(super) mod http;
 mod schema;
 
 use crate::{Error, Result};
@@ -130,7 +130,7 @@ struct RemoteSlots {
     wake: Condvar,
 }
 
-struct RemotePermit<'a>(&'a RemoteSlots);
+pub(super) struct RemotePermit<'a>(&'a RemoteSlots);
 
 impl Drop for RemotePermit<'_> {
     fn drop(&mut self) {
@@ -144,6 +144,8 @@ pub struct ModelRouter {
     default: Arc<dyn LlmAdapter>,
     roles: HashMap<LlmRole, Arc<dyn LlmAdapter>>,
     remote_limit: usize,
+    inventory_limit: Option<usize>,
+    inventory_slots: Arc<RemoteSlots>,
     remote_slots: Arc<RemoteSlots>,
 }
 
@@ -153,6 +155,8 @@ impl ModelRouter {
             default: Arc::new(default),
             roles: HashMap::new(),
             remote_limit: 2,
+            inventory_limit: None,
+            inventory_slots: Default::default(),
             remote_slots: Default::default(),
         }
     }
@@ -164,6 +168,44 @@ impl ModelRouter {
         self.roles.insert(role, Arc::new(adapter));
         self
     }
+    pub fn with_inventory_concurrency(mut self, limit: usize) -> Result<Self> {
+        if !(1..=64).contains(&limit) {
+            return Err(config_error("inventory concurrency must be 1..64"));
+        }
+        self.inventory_limit = Some(limit);
+        Ok(self)
+    }
+    pub fn foreground_lanes(&self, role: LlmRole) -> usize {
+        let default = if self.adapter(role).resource_kind() == ResourceKind::LocalGpu {
+            2
+        } else {
+            8
+        };
+        if role == LlmRole::Inventory {
+            self.inventory_limit.unwrap_or(default)
+        } else {
+            default
+        }
+    }
+    pub(super) fn inventory_permit(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> std::result::Result<RemotePermit<'_>, CompletionError> {
+        let slots = &self.inventory_slots;
+        let mut active = slots.active.lock().unwrap();
+        while *active >= self.foreground_lanes(LlmRole::Inventory) {
+            active = if let Some(end) = deadline {
+                let wait = end
+                    .checked_duration_since(std::time::Instant::now())
+                    .ok_or(CompletionError::Timeout)?;
+                slots.wake.wait_timeout(active, wait).unwrap().0
+            } else {
+                slots.wake.wait(active).unwrap()
+            };
+        }
+        *active += 1;
+        Ok(RemotePermit(slots))
+    }
     pub fn with_distill_concurrency(mut self, limit: usize) -> Result<Self> {
         if !(1..=64).contains(&limit) {
             return Err(config_error("distill concurrency must be 1..64"));
@@ -173,11 +215,6 @@ impl ModelRouter {
     }
     pub fn adapter(&self, role: LlmRole) -> &dyn LlmAdapter {
         self.roles.get(&role).unwrap_or(&self.default).as_ref()
-    }
-    pub(super) fn all_foreground_local(&self) -> bool {
-        [LlmRole::Plan, LlmRole::FollowUp, LlmRole::Inventory]
-            .into_iter()
-            .all(|r| self.adapter(r).resource_kind() == ResourceKind::LocalGpu)
     }
     pub(super) fn lanes(&self) -> usize {
         if self.adapter(LlmRole::Distill).resource_kind() == ResourceKind::LocalGpu {
@@ -243,6 +280,22 @@ impl ModelRouter {
             {
                 router = router.with_role(role, HttpAdapter::new(config)?);
             }
+        }
+        let slots = get("MEMORYH_INVENTORY_CONCURRENCY")?.or(
+            if router.adapter(LlmRole::Inventory).resource_kind() == ResourceKind::LocalGpu {
+                get("MEMORYH_SPLITTER_SLOTS")?
+                    .map(|s| {
+                        s.parse::<usize>()
+                            .map(|n| n.min(2).to_string())
+                            .map_err(config_error)
+                    })
+                    .transpose()?
+            } else {
+                None
+            },
+        );
+        if let Some(n) = slots {
+            router = router.with_inventory_concurrency(n.parse().map_err(config_error)?)?;
         }
         if let Some(n) = get("MEMORYH_DISTILL_CONCURRENCY")? {
             router = router.with_distill_concurrency(n.parse().map_err(config_error)?)?;
