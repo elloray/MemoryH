@@ -144,6 +144,8 @@ pub struct ModelRouter {
     default: Arc<dyn LlmAdapter>,
     roles: HashMap<LlmRole, Arc<dyn LlmAdapter>>,
     remote_limit: usize,
+    inventory_limit: usize,
+    inventory_pool: Arc<std::sync::OnceLock<Result<rayon::ThreadPool>>>,
     remote_slots: Arc<RemoteSlots>,
 }
 
@@ -153,6 +155,8 @@ impl ModelRouter {
             default: Arc::new(default),
             roles: HashMap::new(),
             remote_limit: 2,
+            inventory_limit: 4,
+            inventory_pool: Default::default(),
             remote_slots: Default::default(),
         }
     }
@@ -163,6 +167,25 @@ impl ModelRouter {
     pub fn with_role(mut self, role: LlmRole, adapter: impl LlmAdapter + 'static) -> Self {
         self.roles.insert(role, Arc::new(adapter));
         self
+    }
+    pub fn with_inventory_concurrency(mut self, limit: usize) -> Result<Self> {
+        if !(1..=64).contains(&limit) {
+            return Err(config_error("inventory concurrency must be 1..64"));
+        }
+        self.inventory_limit = limit;
+        self.inventory_pool = Default::default();
+        Ok(self)
+    }
+    pub(super) fn inventory_pool(&self) -> Result<&rayon::ThreadPool> {
+        self.inventory_pool
+            .get_or_init(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(self.inventory_limit)
+                    .build()
+                    .map_err(config_error)
+            })
+            .as_ref()
+            .map_err(config_error)
     }
     pub fn with_distill_concurrency(mut self, limit: usize) -> Result<Self> {
         if !(1..=64).contains(&limit) {
@@ -238,6 +261,16 @@ impl ModelRouter {
             {
                 router = router.with_role(role, HttpAdapter::new(config)?);
             }
+        }
+        let slots = get("MEMORYH_INVENTORY_CONCURRENCY")?.or(
+            if router.adapter(LlmRole::Inventory).resource_kind() == ResourceKind::LocalGpu {
+                get("MEMORYH_SPLITTER_SLOTS")?
+            } else {
+                None
+            },
+        );
+        if let Some(n) = slots {
+            router = router.with_inventory_concurrency(n.parse().map_err(config_error)?)?;
         }
         if let Some(n) = get("MEMORYH_DISTILL_CONCURRENCY")? {
             router = router.with_distill_concurrency(n.parse().map_err(config_error)?)?;

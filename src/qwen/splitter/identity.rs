@@ -1,8 +1,8 @@
 use super::{CompletionError, InventoryFact, LlmRole, Splitter};
 use crate::Result;
-use rayon::prelude::*;
+
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 pub(super) enum Matches {
@@ -61,7 +61,19 @@ impl Splitter {
     ) -> Result<Vec<Option<String>>> {
         let mut decisions = Vec::with_capacity(pending.len());
         let mut ambiguous = Vec::new();
+        let mut exact = HashMap::new();
         for (i, (_, fact)) in pending.iter().enumerate() {
+            let key = (
+                &fact.folded_label,
+                &fact.session,
+                &fact.quote,
+                fact.event_day,
+            );
+            if let Some(&j) = exact.get(&key) {
+                decisions.push(Decision::Same(j));
+                continue;
+            }
+            exact.insert(key, i);
             decisions.push(match fact.matches(pending[..i].iter().map(|(_, f)| f)) {
                 Matches::Exact(j) => Decision::Same(j),
                 Matches::Candidates(js) if js.is_empty() => Decision::New,
@@ -71,30 +83,31 @@ impl Splitter {
                 }
             });
         }
-        let updates = ambiguous
-            .par_chunks(4)
-            .map(|batch| self.compare_batch(query, pending, batch, deadline))
-            .collect::<Result<Vec<_>>>()?;
-        for (i, decision) in updates.into_iter().flatten() {
+        for (i, decision) in self.compare_batch(query, pending, &ambiguous, deadline)? {
             decisions[i] = decision;
         }
         let mut days: Vec<_> = pending.iter().map(|(_, f)| f.event_day).collect();
         let mut roots: Vec<Option<usize>> = Vec::with_capacity(pending.len());
         let mut identities: Vec<Option<String>> = Vec::with_capacity(pending.len());
         let mut used = HashSet::new();
+        let mut mentions = HashMap::new();
+
         for (i, ((_, fact), decision)) in pending.iter().zip(decisions).enumerate() {
             let root = match decision {
                 Decision::Skipped => None,
                 Decision::New => Some(i),
                 Decision::Same(j) => roots[j].map(|root| {
-                    let previous = &pending[root].1;
+                    let mention = (root, fact.session.as_str(), fact.quote.as_str());
                     let conflict = matches!((fact.event_day, days[root]), (Some(a), Some(b)) if a != b)
-                        || (fact.session == previous.session && fact.quote == previous.quote
-                            && fact.folded_label != previous.folded_label);
+                        || mentions.get(&mention).is_some_and(|&label| label != fact.folded_label);
                     if conflict { i } else { root }
                 }),
             };
             let identity = root.map(|r| {
+                mentions.insert(
+                    (r, fact.session.as_str(), fact.quote.as_str()),
+                    fact.folded_label.as_str(),
+                );
                 if days[r].is_none() {
                     days[r] = fact.event_day;
                 }
@@ -121,7 +134,7 @@ impl Splitter {
         batch: &[(usize, Vec<usize>)],
         deadline: Instant,
     ) -> Result<Vec<(usize, Decision)>> {
-        if Instant::now() >= deadline {
+        if batch.is_empty() || Instant::now() >= deadline {
             return Ok(Vec::new());
         }
         // Each question can select only a shortlisted earlier source or zero.
@@ -151,14 +164,32 @@ impl Splitter {
                 "compare":batch.iter().map(|(i, js)| json!([i+1, js.iter().map(|j|j+1).collect::<Vec<_>>()])).collect::<Vec<_>>()});
         let schema = json!({"type":"object","properties":properties,
                 "required":properties.keys().collect::<Vec<_>>(),"additionalProperties":false});
-        let result = match self.complete(LlmRole::Inventory,
-                "For each comparison, return the ID of an earlier item only if both describe the very same instance. Otherwise return 0. Use the label, quotation, session and occurrence date. Separate distinct items and different occurrences of a recurring event.",
-                &input.to_string(), schema, 96, Some((deadline, self.chunk_timeout)),
-            ) {
-                Ok(output) => output,
-                Err(CompletionError::Timeout | CompletionError::Truncated) => return Ok(Vec::new()),
-                Err(CompletionError::Failed(error)) => return Err(error),
-            };
+        let input = input.to_string();
+        // Fit the local 2K context. Larger clouds can accept the whole inventory.
+        let local = self.router.adapter(LlmRole::Inventory).resource_kind()
+            == crate::qwen::llm::ResourceKind::LocalGpu;
+        if batch.len() > 1 && ((local && input.len() > 3500) || batch.len() > 64) {
+            let (left, right) = batch.split_at(batch.len() / 2);
+            let (a, b) = rayon::join(
+                || self.compare_batch(query, pending, left, deadline),
+                || self.compare_batch(query, pending, right, deadline),
+            );
+            let mut out = a?;
+            out.extend(b?);
+            return Ok(out);
+        }
+        let result = match self.complete(
+            LlmRole::Inventory,
+            super::MATCH_INSTRUCTION,
+            &input,
+            schema,
+            (batch.len() as u32 * 12 + 20).min(850),
+            Some((deadline, self.chunk_timeout)),
+        ) {
+            Ok(output) => output,
+            Err(CompletionError::Timeout) => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
         let mut updates = Vec::with_capacity(batch.len());
         for (i, candidates) in batch {
             let selected = result[(i + 1).to_string()]

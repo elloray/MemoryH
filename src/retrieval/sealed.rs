@@ -54,9 +54,13 @@ impl RetrievalIndex {
         Ok(Segment {
             docs,
             terms: dictionary,
-            blocks: self
-                .vectors
-                .save(since, self.dimension.unwrap_or(0), locations, writer)?,
+            blocks: self.vectors.save(
+                since,
+                self.dimension.unwrap_or(0),
+                locations,
+                writer,
+                |g| self.vector_name(g),
+            )?,
             dimension: self.dimension,
             next_doc: self.next_doc,
             next_term: self.next_term,
@@ -106,6 +110,7 @@ impl RetrievalIndex {
             let context = (doc.number, doc.anchors.clone());
             let key = doc.key.clone();
             doc.terms.sort_unstable();
+            let id: Arc<str> = id.into();
             self.names.insert(doc.number, id.clone());
             self.total_terms += doc.len;
             #[cfg(feature = "qwen")]
@@ -113,9 +118,9 @@ impl RetrievalIndex {
                 if doc.user {
                     self.user_turns.insert(doc.number);
                 }
-                if let Some(generation) = doc.vector {
-                    self.vector_ids.insert(generation, id.clone());
-                }
+            }
+            if let Some(generation) = doc.vector {
+                self.vector_ids.insert(generation, doc.number);
             }
             self.documents.insert(id, Arc::new(doc));
             self.set_context(&key, Some(context));

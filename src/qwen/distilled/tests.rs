@@ -13,6 +13,28 @@ fn memory(key: &str, id: &str, date: &str, body: &str) -> Memory {
 }
 
 #[test]
+fn derived_namespace_is_reserved_for_all_original_write_forms() {
+    let key = "__derived__/summary/x";
+    let m = memory(key, "x", "", "raw");
+    for operation in [
+        Mutation::Put(m.clone()),
+        Mutation::Replace {
+            expected_id: "x".into(),
+            memory: m,
+        },
+        Mutation::Retract {
+            key: key.into(),
+            expected_id: "x".into(),
+        },
+    ] {
+        assert!(matches!(
+            validate_originals(&[operation]),
+            Err(crate::Error::Conflict(_))
+        ));
+    }
+}
+
+#[test]
 fn grounding_checks_every_quote_version_date_and_window() {
     let rows = vec![
         Record {

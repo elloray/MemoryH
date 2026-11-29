@@ -16,7 +16,7 @@ fn select_inventory(
     options: InventoryOptions,
 ) -> InventorySelection {
     let window = options.select(order, k, |_| true);
-    crate::qwen::select_inventory(splitter, asked, context, records, order, window, None)
+    crate::qwen::select_inventory(splitter, asked, context, records, order, window)
 }
 
 // Exercise the production chat request and JSON decoding on a loopback socket.
@@ -94,25 +94,6 @@ fn input(request: &Value) -> Value {
 }
 
 #[test]
-fn aliases_for_a_single_count_create_only_a_recall_probe() {
-    let query = "How many different libraries have I joined?";
-    with_model(
-        |request| {
-            assert_eq!(request["messages"][0]["content"], PERSONAL_INVENTORY_PLAN);
-            assert_eq!(input(request)["category"], "library");
-            answer(json!({"keywords":["library","reading room"],
-            "subquestions":["Which reading rooms did I visit?", "What library should I join?"]}))
-        },
-        |splitter| {
-            let plan = splitter.plan(query).unwrap();
-            assert_eq!(plan.variants, [query]);
-            assert_eq!(plan.personal_category.as_deref(), Some("library"));
-            assert!(plan.inventory_probe.unwrap().contains("reading room"));
-        },
-    );
-}
-
-#[test]
 fn truncation_drops_only_the_affected_chunk_and_scope_is_checked_during_extraction() {
     with_model(
         |request| {
@@ -123,7 +104,14 @@ fn truncation_drops_only_the_affected_chunk_and_scope_is_checked_during_extracti
                 );
             }
             if instruction == MATCH_INSTRUCTION {
-                return answer(json!({"match":0}));
+                return answer(Value::Object(
+                    input(request)["compare"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| (v[0].to_string(), json!(0)))
+                        .collect(),
+                ));
             }
             assert_eq!(instruction, FACT_INSTRUCTION);
             let payload = input(request);
@@ -167,51 +155,6 @@ fn truncation_drops_only_the_affected_chunk_and_scope_is_checked_during_extracti
                     .collect::<Vec<_>>(),
                 ["lamp", "rack", "shelf", "stool"]
             );
-        },
-    );
-}
-
-#[test]
-fn compact_personal_extraction_requires_each_label_and_day_in_its_own_source() {
-    with_model(
-        |request| {
-            assert_eq!(request["messages"][0]["content"], PERSONAL_FACT_INSTRUCTION);
-            answer(
-                json!({"0":[["reading circle","yesterday"], ["music club","yesterday"]],
-                      "1":[["music club","tomorrow"]]}),
-            )
-        },
-        |splitter| {
-            let day = session_date("2024-06-10");
-            let sources = [
-                "I joined the reading circle yesterday.",
-                "I joined the music club last week.",
-            ]
-            .map(|text| InventoryChunk {
-                text,
-                header: String::new(),
-                day,
-            });
-            let groups = splitter
-                .extract_group(
-                    "Which groups have I joined?",
-                    &sources,
-                    Instant::now() + Duration::from_secs(5),
-                    true,
-                )
-                .unwrap();
-            let [
-                ExtractedChunk::Verified(first),
-                ExtractedChunk::Verified(second),
-            ] = &groups[..]
-            else {
-                panic!("expected two verified sources");
-            };
-            assert_eq!(first.len(), 1);
-            assert_eq!(first[0].label, "reading circle");
-            assert_eq!(first[0].event_day, session_date("2024-06-09"));
-            assert_eq!(second[0].label, "music club");
-            assert_eq!(second[0].event_day, None);
         },
     );
 }
@@ -401,49 +344,6 @@ fn slow_or_budget_limited_groups_skip_four_originals_without_fanning_out() {
 }
 
 #[test]
-fn batched_identity_decisions_use_only_earlier_candidates_and_keep_partial_evidence() {
-    for truncated in [false, true] {
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        with_model(
-            |request| {
-                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let payload = input(request);
-                assert_eq!(payload["compare"].as_array().unwrap().len(), 2);
-                if truncated {
-                    completion("length", "")
-                } else {
-                    answer(json!({"2":1, "3":2}))
-                }
-            },
-            |splitter| {
-                let facts = [
-                    ("city pass", "I renewed my city pass."),
-                    ("city pass", "I used my city pass."),
-                    ("city pass", "I found my city pass."),
-                    ("kayak", "I bought a kayak."),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (name, quote))| (i, InventoryFact::new(name, quote, "", None)))
-                .collect::<Vec<_>>();
-                let ids = splitter
-                    .identify_batch(
-                        "What do I own?",
-                        &facts,
-                        Instant::now() + Duration::from_secs(5),
-                    )
-                    .unwrap();
-                assert_eq!(ids[0].as_deref(), Some("city pass"));
-                assert_eq!(ids[1].as_deref(), (!truncated).then_some("city pass"));
-                assert_eq!(ids[2], ids[1]);
-                assert_eq!(ids[3].as_deref(), Some("kayak"));
-            },
-        );
-        assert_eq!(calls.into_inner(), 1);
-    }
-}
-
-#[test]
 fn failed_extraction_or_identity_merge_preserves_the_entire_reranker_order() {
     for (failing_stage, all_truncated) in [
         (FACT_INSTRUCTION, false),
@@ -539,6 +439,47 @@ fn long_assistant_lists_yield_to_user_turns_and_only_consume_one_chunk() {
     assert!(requests[..4].iter().all(|s| s.starts_with("user:")));
     assert!(requests[4].starts_with("assistant:"));
     assert!(requests[4].len() <= CHUNK_BYTES);
+}
+
+#[test]
+fn inventory_extraction_obeys_the_configured_pool_size() {
+    use std::sync::{Condvar, Mutex};
+    let slots = (Mutex::new((0usize, 0usize)), Condvar::new());
+    with_model(
+        |_| {
+            let (state, wake) = &slots;
+            let mut counts = state.lock().unwrap();
+            counts.0 += 1;
+            counts.1 = counts.1.max(counts.0);
+            wake.notify_all();
+            let (mut counts, _) = wake
+                .wait_timeout_while(counts, Duration::from_secs(1), |n| n.1 < 2)
+                .unwrap();
+            counts.0 -= 1;
+            answer(json!({"facts":[]}))
+        },
+        |mut splitter| {
+            splitter.router = splitter.router.with_inventory_concurrency(2).unwrap();
+            let records: Vec<_> = (0..16)
+                .map(|i| record(&format!("D1:{i}"), format!("user: I observed otter {i}.")))
+                .collect();
+            let mut order: Vec<_> = (0..records.len()).collect();
+            let found = select_inventory(
+                &splitter,
+                "Which otters?",
+                &QueryContext::default(),
+                &records,
+                &mut order,
+                16,
+                InventoryOptions {
+                    window: 16,
+                    budget: Duration::from_secs(4),
+                },
+            );
+            assert!(found.fallback.is_none());
+        },
+    );
+    assert_eq!(slots.0.into_inner().unwrap(), (0, 2));
 }
 
 #[test]
@@ -819,6 +760,85 @@ fn packed_quotations_keep_a_grounded_time_limit_without_a_second_call() {
                 results[0][0].1.valid_window,
                 Some(("2025-05-01".into(), "2025-05-03".into()))
             );
+        },
+    );
+    assert_eq!(calls.into_inner(), 1);
+}
+
+#[test]
+fn short_answer_and_question_take_one_grounded_request() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    with_model(
+        |request| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let raw = request["messages"][1]["content"].as_str().unwrap();
+            assert!(raw.contains("Oslo") && raw.contains("Yes"));
+            answer(
+                json!({"memories":[[[1,2],"episodic","travel","The user visited Oslo.",["Oslo"],null]]}),
+            )
+        },
+        |splitter| {
+            let rows = [
+                record("q", "assistant: Did you visit Oslo?".into()),
+                record("a", "user: Yes.".into()),
+            ];
+            let atoms = splitter
+                .distill(&[&rows], 1, &std::sync::atomic::AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(atoms[0][0].1.source_ids.len(), 2);
+        },
+    );
+    assert_eq!(calls.into_inner(), 1);
+}
+
+#[test]
+fn compact_identity_batch_resolves_many_mentions_without_crossing_dates() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    with_model(
+        |req| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let data = input(req);
+            let comparisons = data["compare"].as_array().unwrap();
+            assert_eq!(comparisons.len(), 7);
+            answer(Value::Object(
+                comparisons
+                    .iter()
+                    .map(|v| (v[0].to_string(), v[1][0].clone()))
+                    .collect(),
+            ))
+        },
+        |splitter| {
+            let mut pending: Vec<_> = (0..8)
+                .map(|i| {
+                    (
+                        i,
+                        InventoryFact::new(
+                            "My camera",
+                            &format!("I mentioned my camera in note {i}"),
+                            "D",
+                            Date::from_calendar_date(2025, time::Month::May, 1).ok(),
+                        ),
+                    )
+                })
+                .collect();
+            pending.push((
+                8,
+                InventoryFact::new(
+                    "My camera",
+                    "My camera again",
+                    "D",
+                    Date::from_calendar_date(2025, time::Month::May, 2).ok(),
+                ),
+            ));
+            let ids = splitter
+                .identify_batch(
+                    "Which cameras?",
+                    &pending,
+                    Instant::now() + Duration::from_secs(3),
+                )
+                .unwrap();
+            assert!(ids[..8].iter().all(|s| s == &ids[0]));
+            assert_ne!(ids[0], ids[8]);
         },
     );
     assert_eq!(calls.into_inner(), 1);

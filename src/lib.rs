@@ -231,8 +231,19 @@ impl Store {
                 return Err(error);
             }
         };
-        self.index
-            .install(revision, location, payload, entries, prepared);
+        let map = entries
+            .iter()
+            .any(|e| e.embedding.len() >= 128)
+            .then(|| self.log.vector_frame(location, payload.len()))
+            .flatten();
+        self.index.install(
+            revision,
+            location,
+            payload,
+            entries,
+            prepared,
+            map.as_ref().map(|m| (m, 0)),
+        );
         Ok(revision)
     }
 
@@ -431,13 +442,25 @@ struct Index {
 }
 
 impl Index {
-    fn replay(&mut self, location: Location, payload: &[u8]) -> Result<()> {
+    fn replay(
+        &mut self,
+        location: Location,
+        payload: &[u8],
+        map: Option<&Arc<memmap2::Mmap>>,
+    ) -> Result<()> {
         let (revision, entries) = decode_batch(payload)?;
         if revision != self.next_revision()? {
             return Err(Error::Corrupt("nonconsecutive revision".into()));
         }
         self.validate(&entries)?;
-        self.install(revision, location, payload, entries, &mut [].iter_mut());
+        self.install(
+            revision,
+            location,
+            payload,
+            entries,
+            &mut [].iter_mut(),
+            map.and_then(|m| usize::try_from(location.offset).ok().map(|at| (m, at))),
+        );
         Ok(())
     }
 
@@ -511,6 +534,7 @@ impl Index {
         payload: &[u8],
         entries: Vec<Entry<'_>>,
         prepared: &mut std::slice::IterMut<'_, Option<retrieval::PreparedText>>,
+        map: Option<(&Arc<memmap2::Mmap>, usize)>,
     ) {
         for entry in entries {
             let text = prepared.next().and_then(Option::take);
@@ -531,6 +555,8 @@ impl Index {
                             key,
                             body,
                             normalize(embedding_values(entry.embedding)),
+                            map.filter(|_| entry.embedding.len() >= 128)
+                                .map(|(m, base)| (m.clone(), base + entry.span.end + 4)),
                             text.unwrap_or_else(|| retrieval::PreparedText::new(key, body)),
                         );
                     }

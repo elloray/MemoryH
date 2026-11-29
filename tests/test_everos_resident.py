@@ -57,6 +57,12 @@ class ResidentRunTest(unittest.TestCase):
             self.assertEqual(runner.new_run_settings()[key], str(ggml))
             (quantized / "qwen-embedding.gguf").touch()
             self.assertEqual(runner.new_run_settings()[key], str(quantized))
+            (quantized / "memoryh-ggml").unlink()
+            (quantized / "libmemoryh-ggml-ffi.dylib").touch()
+            self.assertEqual(runner.new_run_settings()[key], str(quantized))
+            self.assertEqual(runner.ggml_assets(quantized, "qwen-embedding.gguf"), [
+                quantized / "libmemoryh-ggml-ffi.dylib", quantized / "qwen-embedding.gguf",
+            ])
             os.environ[key] = ""
             self.assertNotIn(key, runner.new_run_settings())
             os.environ[key] = str(Path(tmp) / "custom")
@@ -190,11 +196,9 @@ class ResidentRunTest(unittest.TestCase):
                         self.assertEqual(send("insert", turns=[turn])["inserted"], 1)
                         found = search()
                         self.assertEqual([r["memory"] for r in found["results"]], [text])
-                        self.assertTrue(found["profile"]["fast_attempted"])
-                        self.assertEqual(found["profile"]["split_ms"], 0)
+                        self.assertGreater(found["profile"]["split_ms"], 0)
                         self.assertEqual(gpu_pid(), initial_gpu)
                     weak = search("What color was my Martian submarine?")["profile"]
-                    self.assertTrue(weak["split_fallback"])
                     self.assertEqual(weak["scored_pairs"], 1)
                     bad = base / "ordinary-file"
                     bad.write_text("file")

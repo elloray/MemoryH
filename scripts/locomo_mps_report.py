@@ -3,7 +3,7 @@
 from functools import lru_cache
 from statistics import median
 
-from locomo_progress import p95, read
+from locomo_progress import p95, read, recall_limits
 
 FIRST, COUNT = 6, 20
 
@@ -13,8 +13,8 @@ def paired(cpu, gpu):
     if (
         a.get("reranker", "cpu") != "cpu"
         or b.get("reranker", "mps") != "mps"
-        or a["recall_width"] != 32
-        or b["recall_width"] != 32
+        or recall_limits(a) != (32, 32)
+        or recall_limits(b) != (32, 32)
         or cpu["question"] != gpu["question"]
     ):
         raise ValueError("CPU and GPU must use the same question and width 32")

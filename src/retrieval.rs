@@ -87,12 +87,11 @@ pub struct SearchResult {
 #[derive(Clone, Default)]
 pub(crate) struct RetrievalIndex {
     pub(crate) context: context::ContextIndex,
-    documents: im::OrdMap<String, Arc<Document>>,
+    documents: im::OrdMap<Arc<str>, Arc<Document>>,
     vector_generation: u64,
     vectors: rows::VectorRows,
     // Only live vectors, ordered by insertion generation for bounded delta scans.
-    #[cfg(feature = "qwen")]
-    vector_ids: im::OrdMap<u64, String>,
+    vector_ids: numbers::VectorIds,
     #[cfg(feature = "qwen")]
     user_turns: im::HashSet<u64>,
     lexicon: im::HashMap<Arc<str>, u64>,
@@ -160,6 +159,21 @@ pub(crate) struct PreparedText {
     len: usize,
 }
 impl PreparedText {
+    pub(crate) fn batch(mutations: &[crate::Mutation]) -> Vec<Option<Self>> {
+        let prepare = |mutation: &crate::Mutation| match mutation {
+            crate::Mutation::Put(m) | crate::Mutation::Replace { memory: m, .. } => {
+                Some(Self::new(&m.key, &m.body))
+            }
+            crate::Mutation::Retract { .. } => None,
+        };
+        #[cfg(feature = "qwen")]
+        if mutations.len() > 1 {
+            use rayon::prelude::*;
+            return mutations.par_iter().map(prepare).collect();
+        }
+        mutations.iter().map(prepare).collect()
+    }
+
     pub(crate) fn new(key: &str, body: &str) -> Self {
         let normalized = normalized_text(body);
         let mut terms = BTreeMap::new();
@@ -186,7 +200,7 @@ impl PreparedText {
 impl RetrievalIndex {
     #[cfg(test)]
     pub(crate) fn insert(&mut self, id: &str, key: &str, body: &str, embedding: Option<Vec<f32>>) {
-        self.insert_prepared(id, key, body, embedding, PreparedText::new(key, body))
+        self.insert_prepared(id, key, body, embedding, None, PreparedText::new(key, body))
     }
 
     pub(crate) fn verify_vector_tail(&self) -> Result<()> {
@@ -199,6 +213,7 @@ impl RetrievalIndex {
         key: &str,
         body: &str,
         embedding: Option<Vec<f32>>,
+        original: Option<(Arc<memmap2::Mmap>, usize)>,
         prepared: PreparedText,
     ) {
         let PreparedText {
@@ -216,7 +231,8 @@ impl RetrievalIndex {
         if user {
             self.user_turns.insert(number);
         }
-        self.names.insert(number, id.to_owned());
+        let id: Arc<str> = id.into();
+        self.names.insert(number, id.clone());
         let mut term_ids = Vec::with_capacity(terms.len());
         for (term, frequency) in terms {
             let term_id = match self.lexicon.get(term.as_str()) {
@@ -252,16 +268,15 @@ impl RetrievalIndex {
         let vector = embedding.map(|values| {
             self.dimension = Some(values.len());
             self.vector_generation += 1;
-            #[cfg(feature = "qwen")]
-            self.vector_ids
-                .insert(self.vector_generation, id.to_owned());
-            self.vectors.insert(self.vector_generation, id, &values);
+            self.vector_ids.insert(self.vector_generation, number);
+            self.vectors
+                .insert(self.vector_generation, &values, original);
             self.vector_generation
         });
         let context = (number, anchors.clone());
         term_ids.sort_unstable();
         self.documents.insert(
-            id.to_owned(),
+            id,
             Arc::new(Document {
                 anchors,
                 user,
@@ -292,7 +307,6 @@ impl RetrievalIndex {
             #[cfg(feature = "qwen")]
             self.user_turns.remove(&document.number);
             if let Some(row) = document.vector {
-                #[cfg(feature = "qwen")]
                 self.vector_ids.remove(&row);
                 self.vectors.remove(row);
                 self.vector_generation += 1;
@@ -314,26 +328,29 @@ impl RetrievalIndex {
         }
     }
 
-    fn vector(&self, doc: &Document) -> Option<&[f32]> {
+    fn vector_name(&self, generation: u64) -> &str {
+        &self.names[&self.vector_ids.get(&generation)]
+    }
+    fn vector(&self, doc: &Document) -> Option<std::borrow::Cow<'_, [f32]>> {
         doc.vector
             .map(|row| self.vectors.get(row, self.dimension.unwrap()))
     }
 
-    fn vector_entries(&self) -> impl Iterator<Item = (&String, &[f32])> {
+    fn vector_entries(&self) -> impl Iterator<Item = (&str, std::borrow::Cow<'_, [f32]>)> {
         self.documents
             .iter()
-            .filter_map(|(id, doc)| Some((id, self.vector(doc)?)))
+            .filter_map(|(id, doc)| Some((id.as_ref(), self.vector(doc)?)))
     }
 
     pub(crate) fn lexical(&self, text: &str, limit: usize) -> Result<Vec<String>> {
         Ok(self
             .lexical_scores(text, limit)?
             .into_iter()
-            .map(|(id, _)| id.clone())
+            .map(|(id, _)| id.to_owned())
             .collect())
     }
 
-    fn lexical_scores(&self, text: &str, limit: usize) -> Result<Vec<(&String, f64)>> {
+    fn lexical_scores(&self, text: &str, limit: usize) -> Result<Vec<(&str, f64)>> {
         self.lexical_scores_matching(text, limit, |_| true)
     }
 
@@ -342,7 +359,7 @@ impl RetrievalIndex {
         text: &str,
         limit: usize,
         include: impl Fn(u64) -> bool,
-    ) -> Result<Vec<(&String, f64)>> {
+    ) -> Result<Vec<(&str, f64)>> {
         if self.total_terms == 0 || limit == 0 {
             return Ok(Vec::new());
         }
@@ -461,7 +478,7 @@ impl RetrievalIndex {
     }
 
     #[cfg(feature = "qwen")]
-    pub(crate) fn embedding_of(&self, id: &str) -> Option<&[f32]> {
+    pub(crate) fn embedding_of(&self, id: &str) -> Option<std::borrow::Cow<'_, [f32]>> {
         self.vector(self.documents.get(id)?)
     }
 
@@ -472,7 +489,6 @@ impl RetrievalIndex {
         queries: &[Query<'_>],
         lib: &ScannLibrary,
         base: &ScannBase,
-        personal_category: Option<&str>,
     ) -> Result<RecallPool> {
         use std::collections::BTreeSet;
         use std::time::Instant;
@@ -494,22 +510,12 @@ impl RetrievalIndex {
             || {
                 queries
                     .par_iter()
-                    .enumerate()
-                    .map(|(i, q)| {
-                        let limit = lib.options.keyword_limit;
-                        let matches = if let Some(category) = personal_category
-                            .filter(|_| i + 1 == queries.len() && !self.user_turns.is_empty())
-                        {
-                            self.lexical_scores_matching(category, limit, |n| {
-                                self.user_turns.contains(&n)
-                            })
-                        } else {
-                            self.lexical_scores(q.text, limit)
-                        }?;
-                        Ok(matches
+                    .map(|q| {
+                        Ok(self
+                            .lexical_scores(q.text, lib.options.keyword_limit)?
                             .into_iter()
                             .map(|(id, score)| RecallHit {
-                                id: id.clone(),
+                                id: id.to_owned(),
                                 score,
                             })
                             .collect())
@@ -627,12 +633,12 @@ impl RetrievalIndex {
                 for leaf in tree.route(vector, options.beam_width) {
                     if seen.insert(&leaf.label) {
                         routes.push(leaf.label.clone());
-                        tree_ids.extend(leaf.ids.iter());
+                        tree_ids.extend(leaf.ids.iter().map(String::as_str));
                     }
                 }
             }
         }
-        let flat_vector = self.rank_vectors(self.documents.keys(), vectors);
+        let flat_vector = self.rank_vectors(self.documents.keys().map(AsRef::as_ref), vectors);
         let tree_vector = self.rank_vectors(tree_ids.into_iter(), vectors);
         let flat = fuse(&lexical, &flat_vector, limit);
         let tree = fuse(&lexical, &tree_vector, limit);
@@ -648,7 +654,7 @@ impl RetrievalIndex {
 
     fn rank_vectors<'a>(
         &self,
-        ids: impl Iterator<Item = &'a String>,
+        ids: impl Iterator<Item = &'a str>,
         vectors: &[&Vec<f32>],
     ) -> Vec<String> {
         if vectors.is_empty() {
@@ -658,7 +664,7 @@ impl RetrievalIndex {
             let candidate = self.vector(&self.documents[id])?;
             let score = vectors
                 .iter()
-                .map(|query| dot(query, candidate))
+                .map(|query| dot(query, &candidate))
                 .max_by(f32::total_cmp)?;
             Some((id, f64::from(score)))
         });
@@ -776,15 +782,15 @@ pub(crate) fn dot(left: &[f32], right: &[f32]) -> f32 {
             .sum::<f32>()
 }
 
-fn ranked<'a>(scores: impl IntoIterator<Item = (&'a String, f64)>, limit: usize) -> Vec<String> {
+fn ranked<'a>(scores: impl IntoIterator<Item = (&'a str, f64)>, limit: usize) -> Vec<String> {
     top_scores(scores.into_iter().collect(), limit)
         .into_iter()
-        .map(|(id, _)| id.clone())
+        .map(|(id, _)| id.to_owned())
         .collect()
 }
 
-fn top_scores(mut scores: Vec<(&String, f64)>, limit: usize) -> Vec<(&String, f64)> {
-    let order = |(a_id, a): &(&String, f64), (b_id, b): &(&String, f64)| {
+fn top_scores(mut scores: Vec<(&str, f64)>, limit: usize) -> Vec<(&str, f64)> {
+    let order = |(a_id, a): &(&str, f64), (b_id, b): &(&str, f64)| {
         b.total_cmp(a).then_with(|| a_id.cmp(b_id))
     };
     if scores.len() > limit {
@@ -799,7 +805,7 @@ fn fuse(lexical: &[String], vector: &[String], limit: usize) -> Vec<String> {
     let mut scores = HashMap::new();
     for ranking in [lexical, vector] {
         for (index, id) in ranking.iter().take(limit).enumerate() {
-            *scores.entry(id).or_insert(0.0) += 1.0 / (61 + index) as f64;
+            *scores.entry(id.as_str()).or_insert(0.0) += 1.0 / (61 + index) as f64;
         }
     }
     ranked(scores, usize::MAX)
@@ -866,10 +872,7 @@ struct Leaf {
 impl Tree {
     fn build(index: &RetrievalIndex, layout: &TreeLayout) -> Self {
         let documents = &index.documents;
-        let vectors: BTreeMap<_, _> = index
-            .vector_entries()
-            .map(|(id, row)| (id.as_str(), row))
-            .collect();
+        let vectors: BTreeMap<_, _> = index.vector_entries().collect();
         let groups: Vec<_> = match layout {
             TreeLayout::Semantic => {
                 let ids = vectors.keys().copied().collect();
@@ -959,23 +962,29 @@ impl Tree {
     }
 }
 
-fn summed(ids: &[&str], vectors: &BTreeMap<&str, &[f32]>) -> Option<Vec<f32>> {
+fn summed(ids: &[&str], vectors: &BTreeMap<&str, std::borrow::Cow<'_, [f32]>>) -> Option<Vec<f32>> {
     let mut sum = vectors[*ids.first()?].to_vec();
     for id in &ids[1..] {
-        for (total, value) in sum.iter_mut().zip(vectors[id]) {
+        for (total, value) in sum.iter_mut().zip(vectors[id].iter()) {
             *total += value;
         }
     }
     Some(sum)
 }
 
-fn centroid(ids: &[&str], vectors: &BTreeMap<&str, &[f32]>) -> Option<Vec<f32>> {
+fn centroid(
+    ids: &[&str],
+    vectors: &BTreeMap<&str, std::borrow::Cow<'_, [f32]>>,
+) -> Option<Vec<f32>> {
     let sum = summed(ids, vectors)?;
     // Opposing vectors can cancel. A zero centroid keeps the branch routable.
     Some(normalize(sum.iter().copied()).unwrap_or(sum))
 }
 
-fn partition<'a>(mut ids: Vec<&'a str>, vectors: &BTreeMap<&str, &[f32]>) -> [Vec<&'a str>; 2] {
+fn partition<'a>(
+    mut ids: Vec<&'a str>,
+    vectors: &BTreeMap<&str, std::borrow::Cow<'_, [f32]>>,
+) -> [Vec<&'a str>; 2] {
     if ids.len() < 2 {
         return [ids, Vec::new()];
     }
@@ -987,18 +996,18 @@ fn partition<'a>(mut ids: Vec<&'a str>, vectors: &BTreeMap<&str, &[f32]>) -> [Ve
         ids.iter()
             .copied()
             .min_by(|left, right| {
-                dot(vectors[left], axis)
-                    .total_cmp(&dot(vectors[right], axis))
+                dot(&vectors[left], axis)
+                    .total_cmp(&dot(&vectors[right], axis))
                     .then_with(|| left.cmp(right))
             })
             .expect("nonempty partition")
     };
-    let first = vectors[farthest(&center)];
-    let second = vectors[farthest(first)];
+    let first = &vectors[farthest(&center)][..];
+    let second = &vectors[farthest(first)][..];
     let axis: Vec<_> = second.iter().zip(first).map(|(b, a)| b - a).collect();
     ids.sort_unstable_by(|left, right| {
-        dot(vectors[left], &axis)
-            .total_cmp(&dot(vectors[right], &axis))
+        dot(&vectors[left], &axis)
+            .total_cmp(&dot(&vectors[right], &axis))
             .then_with(|| left.cmp(right))
     });
     let right = ids.split_off(ids.len() / 2);
@@ -1027,7 +1036,7 @@ mod lexical_tests {
                 .lexical_scores_matching("studio", 1, |n| index.user_turns.contains(&n))
                 .unwrap()
                 .into_iter()
-                .map(|(id, _)| id.clone())
+                .map(|(id, _)| id.to_owned())
                 .collect::<Vec<_>>()
         };
         assert_eq!(personal(&old), ["u"]);
@@ -1071,26 +1080,35 @@ mod candidate_tests {
             if ![419, 5000, 19_999].contains(&n) {
                 continue;
             }
-            let native = ScannVectors::build(&lib, index.vector_entries(), 1024)
-                .unwrap()
-                .unwrap();
+            let native = ScannVectors::build(
+                &lib,
+                index
+                    .vector_entries()
+                    .map(|(id, v)| (index.documents[id].number, v)),
+                1024,
+            )
+            .unwrap()
+            .unwrap();
             let mut block_times = Vec::new();
             let mut native_times = Vec::new();
             for i in 0..80 {
                 let query = &queries[i % queries.len()];
                 let time = std::time::Instant::now();
-                let hits = index.vectors.scores_batch(&[query], 128, true).remove(0);
+                let hits = index
+                    .vectors
+                    .scores_batch(&[query], 128, true, |g| index.vector_name(g))
+                    .remove(0);
                 let block = time.elapsed();
                 let time = std::time::Instant::now();
                 let ids = native.search(query, 128).unwrap();
                 let native_elapsed = time.elapsed();
                 for (id, score) in &ids {
-                    let row = index.vector(&index.documents[*id]).unwrap();
-                    assert!((score - f64::from(dot(row, query))).abs() < 1e-5);
+                    let row = index.vector(&index.documents[&index.names[id]]).unwrap();
+                    assert!((score - f64::from(dot(&row, query))).abs() < 1e-5);
                 }
                 // FP32 implementations may exchange numerically tied neighbors.
                 let cutoff = hits.last().unwrap().score;
-                let names: HashSet<_> = ids.iter().map(|(id, _)| id.as_str()).collect();
+                let names: HashSet<_> = ids.iter().map(|(id, _)| &index.names[id]).collect();
                 assert_eq!(hits.len(), 128);
                 assert_eq!(names.len(), 128);
                 assert!(
@@ -1123,12 +1141,18 @@ mod candidate_tests {
         }
         // Request every row to observe the scope of the default probe, independently of Top K.
         let probed_count = |index: &RetrievalIndex| {
-            ScannVectors::build(&lib, index.vector_entries(), 2)
-                .unwrap()
-                .unwrap()
-                .search(&[1., 0.], 20_000)
-                .unwrap()
-                .len()
+            ScannVectors::build(
+                &lib,
+                index
+                    .vector_entries()
+                    .map(|(id, v)| (index.documents[id].number, v)),
+                2,
+            )
+            .unwrap()
+            .unwrap()
+            .search(&[1., 0.], 20_000)
+            .unwrap()
+            .len()
         };
         assert_eq!(probed_count(&index), 19_999);
         index.insert("last", "last", "", Some(vec![1., 0.]));
@@ -1161,7 +1185,7 @@ mod candidate_tests {
                 embedding: Some(&[1., 0.]),
             };
             let base = ScannBase::build(&lib, &index).unwrap();
-            let ids = index.candidates(&[query], &lib, &base, None).unwrap().ids;
+            let ids = index.candidates(&[query], &lib, &base).unwrap().ids;
             assert_eq!(
                 ids,
                 (0..limit).map(|n| format!("v{n:02}")).collect::<Vec<_>>()
@@ -1198,7 +1222,6 @@ mod candidate_tests {
                     }],
                     &lib,
                     &base,
-                    None,
                 )
                 .unwrap()
                 .ids
@@ -1232,9 +1255,7 @@ mod candidate_tests {
             text: "ＮＪ０４２",
             embedding: Some(&[1., 0.]),
         };
-        let pool = index
-            .candidates(&[query(), query()], &lib, &base, None)
-            .unwrap();
+        let pool = index.candidates(&[query(), query()], &lib, &base).unwrap();
         assert_eq!(pool.ids, ["lex", "vec"]);
         assert_eq!(pool.lanes.len(), 2);
         for lane in pool.lanes {
@@ -1246,11 +1267,11 @@ mod candidate_tests {
         let old = index.clone();
         index.remove("vec");
         assert_eq!(
-            index.candidates(&[query()], &lib, &base, None).unwrap().ids,
+            index.candidates(&[query()], &lib, &base).unwrap().ids,
             ["lex"]
         );
         assert_eq!(
-            old.candidates(&[query()], &lib, &base, None).unwrap().ids,
+            old.candidates(&[query()], &lib, &base).unwrap().ids,
             ["lex", "vec"]
         );
     }

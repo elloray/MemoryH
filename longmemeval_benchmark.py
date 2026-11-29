@@ -7,9 +7,9 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import sys
 from pathlib import Path
 from statistics import mean
-import sys
 from tempfile import NamedTemporaryFile
 
 import numpy as np
@@ -18,7 +18,6 @@ from rank_bm25 import BM25Okapi
 from benchmark import RRF_CONSTANT, BenchmarkSearch, normalized, query_variants
 from locomo_benchmark import ROOT, assign_leaf_keys
 from retrieval_storage import open_retrieval_store
-
 
 DATA_REVISION = "98d7416c24c778c2fee6e6f3006e7a073259d48f"
 DATA_SHA256 = "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442"
@@ -173,23 +172,26 @@ def evaluate(entries, scorer, model, prediction_path, embedding_cache, *, storag
     return results
 
 
+def generation_entry(entry, positions):
+    # Resolve ranked positions against the original full sessions for the official reader.
+    texts, labels = official_corpus(entry)
+    source_ids = entry["haystack_session_ids"]
+    selected_ids = {source_ids[position] for position in positions}
+    selected = [position for position, session_id in enumerate(source_ids) if session_id in selected_ids]
+    exported = {key: entry[key] for key in ("question_id", "question_type", "question", "answer", "question_date")}
+    for key in ("haystack_dates", "haystack_session_ids", "haystack_sessions"):
+        exported[key] = [entry[key][position] for position in selected]
+    exported["retrieval_results"] = {
+        "ranked_items": [{"corpus_id": labels[i], "text": texts[i], "timestamp": entry["haystack_dates"][i]}
+                         for i in positions],
+    }
+    return exported
+
+
 def export_generation_input(entries, results, method, path):
-    # The official generator resolves selected IDs against the source sessions itself.
     with path.open("w", encoding="utf-8") as output:
         for entry, result in zip(entries, results, strict=True):
-            positions = result["methods"][method]["positions"]
-            texts, labels = official_corpus(entry)
-            source_ids = entry["haystack_session_ids"]
-            selected_ids = {source_ids[position] for position in positions}
-            selected = [position for position, session_id in enumerate(source_ids) if session_id in selected_ids]
-            exported = {key: entry[key] for key in ("question_id", "question_type", "question", "answer", "question_date")}
-            for key in ("haystack_dates", "haystack_session_ids", "haystack_sessions"):
-                exported[key] = [entry[key][position] for position in selected]
-            exported["retrieval_results"] = {
-                "ranked_items": [{"corpus_id": labels[i], "text": texts[i], "timestamp": entry["haystack_dates"][i]}
-                                 for i in positions],
-            }
-            print(json.dumps(exported, ensure_ascii=False), file=output)
+            print(json.dumps(generation_entry(entry, result["methods"][method]["positions"]), ensure_ascii=False), file=output)
 
 
 def print_report(results):

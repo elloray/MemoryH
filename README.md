@@ -16,7 +16,7 @@ python3 scripts/benchmark-scann.py
 
 脚本通过 `QwenModels::load` 和 `QwenStore` 运行全部 21 道题，每题预热后默认计时 10 次。`--rounds 1` 可进行短测。每次运行在 `target/scann-eval/runs/` 下新建结果目录，包含 `report.md`、`summary.json`、逐题候选和计时数据 `queries.json`。可用 `--models-dir` 指向已有模型目录，或用 `--output-dir` 指定新的结果目录。[历史四组对照](scann-results.md)
 
-默认每个检索角度分别取最多 128 条向量候选和 32 条 BM25 候选，再按有效记录 ID 去重。活跃向量少于 20,000 条时，Rust 直接扫描分块保存的原始向量，每块 128 行。macOS 用 Accelerate 将同一批查询做矩阵乘法，每个查询用限长堆保留得分最高的记录。从 20,000 条起在后台构建原生 ScaNN k-means 分区索引，默认搜索半数分区（向上取整）。大库打开后异步建立主索引，首次发布之前可直接查询映射的向量。十万条以上、维度至少 8 且启用部分分区搜索时，新桥接库使用 AH 量化候选和 BF16 重排，并行训练。运行中，已提交的新向量立即做精确点积，查询按同一快照过滤更正、撤回的旧记录。后台约 50 ms 合并写入通知、构建增量索引并切换。自上次主索引起的向量增删累计达到 512 次与主索引规模 1/8 中的较大值，或跨过精确搜索规模阈值时，后台合并为新的主索引。用 `QwenModels::with_recall_options(RecallOptions { vector_limit, keyword_limit, exact_threshold, partitions_to_search })` 配置。分区数超过实际叶子数时搜索全部分区。已有安装需要重新运行 `scripts/build-scann.sh` 构建新版桥接库，一键复测脚本会自动处理。[ScaNN 上游](https://github.com/google-research/google-research/tree/master/scann)
+默认每个检索角度分别取最多 128 条向量候选和 32 条 BM25 候选，再按有效记录 ID 去重。活跃向量少于 20,000 条时，Qwen 精确召回按 128 行分块搜索。WAL 支持的 32–16,384 维向量按需生成 SQ8 码，每行保存量化步长、范数和残差。查询先做 INT8 点积，用两侧误差上界筛选，再从 WAL 读取可能进入 Top K 或打平的原向量做 FP32 复算。旧 FP32 快照和其他维度继续使用稠密点积。从 20,000 条起在后台构建原生 ScaNN k-means 分区索引，默认搜索半数分区（向上取整）。大库打开后异步建立主索引，首次发布之前可直接查询映射的向量。十万条以上、维度至少 8 且启用部分分区搜索时，新桥接库使用 AH 量化候选和 BF16 重排，并行训练。运行中，已提交的新向量立即做精确点积，查询按同一快照过滤更正、撤回的旧记录。后台约 50 ms 合并写入通知、构建增量索引并切换。自上次主索引起的向量增删累计达到 512 次与主索引规模 1/8 中的较大值，或跨过精确搜索规模阈值时，后台合并为新的主索引。用 `QwenModels::with_recall_options(RecallOptions { vector_limit, keyword_limit, exact_threshold, partitions_to_search })` 配置。分区数超过实际叶子数时搜索全部分区。已有安装需要重新运行 `scripts/build-scann.sh` 构建新版桥接库，一键复测脚本会自动处理。[ScaNN 上游](https://github.com/google-research/google-research/tree/master/scann)
 
 测试脚本自动启停本地 llama.cpp 服务。应用集成时，查询默认连接 `127.0.0.1:8080` 的拆题服务。打开 `QwenStore` 时从当前目录的 `target/scann-eval/deps/build/` 加载 ScaNN 动态库。可用 `MEMORYH_SPLITTER_ADDR` 指定其他本机地址，用 `MEMORYH_SCANN_LIB` 指定动态库文件。每个实例也可用 `with_splitter` 和 `with_scann` 修改地址和路径。库加载失败时打开存储报错，拆题请求失败时查询返回错误。准备好上述模型后，可用以下命令在独立终端启动服务。
 
@@ -64,7 +64,7 @@ export MEMORYH_REASONER_API_KEY="$OPENAI_API_KEY"
 | `REASONING_EFFORT`、`MAX_COMPLETION_TOKENS` | 推理强度按需设置，如 `low`。o1/o3/o4 和 GPT-5/6 系列自动使用 `max_completion_tokens`。网关模型别名可用 `true` 或 `false` 指定 token 参数。 |
 | `RESOURCE` | `local_gpu` 与本机向量和重排共享资源。`remote_api` 有独立推理资源，也适用于另一台机器上的 vLLM。远端生成遇到 429、502、503 会按剩余时间预算退避，支持 `Retry-After`。 |
 
-OpenRouter 使用 `https://openrouter.ai/api/v1`，Gemini 使用 `https://generativelanguage.googleapis.com/v1beta/openai`，DeepSeek 使用 `https://api.deepseek.com`。模型名填该服务实际提供的 ID。远端蒸馏并发度由 `MEMORYH_DISTILL_CONCURRENCY` 设置，默认 2，有效范围 1–64。同一路由器的多个存储句柄共享配额。本地蒸馏沿用两个后台槽，前台使用本地模型时暂停提交新任务。每次落库仍由 Rust 校验来源、日期和限期引文，读取时继续按可见版本、撤回状态和 `question_date` 筛选。[OpenAI 结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs) · [Gemini 兼容入口](https://ai.google.dev/gemini-api/docs/openai) · [DeepSeek JSON 模式](https://api-docs.deepseek.com/guides/json_mode/) · [vLLM 结构化输出](https://docs.vllm.ai/en/latest/features/structured_outputs/)
+OpenRouter 使用 `https://openrouter.ai/api/v1`，Gemini 使用 `https://generativelanguage.googleapis.com/v1beta/openai`，DeepSeek 使用 `https://api.deepseek.com`。模型名填该服务实际提供的 ID。远端蒸馏并发度由 `MEMORYH_DISTILL_CONCURRENCY` 设置，默认 2，有效范围 1–64。同一路由器的多个存储句柄共享配额。本地蒸馏沿用两个后台槽，前台使用本地模型时暂停提交新任务。清点抽取和批量归并共享独立线程池，默认 4 个槽位，用 `MEMORYH_INVENTORY_CONCURRENCY` 或 `ModelRouter::with_inventory_concurrency` 设置为 1–64。本机未单独配置时读取 `MEMORYH_SPLITTER_SLOTS`。每次落库仍由 Rust 校验来源、日期和限期引文，读取时继续按可见版本、撤回状态和 `question_date` 筛选。[OpenAI 结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs) · [Gemini 兼容入口](https://ai.google.dev/gemini-api/docs/openai) · [DeepSeek JSON 模式](https://api-docs.deepseek.com/guides/json_mode/) · [vLLM 结构化输出](https://docs.vllm.ai/en/latest/features/structured_outputs/)
 
 Rust 宿主可以为每套模型注入路由器。已有 SDK 的宿主也可以用 `CallbackAdapter::new(resource, callback)`，回调接收 `StructuredRequest`，按 `req.schema.native()` 返回 JSON，并将 `req.timeout` 传给底层请求。
 
@@ -102,10 +102,10 @@ finally:
 调用方把记忆原文传给 `QwenStore::apply`，把问题文本传给 `retrieve`，普通问题默认拿回三条带 ID、来源和版本的原文，清点问题默认拿回五条。`retrieve_top_k` 可显式指定条数。拆题默认由本机 llama.cpp 服务执行，编码和重排都支持 CPU ONNX 或 Apple Silicon Metal。
 
 1. 写入时，Qwen3-Embedding-0.6B 对会话轮次键（如 `D1:11`）将日期与前序实体放在原文前一起编码，其他键直接编码原文。引擎取最后一个有效 token 的隐藏状态，L2 归一化成 1,024 维向量，随原文一起提交。BM25 另外用 Rust 的 Jieba 词典分词，并保留连续的字母数字编号。
-2. Yuanbao 路线遇到简短的中英文事实问句时，先用原句向量与 BM25 检索；整题最高分低于阈值时再拆题，同一查询与同一候选文本的打分可复用。复杂问句的 Qwen3.5-2B 拆题与整题编码并行。CPU 编码器对各子问并发执行单条推理，保留原有 INT8 激活范围。Metal 编码器将子问合批。拆题同时给出 2–4 个核心词或同义词，补充整题的 BM25 查询。
-3. 各角度在同一快照上分别召回最多 32 条 BM25 结果和 128 条向量结果。Yuanbao 结合融合排名和各角度的最高余弦得分，保留向量与关键词榜首，选出最多 24 条进行整题打分，请求更大的 K 时，精排候选后按融合顺序补足。子问从自己的两张榜中交替选取最多 16 条，跳过整题前列中已达到置信阈值的证据。逻辑键采用 `会话:轮次` 或 LoCoMo 的 `session_N_cM` 格式的记录会从召回头部补入同一会话的前后各一轮。短轮次的重排文本会附上邻近候选的简短摘录。返回的记录保留原文、来源和版本。
+2. Qwen3.5-2B 拆题与整题编码并行执行。CPU 编码器对各子问并发执行单条推理，保留原有 INT8 激活范围。Metal 编码器将子问合批。拆题同时给出 2–4 个核心词或同义词，补充整题的 BM25 查询。
+3. 各角度在同一快照上分别召回最多 32 条 BM25 结果和 128 条向量结果。Yuanbao 结合融合排名和各角度的最高余弦得分，保留向量与关键词榜首，选出最多 24 条进行整题打分，请求更大的 K 时，精排候选后按融合顺序补足。子问从自己的两张榜中交替选取最多 16 条。复合问题把整题与子问的配对合为一次重排提交。逻辑键采用 `会话:轮次` 或 LoCoMo 的 `session_N_cM` 格式的记录会从召回头部补入同一会话的前后各一轮。短轮次的重排文本会附上邻近候选的简短摘录。返回的记录保留原文、来源和版本。
 4. Yuanbao 用最后一个有效 token 的 `yes` 与 `no` logit 差打分，512 token 的预算内保留判断后缀。整题和各子问分别保留头部证据。会话多样性与通道保留均保护整题或任一子问得分非负的证据。普通查找题的首条原文若为正分，可按 `n-2`、`n-1`、`n+1` 补入同会话原文，只替换整题和子问都判为负分的尾部名额。较长邻轮的重排输入保留开头和结尾追问。Top 20 最多留两个位置给同时获得另一通道支持的榜首。个性化建议另行检索用户已有的设备、习惯和偏好。[Qwen 模型卡](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) · [Yuanbao 重排模型卡](https://huggingface.co/Yuanbao-Search/Yuanbao-Reranker-0.6B)
-5. 清点题默认检查前 40 条候选。英文个人数量题同时检索单个实例和类别同义词。实例查询只用于召回，其中的 BM25 通道优先查用户原话。多会话排序结合整题重排、两路召回和相关会话的向量相似度。较大的对话库优先抽取明列多个实例的原话，再给不同会话分配位置。重排判为相关的原话不足 8 条时最多抽查 8 条，否则最多 12 条。每个名称和活动日期均核对到自己的原句。分组超时会跳过整组。若输出截断，剩余预算足够一次完整的单块请求时才拆开重试。长篇 assistant 列表只检查首块。有明确活动日期的条目先按日期筛选，每次最多比较四个已有条目。清点总预算默认 30 秒，个人原句的紧凑抽取和单块请求上限均为 12 秒，通用短句合批上限为 24 秒。已核实的实例优先覆盖 `min(k, 清点窗口)` 个位置。
+5. 清点题默认检查前 40 条候选，按整题或子问重排分筛选待核实的原话。每个名称和活动日期均核对到自己的原句。分组超时会跳过整组。若输出截断，剩余预算足够一次完整的单块请求时才拆开重试。长篇 assistant 列表只检查首块。每组最多四条原句，同一优先级的组并行抽取。Rust 先合并同原句、同会话的规范化名称并排除日期冲突，再将疑似同一实例的短名单合为一次模型判断。超出本地上下文的清单分批处理，每个返回编号须属于该条短名单。清点总预算默认 30 秒，单块请求上限为 12 秒，短句合批上限为 24 秒。已核实的实例优先覆盖 `min(k, 清点窗口)` 个位置。
 
 ```rust
 use memoryh::{Memory, Mutation, Options};
@@ -158,28 +158,24 @@ cargo run --locked --release --features qwen --example qwen_benchmark -- \
 
 ### 串行多跳检索
 
-- **条件二跳**。2B 在原有拆问请求中返回 `bridge_needed`。Yuanbao 对非清点题查到未覆盖的结构目标、弱整题命中、或强弱悬殊的子问时，最多追问一次。规划器从前三条证据提取原文中出现的人名或事件，命中派生卡时可携带其原始出处，合计最多四条，输出至多两个追索问句。在同一快照召回原话与前 8 条改写记忆，展开有效来源，Yuanbao 最多对 24 条新增候选打整题与追索分，MiniLM 上限为 48 条。有正分目标时，首跳锚点与第二跳目标占前两位。规划器判定证据充分时直接返回首跳结果。`SearchProfile` 记录 `follow_up_time`、`hop2_queries`、`hop2_new_candidates`、`hop2_pairs` 和可选错误。
+- **条件二跳**。2B 在原有拆问请求中返回 `bridge_needed`。Yuanbao 对非清点题查到未覆盖的结构目标、弱整题命中、或强弱悬殊的子问时，最多追问一次。规划器从前三条证据提取原文中出现的人名或事件，命中 L1 摘要时可携带其原始出处，合计最多四条，输出至多两个追索问句。在同一快照召回原话与前 8 条改写记忆，展开有效来源，Yuanbao 最多对 24 条新增候选打整题与追索分，MiniLM 上限为 48 条。有正分目标时，首跳锚点与第二跳目标占前两位。规划器判定证据充分时直接返回首跳结果。`SearchProfile` 记录 `follow_up_time`、`hop2_queries`、`hop2_new_candidates`、`hop2_pairs` 和可选错误。
 - **会话上下文**。按轮次号往前看 16 轮，取最近 8 条含实体的发言，最多继承 12 个实体。英文名称、引号词、型号和 Jieba 中文专名均可成为锚点。BM25 对正文中缺失的继承词计入一次正文命中贡献的 0.25 倍。更正、撤回或补写前序轮次时同步更新受影响的关键词倒排。已持久化的向量保留写入时的上下文，重编码会按导入顺序生成向量。WAL 与返回的 `Memory.body` 始终保存原始发言。
-- **带来源的派生视图**。后台游标在提交后消费原库 WAL，按实体别名、关系及居住、工作、健身时间线建卡。每次追赶先在内存合并多帧中对同一原文的修改，发布目录后用一次事务将变动片段和游标写入 `.memoryh-views-v2/` 的关系与时间线命名空间，和摘要共用派生 WAL。已有 v1 目录保留，升级后从原文 WAL 重建关系目录，逻辑卡共享带日期的来源记录。若一次追赶超过 WAL 的 64 MiB 事务上限，会分批写入并记录恢复标记。Qwen 写入接口为派生数据保留 `__derived__/` 键前缀。查询沿最多三条关系查证，检查同一快照的活跃 key 与 ID，返回原文。若后台尚未发布到查询修订，读取该快照的 WAL 尾部补齐内存目录。两条及以上来源构成的证明链，其末端原文整题得分为正时，直接跳过二跳生成。如果相对时间查询的锚点和所问时间线都已找到对应原文，可直接选出锚点之前或之后最近的事件。来源被撤回后，即使后台尚未追平，该边也失效。视图可通过 `MEMORYH_DERIVED_VIEWS=0` 关闭，再启用时会补读尚未消费的提交。已追平时，清点可直接复用来源、日期、所有者、物品类别和原句都吻合的 L1 所有权事实。其他候选仍按请求做抽取与归并，`MEMORYH_SPLITTER_SLOTS` 控制并发抽取槽数，默认 4。公开的 `Store::visit_mutations_since` 支持用 `RevisionCursor` 按段偏移续读同一库的提交。
-
-- **开放域记忆与双粒度检索**。批量导入完成后立即通知蒸馏。后台合并单条提交通知，写入安静 1 秒后处理短会话，持续写入时最多等待 4 秒。按会话读取每 20 轮及前面最多 4 轮，调用本机拆题端点提取事件、关系、偏好和限时计划。每条摘要最多 240 字，通过窗口内的片段编号引用 1–6 条原话。限时计划还须引用时间限制的原文。同一派生库 `.memoryh-views-v2/` 的摘要命名空间保存摘要正文、来源版本、源轮次日期和 1,024 维向量。旧摘要的来源日期在后台打开时按批补入内存。旁库先发布可精确搜索的快照，再在后台训练 ScaNN。每组最多 8 个窗口合并编码、发布快照并原子提交断点，重启后从最后一组已提交的窗口继续。进程空闲时最多同时发出两个蒸馏请求，每次最多生成 640 tokens。单条引用或日期不合规时，同窗其他有效条目仍可入库。同一进程的 Qwen 查询共享活动计数，在线查询期间暂停投递新的抽取与摘要编码。已经提交的推理可运行至结束或超时。
-- **证据交付**。`retrieve` 和现有 `retrieve_profiled*` 默认返回逐字原话。要允许摘要进入结果，调用 `store.retrieve_with_options(question, Some(k), &context, EvidenceMode::Hybrid)`。涉及“某事发生时我多大或已经多久”的问题会分别检索提问者的基准事实和指定事件的时间。两种模式都对首跳前 16 条摘要做来源展开，有提问日期的建议或现状题还能补入最多 4 条生效计划。整题打分预算有限时，优先将摘要与其来源成组送入重排，并为主库直接召回保留名额。每次读取都校验主库快照中的原话版本与日期。任一来源失效或摘要过期时，仍合规的原话继续参与重排。高分原话与摘要相差不超过 1.5 分时优先采用原话，摘要明显胜出时，严格模式用得分最高的 1–2 条原话交付。混合模式下可从单条 L1 摘要的 `Memory.source` 反序列化 `DistilledMeta` 核对来源键和版本。`SearchProfile.summary_sources` 记录参与竞争的摘要，`distilled_through_revision` 记录旁库已处理完的主库修订。`MEMORYH_DERIVED_VIEWS=0` 同时关闭两种旁路。
-- **跨会话偏好时间线**。L1 抽取同时写入一个宽域（如饮食、健康、工作）和自由主题词。使用 Yuanbao 时，首跳的建议、清点、跨期归纳问题，以及在同一宽域召回至少四条有效偏好的查询，可按固定快照拼装最多三张临时卡。每行沿用一条原子摘要，重复项合并来源，状态变化按日期保留。每卡至多十行，按实际 Yuanbao 指令和问题前缀的剩余空间验算，最多 320 tokens。撤回、更正和问题日期覆盖逐行生效。`Hybrid` 可交付赢过已计分子摘要均值的卡。`OriginalsOnly` 按卡内不同习惯各取一条原话。卡的 `Memory.source` 是含 `kind: "rollup"`、`domain`、全部 `source_ids` 与逐行 `line_sources` 的 JSON。`SearchProfile.rollup_time` 计入 `recall`。
+- **开放域记忆与双粒度检索**。Qwen 写入接口为派生数据保留 `__derived__/` 键前缀。公开的 `Store::visit_mutations_since` 支持用 `RevisionCursor` 按段偏移续读同一库的提交。连续单轮写入安静 1 秒后开始整编，持续写入时最多等待 4 秒。批量导入完成后立即唤醒蒸馏器。按会话读取每 20 轮及前面最多 4 轮，调用本机拆题端点提取事件、关系、偏好和限时计划。每条摘要最多 240 字，通过窗口内的片段编号引用 1–6 条原话。限时计划还须引用时间限制的原文。单独的 `.memoryh-views-v2/` 保存摘要正文、来源版本、源轮次日期和 1,024 维向量。旧摘要的来源日期在后台打开时按批补入内存。旁库先发布可精确搜索的快照，再在后台训练 ScaNN。相邻短会话可共享一次请求，最多 4 个独立窗口、合计 24 轮。多轮会话中，可以独立表达事实的句子各有编号，2B 通过定长元组返回编号、类型、宽域、主题和日期，正文直接从对应原话截取。时限必须能在所选原句中逐字核对。组包前按窗口检查相对日期、指代及相邻的提问与简短回答，需要上下文的窗口直接送完整抽取。同一路径的短窗口合批，每个输出都按自己的窗口校验引用。紧凑输出仍不足以支撑原意时，才对相应窗口补充抽取。长轮次的首尾片段均沿用该轮的版本 ID。单轮会话合批时允许模型生成独立摘要，所有来源编号都要通过相应窗口的校验。每组最多 8 个窗口合并编码、发布快照并原子提交断点，重启后从最后一组已提交的窗口继续。进程空闲时最多同时发出两个蒸馏请求，每次最多生成 640 tokens。单条引用或日期不合规时，同窗其他有效条目仍可入库。前台正在使用本地模型时，后台暂停投递争用本地算力的任务。独立端点的蒸馏请求遵循路由器的并发配额。已经提交的推理可运行至结束或超时。
+- **证据交付**。`retrieve` 和现有 `retrieve_profiled*` 默认返回逐字原话。要允许摘要进入结果，调用 `store.retrieve_with_options(question, Some(k), &context, EvidenceMode::Hybrid)`。涉及“某事发生时我多大或已经多久”的问题由规划器拆出提问者的基准事实和指定事件的时间两个子问题。两种模式都对首跳前 16 条摘要做来源展开，有提问日期的建议或现状题还能补入最多 4 条生效计划。整题打分预算有限时，优先将摘要与其来源成组送入重排，并为主库直接召回保留名额。每次读取都校验主库快照中的原话版本与日期。任一来源失效或摘要过期时，仍合规的原话继续参与重排。高分原话与摘要相差不超过 1.5 分时优先采用原话，摘要明显胜出时，严格模式用得分最高的 1–2 条原话交付。混合模式下可从单条 L1 摘要的 `Memory.source` 反序列化 `DistilledMeta` 核对来源键和版本。`SearchProfile.summary_sources` 记录参与竞争的摘要，`distilled_through_revision` 记录旁库已处理完的主库修订。可通过 `MEMORYH_DERIVED_VIEWS=0` 关闭蒸馏旁路。
+- **跨会话偏好时间线**。L1 抽取同时写入一个宽域（如饮食、健康、工作）和自由主题词。使用 Yuanbao 时，首跳的建议、清点、跨期归纳问题，以及在同一宽域召回至少四条有效偏好的查询，可按固定快照拼装最多三张临时卡。每行沿用一条原子摘要，重复项合并来源，状态变化按日期保留。每卡至多十行，原子摘要入快照时预计算正文的 token 上界。组卡时按实际 Yuanbao 指令、问题和判断后缀的剩余空间验算，上界接近预算时再对整卡做精确分词，最多 320 tokens。撤回、更正和问题日期覆盖逐行生效。`Hybrid` 可交付赢过已计分子摘要均值的卡。`OriginalsOnly` 按卡内不同习惯各取一条原话。卡的 `Memory.source` 是含 `kind: "rollup"`、`domain`、全部 `source_ids` 与逐行 `line_sources` 的 JSON。`SearchProfile.rollup_time` 计入 `recall`。
 
 
 用本机 Qwen3.5-2B、Qwen3-Embedding 和 Yuanbao 做定向复测。在每路仅取一条、关闭派生视图时，首跳从介绍关系中得到 Bob，追索新增一条原文，前两位分别是介绍关系和杭州西湖区住址。另一道同宽度的题首跳只命中方向相反的介绍关系，漏掉了真正的中间人。跨会话人物链测试按顺序返回三条来源，时间线测试返回搬家原文与搬家前最近的健身房原文。
 
-清点抽取与跨原文消歧按 `MEMORYH_SPLITTER_SLOTS` 限制并发，默认 4 个槽位。问及拥有的物品时，单来源 L1 主题若与当前有效原文中明确声明的物品完全相符，可直接参与清点。复用路径覆盖 “How many cameras do I own?” 一类英语问题。其余证据按原句抽取，并保留日期和来源检查。
-
-可用正整数环境变量 `MEMORYH_ASPECT_CANDIDATES`（Yuanbao 默认 16，MiniLM 为 40）、`MEMORYH_INVENTORY_WINDOW`（40）和 `MEMORYH_INVENTORY_BUDGET_SECS`（30）调节子问打分上限、清点窗口与清点阶段的秒数。`SearchProfile` 提供原始召回榜、实际打分对数、邻轮补入数、清点耗时、超时或截断的块数及预算耗尽标志。LoCoMo worker 的 `debug_recall` 可输出各路召回、BM25 扩展词、候选的完整排序和已经核实的事实。
+可用正整数环境变量 `MEMORYH_MAIN_CANDIDATES`（Yuanbao 默认 24）、`MEMORYH_ASPECT_CANDIDATES`（Yuanbao 默认 16，MiniLM 默认 40）、`MEMORYH_INVENTORY_WINDOW`（40）和 `MEMORYH_INVENTORY_BUDGET_SECS`（30）调节整题、子问打分上限、清点窗口与清点阶段的秒数。`SearchProfile` 提供原始召回榜、实际打分对数、邻轮补入数、清点耗时、超时或截断的块数及预算耗尽标志。LoCoMo worker 的 `debug_recall` 可输出各路召回、BM25 扩展词、候选的完整排序和已经核实的事实。
 
 批量导入时，`MEMORYH_ENCODER_INSTANCES` 默认使用两个 ONNX 会话，上限为加载模型时指定的 CPU 线程数。各会话平分加载参数与可用核数中的较小值，算子间线程数为 1。各会话共享长度分桶，先派发工作量大的批次，第二个会话在有并行批次时才加载。设为 1 可在内存受限的机器上使用单会话。
 
-已有 GGUF 模型时，运行 `python3 scripts/prepare-qwen-ggml.py --native-only target/qwen-ggml-q8` 即可重新构建本机运行库。新版 GGML 包优先加载 `libmemoryh-ggml-ffi.dylib`，每个上下文复用连续问题的公共 KV 前缀，按当前批次行数共享。仅有可执行文件的旧包继续走管道。`MEMORYH_RERANKER_INSTANCES` 控制并发上下文数，Yuanbao 默认为 2，第二个上下文按需加载。
+单点 Lookup 请求最多 16 条结果、没有桥接或子问时，Yuanbao 先给粗排前 16 个候选打分，为摘要、时间线及原文保留名额。原话得分达到 4.5 和配置的置信阈值，且覆盖关键词及问题中的数字标识时，可以跳过余下的整题打分。弱命中继续处理剩余候选，清点、推荐和多跳沿用完整预算。`SearchProfile.lookup_pairs_skipped` 记录跳过的数量。
 
 Yuanbao 按每个问题预分词并对不同文档长度分批。CPU 每批默认 8 条。Metal SDPA 版本每个问题只预填一次前缀 KV，后续以 32 位 token ID 和行长传递文档及判断后缀，默认每批 16 条。同一问题各后缀批次的分数在 GPU 上合并后一次读回。`MEMORYH_YUANBAO_BATCH_SIZE` 可设置为 1–32。旧版 Metal worker 可继续使用原协议。
 
-在 Apple Silicon 上，准备脚本校验固定的 llama.cpp b12779 源码与原始模型。默认生成 Q8_0 编码器和重排器、静态链接的 Metal worker 以及对应分词器，安装到 `target/qwen-ggml-q8/`。`--precision f16` 可生成兼容既有 FP16 向量库的包，默认目录为 `target/qwen-ggml/`。使用 Rust API 时，`QwenModels::load` 的前两个参数可分别指向输出目录中的 `qwen/` 与 `yuanbao/`。可用 `--encoder-source` 和 `--ranker-source` 指定已有的 Hugging Face 原始权重目录。
+在 Apple Silicon 上，准备脚本校验固定的 llama.cpp b12779 源码与原始模型。默认生成 Q8_0 编码器和重排器、进程内 `libmemoryh-ggml-ffi.dylib` 及兼容旧调用的 Metal 可执行文件 以及对应分词器，安装到 `target/qwen-ggml-q8/`。`--precision f16` 可生成兼容既有 FP16 向量库的包，默认目录为 `target/qwen-ggml/`。使用 Rust API 时，`QwenModels::load` 的前两个参数可分别指向输出目录中的 `qwen/` 与 `yuanbao/`。可用 `--encoder-source` 和 `--ranker-source` 指定已有的 Hugging Face 原始权重目录。
 
 ```sh
 uv run --script scripts/prepare-qwen-ggml.py
@@ -187,9 +183,13 @@ export MEMORYH_ENCODER_MPS_DIR="$PWD/target/qwen-ggml-q8"
 export MEMORYH_YUANBAO_MPS_DIR="$PWD/target/qwen-ggml-q8"
 ```
 
-编码器以长序列起批、用短序列填满余量，每批最多 32 行和 2,048 个实际 token，结果按输入行号归位。原生图只输出各行末位 token 的归一化层隐状态，编码器做 L2 归一化后每条返回 1,024 维。重排器复用问题前缀的 KV，从实际 GGUF 输出权重读取 no、yes 两行，分别与末位隐状态做点积。同一次二跳的整题和各追索问句共用一次管道回传。Yuanbao 缓存最近 2,048 篇文档的 BPE，按各问题剩余的 token 预算截断。Metal FP16、Metal Q8_0、CPU INT8 使用各自的库标记。已有 FP16 库可继续用原精度打开，切换 Q8_0 时用下述重编码流程新建目标库。
+写入时，长助手回复的稠密表示保留首 256 和尾 128 个 token，长用户发言保留首 512 和尾 256 个 token，并附上日期与会话锚点。WAL、关键词检索和返回原话继续使用全文。
 
-跨会话的写入可同时编码。同一会话的写入从读取锚点到提交按序执行。存在并发请求时，ggml 编码器按需启动额外进程，`MEMORYH_ENCODER_INSTANCES` 限制常驻进程数量，默认上限为 2。
+编码器以长序列起批，用短序列填满余量，每批最多 32 行和 2,048 个实际 token。物理微批默认 2,048，可用 `MEMORYH_EMBED_UBATCH` 设置 32–2,048。GGML 从各行末位隐状态算出归一化向量，Yuanbao 只计算 no、yes 两行的输出投影。Rust 优先通过进程内 C ABI 传入 token 切片，旧包仍支持管道。固定提示词的公共 KV 前缀可跨问题复用。
+
+每个打开的库缓存最多 2,048 份原文 BPE。键包含不可变版本 ID、实际使用的日期和可见邻轮版本。只在未命中或需要生成追问摘录时拼装原文。动态卡的 token 在本次打分内复用。分词、长度分桶和跨问题共享的文档后缀均在获得模型实例前准备。整题与子问合批后按各自前缀分组解码，`SearchProfile.first_pass_rerank_calls` 统计首跳逻辑提交次数。
+
+跨会话的写入可同时编码。同一会话的写入从读取锚点到提交按序执行。GGML 编码器和 Yuanbao 重排实例按需加载，分别可通过 `MEMORYH_ENCODER_INSTANCES`、`MEMORYH_RERANKER_INSTANCES` 限制数量，默认上限为 2。
 
 TorchScript 对照配置可单独准备。
 
@@ -202,9 +202,9 @@ export MEMORYH_YUANBAO_MPS_DIR="$PWD/target/yuanbao-mps-sdpa"
 
 EMB2 编码 worker 在握手前对所有预算内的模型输入形状各跑一次前向并同步。宽度在 32–2,048 之间取固定档，行数取 1、2、4、8、16、32，每批至多 4,096 个补齐后的 token。分批器按整窗的补齐成本选择相邻长度的组合。所有批次的有效输出先写入 GPU 窗口，至多 512 条一次性读回，再散回原输入顺序。准备脚本将新资产安装为 `qwen-embedding-mps-v2{,.pt}`，仅含旧资产的目录继续使用 EMB1。
 
-`QwenStore::ingest` 每 128 条为一个编码窗口，与上一窗追加 WAL 重叠。导入末尾同步并合并后台通知。分段轮转、并发写入或要求最新状态的同步读取可提前同步已追加的前缀。超长对话的稠密编码输入保留首尾 token，助手取 256 + 128，用户取 512 + 256。原文及关键词索引保留全文。GGML 的 embedding 物理微批默认 2048，可用 `MEMORYH_EMBED_UBATCH` 设置 32–2048。调用失败时可能已有前缀落盘。要求整批原子性时使用 `QwenStore::apply`。EverOS 的新运行每次最多传入 1,024 条，自动选择上述标准目录中准备完整的 Metal 模型。显式目录优先，将 `MEMORYH_ENCODER_MPS_DIR` 设为空字符串可为新评测选择 CPU 编码器。冻结运行按原清单使用批次大小与后端。
+`QwenStore::ingest` 每 128 条为一个编码窗口，与上一窗追加 WAL 重叠。分词和实体锚点在提交锁外并行计算，按原顺序生成会话上下文。导入末尾同步并合并后台通知。分段轮转、并发写入或要求最新状态的同步读取可提前同步已追加的前缀。超长对话的稠密编码输入保留首尾 token，助手取 256 + 128，用户取 512 + 256。原文及关键词索引保留全文。GGML 的 embedding 物理微批默认 2048，可用 `MEMORYH_EMBED_UBATCH` 设置 32–2048。调用失败时可能已有前缀落盘。要求整批原子性时使用 `QwenStore::apply`。EverOS 的新运行每次最多传入 1,024 条，自动选择上述标准目录中准备完整的 Metal 模型。显式目录优先，将 `MEMORYH_ENCODER_MPS_DIR` 设为空字符串可为新评测选择 CPU 编码器。冻结运行按原清单使用批次大小与后端。
 
-`MEMORYH_MAIN_CANDIDATES` 默认 24。`MEMORYH_DIRECT_THRESHOLD` 默认 2.0，单位是 Yuanbao 的 yes 与 no logit 差。`MEMORYH_FAST_LOOKUP=0` 可关闭规则路由。`SearchProfile` 的 `fast_attempted`、`split_fallback`、`direct_pairs` 和 `scored_pairs` 分别记录是否尝试快路、是否回退、实际整题打分对数和总打分对数。快路命中时 `split` 为零，端到端耗时仍含编码与重排。
+`MEMORYH_DIRECT_THRESHOLD` 默认 2.0，单位是 Yuanbao 的 yes 与 no logit 差。`SearchProfile` 的 `direct_pairs` 和 `scored_pairs` 分别记录实际整题打分对数和总打分对数。
 
 V2 上下文编码按后端和权重精度校验模型标记。升级 V1 库、在 CPU INT8 与 Metal FP16 之间切换、从 BGE 迁入或导入来源未知的向量库时，需要从原文重编码。关闭源库后运行下面的命令，`OUTPUT_PARENT` 指向已存在的输出父目录。工具按事务顺序导入原文、更正和撤回，成功后打印新库目录。应用切换到这个目录即可使用 Qwen。
 
@@ -219,8 +219,8 @@ cargo run --locked --release --features qwen --example qwen_reindex -- \
 - **内存层**按记录 ID 缓存热原文，用字节预算约束 LRU。批量召回把冷读按段号和偏移排序，读完按请求顺序返回。每个读句柄缓存最多 16 个打开的段文件，Unix 上按偏移直接读取。可通过 `cache_stats()` 查看命中、磁盘读取和淘汰次数。
 - **块缓存**可通过 `Store::open_with_block_cache` 从同一 RAM 预算划出一部分。原文 LRU 未命中时，小记录可复用同一段文件的 4 KiB 对齐块，解码后进入原文 LRU。超过 4 KiB 的编码记录走原有精确读取路径。
 - **磁盘层**使用 MemoryH 自定义的二进制追加日志。每批操作共用一个修订号，通过长度与 CRC 校验，落盘后才对读操作可见。达到目标段大小后追加到新文件，旧段保留历史版本。
-- **封段索引**在小端 Unix 平台为每个封存的 `.mhl` 写入同名 `.mhi`。文件包含本段历史位置、活跃文档元数据、紧凑倒排数组和活跃向量在封存 WAL 中的位置。第三版索引按需读取 FP32 并归一化，旧版索引仍可直接读取。临时文件同步后原子发布。打开时校验源文件身份、修订链及元数据 CRC，映射倒排和向量位置目录。倒排和位置表按 64 KiB 分块，WAL 向量按 128 行分块。首次使用时校验对应校验和；时间戳变化的索引在打开时完整校验。随后恢复内存目录，最后重放活跃 WAL。缺失、损坏或复制到新位置后身份发生变化的索引可从对应 WAL 重建。旧 WAL 继续支持逐事务导出。
-- **增量倒排**将活跃段的词频更新保存在可快照的内存层。封段后，新快照引用映射数组。更正与撤回更新文档可见性和实时词频计数，正在查询的旧快照仍读取原版本。
+- **封段索引**在小端 Unix 平台为每个封存的 `.mhl` 写入同名 `.mhi`。文件包含本段历史位置、活跃文档元数据、紧凑倒排数组和活跃向量在封存 WAL 中的位置。第三版索引按需读取 FP32 并归一化，旧版索引仍可直接读取。临时文件同步后原子发布。打开时校验源文件身份、修订链及元数据 CRC，映射倒排和向量位置目录。倒排和位置表按 64 KiB 分块，WAL 向量按 128 行分块。首次使用时校验对应校验和。时间戳变化的索引在打开时完整校验。随后恢复内存目录，最后重放活跃 WAL。缺失、损坏或复制到新位置后身份发生变化的索引可从对应 WAL 重建。旧 WAL 继续支持逐事务导出。
+- **增量倒排**将活跃段的词频更新保存在可快照的内存层。封段后，新快照引用映射数组。更正与撤回更新文档可见性和实时词频计数，正在查询的旧快照仍读取原版本。 向量块以位图标记活跃行，向量代次和原生 ScaNN 行号通过数字文档号映射回同一读取快照中的记录 ID，常规文档号占 4 字节。
 - **记忆版本**由逻辑键和不可复用的记录 ID 标识。更正和撤回要求传入当前记录 ID。用 `get_at` 读取某个修订号的可见版本，用 `get_by_id` 读取保留的历史原文。
 
 多线程写入可用 `Store::open(path, options)?.into_shared()`，将返回的 `SharedStore` 克隆给各线程。`BgeStore` 已支持直接克隆，多个句柄共用编码器和提交队列。每次成功的非空 `apply` 拿到独立修订号，成功返回时该请求已完成磁盘同步，后续读取可见。引擎按入队顺序处理已到达的请求，每组最多 64 个请求、目标 1 MiB，单个大请求独立提交。段文件切换前同步旧段。单写者立即提交，多写者可共享一次同步。可用 `data_syncs()` 读取本次打开库后成功的数据同步次数。[组提交复测](group-commit-results.md)
@@ -364,15 +364,50 @@ uv run --script longmemeval_qa.py --official-dir "$LME_DIR" \
 
 执行 API 问答时，移除 `--estimate`，传入 `--output` 和以美元计的 `--budget`，通过环境变量 `OPENAI_API_KEY` 或 `--key-file` 加载密钥。传入 `--reference "$LME_DIR/longmemeval_s_cleaned.json"` 可运行官方准确率汇总。复用同一个输出文件时，脚本核对提示词后跳过已完成的题。检索脚本的 `--reuse --generation-method` 可从逐题排名导出其他路线的作答输入。报告使用 Apple MPS，共用 BGE 的原版权重。
 
+### 使用当前 QwenStore 跑 LongMemEval-S
+
+以下命令用固定版本的英文 cleaned 数据逐题建库。Rust 检索进程只收到问题、提问日期、会话日期和用户发言，使用中性位置编号。没有用户文本的会话保留原始位置，存储为空检索键。QwenStore 使用默认召回和重排设置，每题显式取 Top 5。作答端再根据这五个位置读取双方发言的完整会话。
+
+```sh
+RUN_DIR=target/lme-qwen-main
+uv run --script longmemeval_qwen.py --data "$LME_DIR/longmemeval_s_cleaned.json" \
+  --official-dir "$LME_DIR" --out "$RUN_DIR"
+```
+
+可在另一个终端使用同一输出目录启动作答和判分。每当检索完成一题，脚本就复用上次的官方 generation 和 judge 提示词，用 `gpt-4o-2024-08-06` 作答和判分。API 密钥可从 `OPENAI_API_KEY` 或 `--key-file` 加载。检索、作答和判分各自保存逐题检查点，同一配置可重新启动。500 题全部完成后输出 `generation.jsonl`、`qa-top5.jsonl` 并运行官方准确率汇总。示例中的费用上限单位为美元。
+
+```sh
+uv run --script longmemeval_qwen.py --data "$LME_DIR/longmemeval_s_cleaned.json" \
+  --official-dir "$LME_DIR" --out "$RUN_DIR" --follow-qa --budget 45
+python3 scripts/longmemeval-progress.py --out "$RUN_DIR" --port 8765
+```
+
+最后一条命令可在独立终端启动本机进度页，地址为 `http://127.0.0.1:8765/`。页面读取实际完成的题数，每三秒刷新；检索 Recall-All@5 跳过拒答题，端到端 QA 包含全部拒答题。运行中显示已判题准确率和分母。
+
+### LongMemEval-V2 Small
+
+Web 的 240 题与 Enterprise 的 211 题各自共享 100 条按官方顺序写入的轨迹。适配器将每个页面状态作为一条记忆，用问题文本检索五个状态，将命中状态的原始文本片段和截图交给统一的 Qwen3.5-9B 作答模型。题图由官方评测程序传给作答模型。查询计时、提示词、输出解析、逐题判分和双环境汇总使用上游实现。[官方评测代码](https://github.com/xiaowu0162/LongMemEval-V2/tree/2cc8c540bdb87fe6761629b585e727e1c4704520/evaluation)
+
+将上述版本的仓库放在 `target/lme-v2/official`，按其说明下载、准备和校验 `target/lme-v2/data`。运行环境需要上游依赖，作答端点支持图像输入和 OpenAI 兼容接口。通过 `READER_BASE_URL`、`READER_MODEL`、`MEMORYH_READER_CONFIG` 分别指定端点、模型 ID 和实际精度说明。远程作答端点有独立凭据时使用 `MEMORYH_READER_API_KEY`。语义判分使用 `OPENAI_API_KEY` 对应的 GPT-5.2 服务。
+
+```sh
+for domain in web enterprise; do
+  python longmemeval_v2.py run "$domain" || exit 1
+done
+python longmemeval_v2.py compare
+```
+
+每次查询保留官方计时和证据，每道题的作答与判分独立落盘。可以先运行 `index` 或 `retrieve`，之后同配置的 `run` 复用已完成的记录。两组题全部通过校验后，`compare` 计算官方 LAFS Gain，刷新榜单快照并给出本地对照名次。
+
 ### LoCoMo 英文评测与 M4 GPU 重排
 
-评测选取 LoCoMo 的 1,540 道英文题（类别 1–4），使用固定版本的 Mem0 作答与判分脚本。MemoryH 默认每路召回 32 条，GPT-5 每题最多接收 200 条原文。逐题记录实际作答输入 token、检索耗时与重排设备。进度页按相同题号对比 Mem0 公开的逐题结果。
+评测选取 LoCoMo 的 1,540 道英文题（类别 1–4），使用固定版本的 Mem0 作答与判分脚本。MemoryH 默认召回最多 128 条向量候选和 32 条关键词候选，GPT-5 每题最多接收 200 条原文。逐题记录实际作答输入 token、检索耗时与重排设备。进度页按相同题号对比 Mem0 公开的逐题结果。
 
 在 Apple Silicon 上，先准备 Yuanbao 的原生 Metal 打分进程与 FP16 权重。Rust 端沿用 CPU 路径的分词、补齐和排序逻辑，仅将 Yuanbao 打分交给 GPU。GPU 运行依赖准备时使用的 LibTorch 动态库。检索和判分命令可在两个终端独立运行，判分使用环境变量 `OPENAI_API_KEY`。
 
 ```sh
 uv run scripts/prepare-yuanbao-mps.py target/yuanbao-mps
-uv run scripts/locomo-compare.py retrieve --reranker mps --recall-width 32
+uv run scripts/locomo-compare.py retrieve --reranker mps --vector-limit 128 --keyword-limit 32
 uv run scripts/locomo-compare.py grade
 python3 scripts/longmemeval-progress.py --out target/lme-qwen-main --port 8765
 ```
@@ -462,11 +497,30 @@ LongMemEval-S 500 道题中有 111 道通过快路径规则，旧规则为 47 �
 
 用 LongMemEval-S 第 203 号样本（从零编号）的 409 轮原话分别重建两个空库。FP16 基线与启用动态聚合的 Q8_0 各跑一遍，建库分别为 42.20 和 43.24 秒，后台追平分别为 110.54 和 106.46 秒。旁库 WAL 事务从 42 次降到 7 次，摘要写入从 44 条增至 94 条。追平后连续查询五次，召回阶段中位数从 0.52 毫秒变为 0.82 毫秒，首查从 12.50 毫秒降到 7.43 毫秒。两组 Top 20 都找回了两条标注原话中的一条。
 
+同一份 409 轮历史中，205 条助手回复共 91,325 个正文 token，119 条超过 384 tokens。保留长回复首尾后，双方正文从 105,871 降到约 82,318 tokens，减少 22.2%（未计会话锚点与分隔符）。关闭旁路、使用单编码器实例，两个版本依次各重建一个空库，旧版耗时 60.60 秒，本轮为 35.88 秒。另用 130 条完全相同的输入单测物理微批，512 和 2,048 两档热运行都约 9.05 秒，逐行最低余弦相似度为 0.999999。
+
+启用旁路后，以同机旧版本再作对照，409 轮建库从 60.67 秒降至 36.71 秒，后台追平从 144.84 秒降至 114.76 秒。22 次首轮请求和 19 次完整抽取合计 41 次，旧版也是 41 次。输入从 63,976 降至 45,541 tokens，生成量从 4,608 变为 4,607 tokens。新旧旁库分别写入 88 和 94 条摘要，覆盖 39 和 41 个会话，引用 74 和 67 条不同原话。新库中有 49 条摘要逐字取自所引原话。
+
+在追平的同一座新库上，两次相机型号查询都只打分 32 对，端到端为 1.99 和 1.98 秒。旧版打分 80 对，为 5.12 和 5.30 秒。含相机型号的原话在两版中均排第四。官方跨期题两版的 Top 20 均命中 2 条标注中的 1 条，缺乏证据的查询继续打分尾部候选。45 会话用例两次独立进程首查组卡分别为 0.31 和 0.70 毫秒，混合历史中首次相机查询的组卡为 3.35 毫秒。
+
 另一组 45 会话饮食偏好用例启用了真实抽取、编码和重排。以 6 月为界查询，混合模式只用一个槽位就覆盖当时有效的全部 44 条原话。撤回其中一条、暂停后台追平后，同一查询覆盖 43 条，严格模式的结果逐条与原文一致。
+
+### 去除规则视图后的热路径复测
+
+在 16 GB M4 上，以本地 `main` 的 `84951b6` 为基线。两版均使用 Q8_0 编码与重排、四槽本地 Qwen3.5-2B，对同一份 409 条原文及已追平的 L1 快照执行查询。每题运行两次，表中取第二次，Top K 为 20。
+
+| 查询 | 端到端（基线 → 本版） | Yuanbao（基线 → 本版） | 打分对数 | Top 20 证据 |
+| --- | ---: | ---: | ---: | --- |
+| 跨会话日期题 | 11.95 → 4.18 s | 10.63 → 2.88 s | 159 → 56 | 两版均命中两条标注原话 |
+| 相机型号，Planner 判为 Inventory | 36.20 → 24.56 s | 4.36 → 1.71 s | 80 → 24 | 两版均找回含型号的原话 |
+
+本版复合题的整题与两个子问共用一次首跳提交。对照包含候选上限变化，只能反映整条路径的收益。相机题的清点阶段从 30.00 秒降到 21.61 秒。独立模型校验对三个问题与三份中英文、长短不同的文档逐对比较，合批与分开提交的 Yuanbao 分差均小于 0.025。
+
+用同一份历史从空目录重建，基线写入 47.75 秒，旁库在写入完成后 110.85 秒追平。本版两次写入为 34.81、43.19 秒，追平为 115.45、124.08 秒。两次都发送 31 个蒸馏请求，基线为 41 个。最后一次按协议计数为 11 个紧凑抽取、16 个带行号的完整元组抽取、4 个独立完整抽取。生成 token 从 4,630 增至 4,922，摘要从 88 条增至 103 条。请求减少，追平用时仍有回退。两版的 409 条落盘原文均逐条核对，最终重建库也找回了日期题的两条标注原话。
 
 ### 封段恢复与内存实测
 
-同一台 M4 上，每条合成记录包含一个确定性生成的独立 1,024 维 FP32 向量。每 256 条提交一个事务，WAL 段上限 16 MiB。在独立进程交替测试完整 WAL 重放和快照打开，各三次。计时覆盖存储索引恢复，六次重开均校验修订数和同一 BM25 查询的 Top 10 顺序。未清空系统文件缓存。基准不加载推理模型，也不启动 ScaNN 训练。
+以下为旧 FP32 封段格式的历史数据。同一台 M4 上，每条合成记录包含一个确定性生成的独立 1,024 维 FP32 向量。每 256 条提交一个事务，WAL 段上限 16 MiB。在独立进程交替测试完整 WAL 重放和快照打开，各三次。计时覆盖存储索引恢复，六次重开均校验修订数和同一 BM25 查询的 Top 10 顺序。未清空系统文件缓存。基准不加载推理模型，也不启动 ScaNN 训练。
 
 | 记录数 | WAL 重开中位数 | 快照重开中位数 | WAL 进程内存占用 | 快照进程内存占用 |
 | ---: | ---: | ---: | ---: | ---: |
@@ -478,6 +532,25 @@ LongMemEval-S 500 道题中有 111 道通过快路径规则，旧规则为 47 �
 ```sh
 MEMORYH_BENCH_ROWS=1000000 cargo test --locked --release --features qwen --lib \
   benchmark_checkpoint_open -- --ignored --nocapture
+```
+
+在同一座第三版快照上，用两个独立 release 进程强制比较百万行、1,024 维的精确召回，Top 16 的全部 ID 和顺序一致。下表列出同一问题预热一次后连续三次查询的中位数。稠密基线使用归一化 FP32 和 Accelerate，SQ8 使用 ARM 点积并对可能入选的原始向量复算。16 GB 机器上的内存压力会影响这一对照。大库默认使用的 ScaNN 分区查询需另测。
+
+| 百万行精确扫描 | 常驻向量数据 | 热查询中位数 | macOS 进程内存占用 |
+| --- | ---: | ---: | ---: |
+| FP32 | 4.096 GB | 558.52 ms | 6.53 GB |
+| SQ8 与逐行量化参数 | 1.048 GB | 28.61 ms | 3.47 GB |
+
+向量列只计算坐标和量化参数。WAL 保留 4.176 GB，封段索引额外占 0.181 GB。外接盘上的一次独立打开耗时 15.56 秒，执行一次 BM25 检索后 RSS 为 2.41 GiB。首次准备 SQ8 码另计 2.19 秒。使用 `benchmark_checkpoint_open` 的 `build` 阶段保留测试目录后，可在相同目录分别运行两种扫描。
+
+```sh
+export MEMORYH_CHECKPOINT_BENCH_DIR="$(mktemp -d)"
+MEMORYH_CHECKPOINT_BENCH_PHASE=build MEMORYH_BENCH_ROWS=1000000 \
+  cargo test --locked --release --features qwen --lib benchmark_checkpoint_open -- --ignored --nocapture
+for mode in dense sq8; do
+  MEMORYH_BENCH_VECTOR_MODE="$mode" cargo test --locked --release --features qwen --lib \
+    benchmark_wal_vector_search -- --ignored --nocapture
+done
 ```
 
 ## 实验方法

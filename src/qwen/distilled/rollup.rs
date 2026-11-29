@@ -113,7 +113,7 @@ impl Snapshot {
 
 struct Atom<'a> {
     summary: &'a Summary,
-    vector: &'a [f32],
+    vector: std::borrow::Cow<'a, [f32]>,
     date: String,
     hot_topic: bool,
 }
@@ -202,7 +202,7 @@ fn cluster<'a>(mut atoms: Vec<Atom<'a>>) -> Vec<Line<'a>> {
         let nearest = lines
             .iter()
             .enumerate()
-            .map(|(i, line)| (i, crate::retrieval::dot(line.latest.vector, atom.vector)))
+            .map(|(i, line)| (i, crate::retrieval::dot(&line.latest.vector, &atom.vector)))
             .max_by(|a, b| a.1.total_cmp(&b.1));
         let body = &atom.summary.record.memory.body;
         let cluster = match nearest {
@@ -551,7 +551,7 @@ mod tests {
             .map(|(i, s)| Line {
                 latest: Atom {
                     summary: s,
-                    vector: &[],
+                    vector: std::borrow::Cow::Borrowed(&[]),
                     date: "2025-01-01".into(),
                     hot_topic: false,
                 },

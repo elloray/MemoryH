@@ -6,10 +6,8 @@ mod evidence;
 mod hop;
 #[cfg(test)]
 mod hop_tests;
-mod inventory;
 pub mod llm;
 mod mps;
-mod views;
 pub use evidence::{Date, QueryContext, session_date};
 pub use splitter::QueryIntent;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -38,33 +36,8 @@ enum Reranker {
     Yuanbao(Box<yuanbao::Yuanbao>),
 }
 
-impl Reranker {
-    fn score(&mut self, pairs: &[(&str, &str)]) -> Result<Vec<f32>> {
-        match self {
-            Self::MiniLm(model) => model.score(pairs),
-            Self::Yuanbao(model) => model.score(pairs),
-        }
-    }
-
-    fn score_timed(
-        &mut self,
-        pairs: &[(&str, &str)],
-        elapsed: &mut Duration,
-        count: &mut usize,
-    ) -> Result<Vec<f32>> {
-        if pairs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let now = Instant::now();
-        let _gpu = distilled::ACTIVITY.enter();
-        let scores = self.score(pairs)?;
-        *elapsed += now.elapsed();
-        *count += pairs.len();
-        Ok(scores)
-    }
-}
-
 struct Rankers {
+    preparer: Option<yuanbao::Preparer>,
     slots: Vec<Mutex<Option<Reranker>>>,
     load: Box<dyn Fn() -> Result<Reranker> + Send + Sync>,
 }
@@ -75,22 +48,35 @@ impl Rankers {
         load: impl Fn() -> Result<Reranker> + Send + Sync + 'static,
         n: usize,
     ) -> Self {
+        let preparer = match &first {
+            Reranker::Yuanbao(y) => Some(y.preparer()),
+            _ => None,
+        };
         let mut slots = vec![Mutex::new(Some(first))];
         slots.resize_with(n, || Mutex::new(None));
         Self {
             slots,
+            preparer,
             load: Box::new(load),
         }
     }
-    fn score_timed(
+    fn score_timed<'a>(
         &self,
-        pairs: &[(&str, &str)],
+        pairs: &[(&str, usize)],
+        document: impl Fn(usize) -> &'a str,
+        cache: Option<(&yuanbao::TokenCache, &[Option<yuanbao::DocKey>])>,
         elapsed: &mut Duration,
         count: &mut usize,
     ) -> Result<Vec<f32>> {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
+        let now = Instant::now();
+        let prepared = self
+            .preparer
+            .as_ref()
+            .map(|p| p.prepare(pairs, &document, cache))
+            .transpose()?;
         let mut slot = self
             .slots
             .iter()
@@ -99,7 +85,19 @@ impl Rankers {
         if slot.is_none() {
             *slot = Some((self.load)()?);
         }
-        slot.as_mut().unwrap().score_timed(pairs, elapsed, count)
+        let _activity = distilled::ACTIVITY.enter();
+        let scores = match slot.as_mut().unwrap() {
+            Reranker::Yuanbao(model) => model.forward(prepared.unwrap())?,
+            Reranker::MiniLm(model) => model.score(
+                &pairs
+                    .iter()
+                    .map(|&(q, i)| (q, document(i)))
+                    .collect::<Vec<_>>(),
+            )?,
+        };
+        *elapsed += now.elapsed();
+        *count += pairs.len();
+        Ok(scores)
     }
 }
 
@@ -121,10 +119,8 @@ pub struct QwenModels {
     yuanbao: bool,
     card_tokenizer: Option<yuanbao::CardTokenizer>,
     main_limit: usize,
-    fast_lookup: bool,
     confidence: f32,
     inventory: InventoryOptions,
-    inventory_pool: Arc<rayon::ThreadPool>,
 }
 
 impl QwenModels {
@@ -223,11 +219,6 @@ impl QwenModels {
                 if yuanbao { 16 } else { 40 },
             )?,
             main_limit: positive_setting("MEMORYH_MAIN_CANDIDATES", 24)?,
-            fast_lookup: match std::env::var("MEMORYH_FAST_LOOKUP").as_deref() {
-                Ok("0") => false,
-                Ok("1") | Err(std::env::VarError::NotPresent) => true,
-                _ => return Err(inference_error("MEMORYH_FAST_LOOKUP must be 0 or 1")),
-            },
             confidence: match std::env::var("MEMORYH_DIRECT_THRESHOLD") {
                 Ok(s) => s
                     .parse::<f32>()
@@ -237,12 +228,6 @@ impl QwenModels {
                 Err(std::env::VarError::NotPresent) => 2.0,
                 Err(e) => return Err(inference_error(e)),
             },
-            inventory_pool: Arc::new(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(positive_setting("MEMORYH_SPLITTER_SLOTS", 4)?.min(64))
-                    .build()
-                    .map_err(inference_error)?,
-            ),
             inventory: InventoryOptions {
                 window: positive_setting("MEMORYH_INVENTORY_WINDOW", 40)?,
                 budget: Duration::from_secs(
@@ -277,19 +262,17 @@ pub struct SearchProfile {
     /// Evidence order after provenance selection. The first k IDs match records.
     pub ranked_ids: Vec<String>,
     pub scored_pairs: usize,
-    /// Time spent admitting first-hop candidates before cross-encoder inference.
-    pub gate_time: Duration,
     pub direct_pairs: usize,
+    pub gate_time: Duration,
+    /// Model submissions in the first retrieval pass, including an adaptive tail if used.
+    pub first_pass_rerank_calls: usize,
     /// Remaining whole-question candidates skipped after a strong grounded lookup hit.
     pub lookup_pairs_skipped: usize,
     pub follow_up_time: Duration,
-    pub derived_sources: Vec<String>,
     pub hop2_queries: Vec<String>,
     pub hop2_new_candidates: usize,
     pub hop2_pairs: usize,
     pub hop2_error: Option<String>,
-    pub fast_attempted: bool,
-    pub split_fallback: bool,
     /// Per variant, in the same order as variants, before candidate deduplication.
     pub recall_lanes: Vec<VariantRecall>,
     pub intent: QueryIntent,
@@ -367,11 +350,11 @@ impl Drop for WritingSessions<'_> {
 
 #[derive(Clone)]
 pub struct QwenStore {
+    token_cache: Arc<yuanbao::TokenCache>,
     store: SharedStore,
     scann: Arc<VectorIndex>,
     models: QwenModels,
     writers: Arc<SessionWriters>,
-    views: Option<Arc<views::Views>>,
     distilled: Option<Arc<distilled::Distiller>>,
 }
 
@@ -383,42 +366,30 @@ impl QwenStore {
         bind_model(path, &store, models.encoder.marker())?;
         let store = store.into_shared();
         let scann = Arc::new(VectorIndex::open(store.clone(), scann)?);
-        let views = match std::env::var("MEMORYH_DERIVED_VIEWS").as_deref() {
+        let distilled = match std::env::var("MEMORYH_DERIVED_VIEWS").as_deref() {
             Ok("0") => None,
             Ok("1") | Err(std::env::VarError::NotPresent) => {
-                Some(Arc::new(views::Views::open_shared(
+                Some(Arc::new(distilled::Distiller::open(
                     path,
                     store.clone(),
-                    views::ViewStore::new(path, Some(models.encoder.marker())),
+                    models.clone(),
+                    scann.library.clone(),
                 )?))
             }
             _ => return Err(inference_error("MEMORYH_DERIVED_VIEWS must be 0 or 1")),
         };
-        let distilled = views
-            .as_ref()
-            .map(|views| {
-                distilled::Distiller::open(
-                    path,
-                    store.clone(),
-                    views.db.clone(),
-                    models.clone(),
-                    scann.library.clone(),
-                )
-                .map(Arc::new)
-            })
-            .transpose()?;
         Ok(Self {
             store,
             distilled,
             scann,
             writers: Arc::default(),
-            views,
+            token_cache: Arc::default(),
             models,
         })
     }
 
     pub fn apply(&self, mutations: &[Mutation]) -> Result<u64> {
-        views::validate_originals(mutations)?;
+        distilled::validate_originals(mutations)?;
         let _sessions = self.writers.acquire(mutations);
         let mut sessions = self.store.retrieval_snapshot()?.context.sessions.clone();
         let batch = self.encode_turns(&mut sessions, mutations)?;
@@ -429,10 +400,10 @@ impl QwenStore {
         Ok(revision)
     }
 
-    /// Ordered bulk import in frames of up to 128 mutations, with a shared durability barrier.
+    /// Ordered bulk import with independent durable commits of up to 128 mutations.
     /// An error can leave a committed prefix. Use apply for a single atomic transaction.
     pub fn ingest(&self, mutations: &[Mutation]) -> Result<u64> {
-        views::validate_originals(mutations)?;
+        distilled::validate_originals(mutations)?;
         let _sessions = self.writers.acquire(mutations);
         let mut sessions = self.store.retrieval_snapshot()?.context.sessions.clone();
         crate::inference::ingest_encoded(
@@ -448,9 +419,6 @@ impl QwenStore {
         if let Some(d) = &self.distilled {
             d.notify(bulk);
         }
-        if let Some(views) = &self.views {
-            views.notify();
-        }
     }
 
     fn encode_turns(
@@ -458,22 +426,18 @@ impl QwenStore {
         sessions: &mut SessionAnchors,
         batch: &[Mutation],
     ) -> Result<EncodedBatch> {
-        let mut inputs = Vec::with_capacity(batch.len());
-        let mut prepared = Vec::with_capacity(batch.len());
-        for m in batch {
-            let text = match m {
-                Mutation::Put(m) | Mutation::Replace { memory: m, .. } => {
-                    Some(crate::retrieval::PreparedText::new(&m.key, &m.body))
-                }
-                Mutation::Retract { .. } => None,
-            };
-            inputs.push(sessions.envelope(
-                m,
-                text.as_ref().map_or(&[], |v| v.anchors.as_slice()),
-                |body| self.models.encoder.index_body(body),
-            )?);
-            prepared.push(text);
-        }
+        let prepared = crate::retrieval::PreparedText::batch(batch);
+        let inputs = batch
+            .iter()
+            .zip(&prepared)
+            .map(|(m, text)| {
+                sessions.envelope(
+                    m,
+                    text.as_ref().map_or(&[], |t| t.anchors.as_slice()),
+                    |body| self.models.encoder.index_body(body),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut encoded =
             encode_inputs(inputs.into_iter(), |texts| self.models.encoder.embed(texts))?;
         encoded.prepared = prepared;
@@ -526,7 +490,6 @@ impl QwenStore {
                 ..Default::default()
             });
         }
-        let view_snapshot = self.views.as_ref().map(|v| (v, v.snapshot()));
         let side = self
             .distilled
             .as_ref()
@@ -545,11 +508,6 @@ impl QwenStore {
             revision: revision.revision(),
             context,
         };
-        let mut fast = self.models.fast_lookup
-            && splitter::simple_lookup(question)
-            && !hop::structural_hint(question)
-            && self.models.yuanbao;
-        let fast_attempted = fast;
         let encode_whole = || {
             let _gpu = distilled::ACTIVITY.enter();
             let now = Instant::now();
@@ -558,12 +516,7 @@ impl QwenStore {
                 .embed(&[question])
                 .map(|v| (v, now.elapsed()))
         };
-        let ((mut plan, mut split), (whole_vector, mut encode)) = if fast {
-            (
-                (splitter::Plan::lookup(question), Duration::ZERO),
-                encode_whole()?,
-            )
-        } else {
+        let ((plan, split), (mut vectors, mut encode)) =
             std::thread::scope(|scope| -> Result<_> {
                 let task = scope.spawn(|| {
                     let now = Instant::now();
@@ -574,655 +527,517 @@ impl QwenStore {
                 });
                 let direct = encode_whole();
                 Ok((task.join().expect("splitter panicked")?, direct?))
-            })?
-        };
+            })?;
         let mut model_scoring = Duration::ZERO;
         let mut scored_pairs = 0;
         let mut direct_pairs = 0;
-        let mut previous_recall = Duration::ZERO;
-        let mut gate_time = Duration::ZERO;
-        let mut previous_vector = Duration::ZERO;
-        let mut rollup_time = Duration::ZERO;
-        let mut previous_rerank = Duration::ZERO;
-        let mut prior_query = None;
-        let mut prior = HashMap::<String, f32>::new();
-        loop {
-            let mut vectors = whole_vector.clone();
-            let personal = plan.personal_category.is_some();
-            let mut variants = plan.variants;
-            if plan.intent == QueryIntent::Recommendation {
-                let angle = if question
-                    .chars()
-                    .any(|c| ('\u{3400}'..='\u{9fff}').contains(&c))
-                {
-                    "用户已经拥有的设备、习惯或偏好，哪些能让这个建议更有针对性？"
-                } else {
-                    "Which devices, habits or preferences the user already has would make this advice more useful?"
-                };
-                variants.insert(1, format!("{question}\n{angle}"));
-            }
-            let rerank_queries = variants.len();
-            let category_lane = plan
-                .inventory_probe
-                .as_ref()
-                .and(plan.personal_category.as_deref());
-            variants.extend(plan.inventory_probe);
-            let k = k.unwrap_or(if plan.intent == QueryIntent::Inventory {
-                5
+        let mut variants = plan.variants;
+        if plan.intent == QueryIntent::Recommendation {
+            let angle = if question
+                .chars()
+                .any(|c| ('\u{3400}'..='\u{9fff}').contains(&c))
+            {
+                "用户已经拥有的设备、习惯或偏好，哪些能让这个建议更有针对性？"
             } else {
-                TOP_K
-            });
-            let now = Instant::now();
-            vectors.extend(self.models.encoder.embed_queries(&variants[1..])?);
-            encode += now.elapsed();
-            let start = Instant::now();
-            let lexical = if personal {
-                inventory::inventory_lexical(question, &plan.keywords)
-            } else {
-                std::iter::once(question)
-                    .chain(plan.keywords.iter().map(String::as_str))
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                "Which devices, habits or preferences the user already has would make this advice more useful?"
             };
-            let queries: Vec<_> = variants
-                .iter()
-                .zip(&vectors)
-                .enumerate()
-                .map(|(i, (v, embedding))| Query {
-                    text: if i == 0 { &lexical } else { v },
-                    embedding: Some(embedding),
-                })
-                .collect();
-            let (mut pool, mut expansion) = read.recall(
-                &queries,
-                category_lane,
+            variants.insert(1, format!("{question}\n{angle}"));
+        }
+        let rerank_queries = variants.len();
+        let k = k.unwrap_or(if plan.intent == QueryIntent::Inventory {
+            5
+        } else {
+            TOP_K
+        });
+        let now = Instant::now();
+        vectors.extend(self.models.encoder.embed_queries(&variants[1..])?);
+        encode += now.elapsed();
+        let start = Instant::now();
+        let lexical = std::iter::once(question)
+            .chain(plan.keywords.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let queries: Vec<_> = variants
+            .iter()
+            .zip(&vectors)
+            .enumerate()
+            .map(|(i, (v, embedding))| Query {
+                text: if i == 0 { &lexical } else { v },
+                embedding: Some(embedding),
+            })
+            .collect();
+        let (mut pool, mut expansion) =
+            read.recall(&queries, plan.intent, distilled::Stage::First)?;
+        let asked = context.query(question);
+        let rollup_start = Instant::now();
+        let rollups = if let Some(tokens) = &self.models.card_tokenizer {
+            let guaranteed = tokens.guaranteed_budget(&asked);
+            let mut budget = None;
+            read.side.rollups(
+                &read.as_of(),
+                &mut expansion,
+                question,
                 plan.intent,
-                distilled::Stage::First,
-            )?;
-            let rollup_start = Instant::now();
-            let rollups = if let Some(tokens) = &self.models.card_tokenizer {
-                let asked = if personal {
-                    context.query(&format!(
-                        "Which {}",
-                        &question.trim_start()["how many ".len()..]
-                    ))
-                } else {
-                    context.query(question)
-                };
-                let guaranteed = tokens.guaranteed_budget(&asked);
-                let mut budget = None;
-                read.side.rollups(
-                    &read.as_of(),
-                    &mut expansion,
-                    question,
-                    plan.intent,
-                    |body, bound| {
-                        if bound.is_some_and(|n| n + 3 <= guaranteed) {
-                            return Ok(true);
-                        }
-                        let limit = match budget {
-                            Some(n) => n,
-                            None => {
-                                let n = tokens.budget(&asked)?;
-                                budget = Some(n);
-                                n
-                            }
-                        };
-                        tokens.fits(body, limit, bound)
-                    },
-                )?
-            } else {
-                HashMap::new()
-            };
-            rollup_time += rollup_start.elapsed();
-            let original_count = pool.ids.len();
-            let anchor_count = k.clamp(4, 12);
-            for lane in &pool.lanes {
-                for hit in lane
-                    .vector
-                    .iter()
-                    .take(anchor_count)
-                    .chain(lane.keyword.iter().take(anchor_count))
-                {
-                    for key in evidence::neighbor_keys(snapshot.key_of(&hit.id)) {
-                        if let Some(id) = heads.get(&key) {
-                            pool.ids.push(id.clone());
-                        }
+                |body, bound| {
+                    if bound.is_some_and(|n| n + 3 <= guaranteed) {
+                        return Ok(true);
                     }
-                }
-            }
-            pool.ids.sort_unstable();
-            pool.ids.dedup();
-            let mut neighbor_candidates = pool.ids.len() - original_count;
-            let mut view = if plan.bridge_needed || plan.intent == QueryIntent::Inventory {
-                view_snapshot
-                    .as_ref()
-                    .map(|(v, baseline)| {
-                        v.sources(
-                            baseline,
-                            question,
-                            &plan.keywords,
-                            revision,
-                            &heads,
-                            context,
-                        )
-                    })
-                    .transpose()?
-                    .unwrap_or_default()
-            } else {
-                views::ViewHits::default()
-            };
-            if !view.candidates.is_empty() {
-                pool.ids.extend(view.candidates.iter().cloned());
-                pool.ids.sort_unstable();
-                pool.ids.dedup();
-            }
-            pool.ids.extend(expansion.priority.iter().cloned());
-            pool.ids.sort_unstable();
-            pool.ids.dedup();
-            let mut records = read.records(&pool.ids, &expansion)?;
-            pool.ids = records.iter().map(|r| r.memory.id.clone()).collect();
-            if context.question_date.is_some() {
-                let live: std::collections::HashSet<_> =
-                    pool.ids.iter().map(String::as_str).collect();
-                for lane in &mut pool.lanes {
-                    lane.vector.retain(|h| live.contains(h.id.as_str()));
-                    lane.keyword.retain(|h| live.contains(h.id.as_str()));
-                }
-                view.candidates.retain(|id| live.contains(id.as_str()));
-                if view.proof.iter().any(|id| !live.contains(id.as_str())) {
-                    view.proof.clear();
-                    view.resolved_interval = false;
-                }
-            }
-            let mut groups = expansion.groups;
-            let gate_start = Instant::now();
-            let whole = &pool.lanes[0];
-            let whole_head: BTreeSet<_> = whole
+                    let limit = match budget {
+                        Some(n) => n,
+                        None => {
+                            let n = tokens.budget(&asked)?;
+                            budget = Some(n);
+                            n
+                        }
+                    };
+                    tokens.fits(body, limit, bound)
+                },
+            )?
+        } else {
+            HashMap::new()
+        };
+        let rollup_time = rollup_start.elapsed();
+        let original_count = pool.ids.len();
+        let anchor_count = k.clamp(4, 12);
+        for lane in &pool.lanes {
+            for hit in lane
                 .vector
                 .iter()
-                .take(8)
-                .chain(whole.keyword.iter().take(8))
-                .map(|h| h.id.as_str())
-                .collect();
-            let scopes: Vec<_> = pool.lanes[1..rerank_queries]
-                .iter()
-                .enumerate()
-                .map(|(a, lane)| {
-                    let limit = self.models.aspect_limit;
-                    let mut scope = aspect_candidates(&pool.ids, lane, &whole_head, limit);
-                    if pool.ids.len() > limit
-                        && let Some(priority) = expansion.aspect_priority.get(a)
-                    {
-                        prioritize_expansion(&mut scope, &pool.ids, priority, &groups, limit);
-                        scope.truncate(limit);
-                    }
-                    scope.retain(|&i| !rollups.contains_key(&pool.ids[i]));
-                    scope
-                })
-                .collect();
-            gate_time += gate_start.elapsed();
-            let lookup_heads = (plan.intent == QueryIntent::Lookup).then_some(&heads);
-
-            let inventory_index = personal.then_some(&snapshot);
-            let mut recall = start.elapsed();
-            let candidate_count = records.len();
-            let start = Instant::now();
-            let focus = plan.personal_category.as_deref().map(|category| {
-                inventory::InventoryPassages::new(&records, question, category, &plan.keywords)
-            });
-            let documents = match &focus {
-                Some(passages) => passages.documents(context, &records),
-                None => evidence::documents(context, &records, plan.bridge_needed),
-            };
-            let mut documents = documents;
-            for (i, r) in records.iter().enumerate() {
-                if rollups.contains_key(&r.memory.id) {
-                    documents[i] = r.memory.body.clone();
-                } else if groups.contains_key(&r.memory.id) {
-                    documents[i] = evidence::summary_document(r);
-                }
-            }
-            let mut questions: Vec<_> = variants.iter().map(|q| context.query(q)).collect();
-            let asked = context.query(question);
-            if personal {
-                // Keep the original subject, tense and qualifying actions in the main score.
-                let target = &question.trim_start()["how many ".len()..];
-                questions[0] = context.query(&format!("Which {target}"));
-            }
-            let limit = if self.models.yuanbao {
-                self.models.main_limit
-            } else {
-                candidate_count
-            };
-            let gate_start = Instant::now();
-            const PROBE: usize = 16;
-            let adaptive = self.models.yuanbao
-                && plan.intent == QueryIntent::Lookup
-                && !plan.bridge_needed
-                && !hop::structural_hint(question)
-                && rerank_queries == 1
-                && k <= PROBE
-                && candidate_count.min(limit) > PROBE;
-            let mut coarse = if candidate_count > limit || adaptive {
-                gated_order(&pool.ids, &pool.lanes, self.models.yuanbao)
-            } else {
-                (0..candidate_count).collect()
-            };
-            let mut probe = adaptive.then(|| coarse.clone());
-            if candidate_count > limit && !view.candidates.is_empty() {
-                coarse.sort_by_key(|&i| !view.candidates.contains(&pool.ids[i]));
-            }
-            if candidate_count > limit || adaptive {
-                prioritize_expansion(&mut coarse, &pool.ids, &expansion.priority, &groups, limit);
-            }
-            if let Some(probe) = &mut probe {
-                let admitted: BTreeSet<_> = coarse.iter().take(limit).copied().collect();
-                let mut first: Vec<_> = probe
-                    .iter()
-                    .copied()
-                    .filter(|i| {
-                        admitted.contains(i) && !expansion.summaries.contains_key(&pool.ids[*i])
-                    })
-                    .take(k.max(PROBE / 2))
-                    .collect();
-                prioritize_expansion(probe, &pool.ids, &expansion.priority, &groups, PROBE);
-                for &i in probe.iter() {
-                    if first.len() == PROBE {
-                        break;
-                    }
-                    if admitted.contains(&i) && !first.contains(&i) {
-                        first.push(i);
-                    }
-                }
-                *probe = first;
-            }
-            gate_time += gate_start.elapsed();
-            let mut direct = vec![f32::NEG_INFINITY; candidate_count];
-            let mut pairs = Vec::new();
-            let mut indices = Vec::new();
-            let ranker = &self.models.reranker;
-            let yuanbao = self.models.yuanbao;
-            let mut legacy_aspects = Vec::new();
-            let mut lookup_pairs_skipped = 0;
-            let admitted = &coarse[..coarse.len().min(limit)];
-            if prior_query.as_deref() == Some(questions[0].as_str()) {
-                for &i in admitted {
-                    if let Some(score) = prior.get(&documents[i]) {
-                        direct[i] = *score;
+                .take(anchor_count)
+                .chain(lane.keyword.iter().take(anchor_count))
+            {
+                for key in evidence::neighbor_keys(snapshot.key_of(&hit.id)) {
+                    if let Some(id) = heads.get(&key) {
+                        pool.ids.push(id.clone());
                     }
                 }
             }
-            let (first, tail) = if let Some(ref head) = probe {
-                (
-                    head.as_slice(),
-                    admitted
-                        .iter()
-                        .copied()
-                        .filter(|i| !head.contains(i))
-                        .collect::<Vec<_>>(),
-                )
-            } else {
-                (admitted, Vec::new())
-            };
-            for (stage, wave) in [first, tail.as_slice()].into_iter().enumerate() {
-                if wave.is_empty() {
-                    continue;
-                }
-                pairs.clear();
-                let start = indices.len();
-                for &i in wave {
-                    if !direct[i].is_finite() {
-                        indices.push(i);
-                        pairs.push((questions[0].as_str(), documents[i].as_str()));
-                    }
-                }
-                if !yuanbao {
-                    add_aspect_pairs(&mut pairs, &scopes, &questions[1..], &documents);
-                }
-                let mut scores =
-                    ranker.score_timed(&pairs, &mut model_scoring, &mut scored_pairs)?;
-                let scored = &indices[start..];
-                direct_pairs += scored.len();
-                legacy_aspects = scores.split_off(scored.len());
-                for (&i, score) in scored.iter().zip(scores) {
-                    direct[i] = score;
-                }
-                if stage == 0
-                    && !tail.is_empty()
-                    && wave
-                        .iter()
-                        .filter(|&&i| !expansion.summaries.contains_key(&pool.ids[i]))
-                        .take(k)
-                        .count()
-                        == k
-                    && wave.iter().any(|&i| {
-                        direct[i] >= 4.5f32.max(self.models.confidence)
-                            && !expansion.summaries.contains_key(&pool.ids[i])
-                            && lookup_covered(question, &plan.keywords, &records[i].memory.body)
-                    })
+        }
+        pool.ids.sort_unstable();
+        pool.ids.dedup();
+        let mut neighbor_candidates = pool.ids.len() - original_count;
+        pool.ids.extend(expansion.priority.iter().cloned());
+        pool.ids.sort_unstable();
+        pool.ids.dedup();
+        let mut records = read.records(&pool.ids, &expansion)?;
+        pool.ids = records.iter().map(|r| r.memory.id.clone()).collect();
+        if context.question_date.is_some() {
+            let live: std::collections::HashSet<_> = pool.ids.iter().map(String::as_str).collect();
+            for lane in &mut pool.lanes {
+                lane.vector.retain(|h| live.contains(h.id.as_str()));
+                lane.keyword.retain(|h| live.contains(h.id.as_str()));
+            }
+        }
+        let mut groups = expansion.groups;
+        let whole = &pool.lanes[0];
+        let whole_head: BTreeSet<_> = whole
+            .vector
+            .iter()
+            .take(8)
+            .chain(whole.keyword.iter().take(8))
+            .map(|h| h.id.as_str())
+            .collect();
+        let scopes: Vec<_> = pool.lanes[1..rerank_queries]
+            .iter()
+            .enumerate()
+            .map(|(a, lane)| {
+                let limit = self.models.aspect_limit;
+                let mut scope = aspect_candidates(&pool.ids, lane, &whole_head, limit);
+                if pool.ids.len() > limit
+                    && let Some(priority) = expansion.aspect_priority.get(a)
                 {
-                    lookup_pairs_skipped = tail.iter().filter(|&&i| !direct[i].is_finite()).count();
+                    prioritize_expansion(&mut scope, &pool.ids, priority, &groups, limit);
+                    scope.truncate(limit);
+                }
+                scope.retain(|&i| !rollups.contains_key(&pool.ids[i]));
+                scope
+            })
+            .collect();
+        let lookup_heads = (plan.intent == QueryIntent::Lookup).then_some(&heads);
+        let mut recall = start.elapsed();
+        let candidate_count = records.len();
+        let start = Instant::now();
+        let turns = records.iter().map(|r| (r.memory.key.as_str(), r)).collect();
+        let adjacent: Vec<_> = records
+            .iter()
+            .map(|r| evidence::neighbors(r, plan.bridge_needed, &turns))
+            .collect();
+        let passages = vec![std::cell::OnceCell::<String>::new(); records.len()];
+        let document = |i: usize| -> &str {
+            let r = &records[i];
+            if rollups.contains_key(&r.memory.id) {
+                return &r.memory.body;
+            }
+            passages[i].get_or_init(|| {
+                if groups.contains_key(&r.memory.id) {
+                    evidence::summary_document(r)
+                } else {
+                    evidence::passage(context, r, &adjacent[i])
+                }
+            })
+        };
+        let questions: Vec<_> = variants.iter().map(|q| context.query(q)).collect();
+        let limit = if self.models.yuanbao {
+            self.models.main_limit
+        } else {
+            candidate_count
+        };
+        const PROBE: usize = 16;
+        let adaptive = self.models.yuanbao
+            && plan.intent == QueryIntent::Lookup
+            && !plan.bridge_needed
+            && rerank_queries == 1
+            && k <= PROBE
+            && candidate_count.min(limit) > PROBE;
+        let gate_start = Instant::now();
+        let mut coarse = if candidate_count > limit || adaptive {
+            gated_order(&pool.ids, &pool.lanes, self.models.yuanbao)
+        } else {
+            (0..candidate_count).collect()
+        };
+        let mut probe = adaptive.then(|| coarse.clone());
+        if candidate_count > limit || adaptive {
+            prioritize_expansion(&mut coarse, &pool.ids, &expansion.priority, &groups, limit);
+        }
+        if let Some(probe) = &mut probe {
+            let admitted: BTreeSet<_> = coarse.iter().take(limit).copied().collect();
+            let mut first: Vec<_> = probe
+                .iter()
+                .copied()
+                .filter(|i| {
+                    admitted.contains(i) && !expansion.summaries.contains_key(&pool.ids[*i])
+                })
+                .take(k.max(PROBE / 2))
+                .collect();
+            prioritize_expansion(probe, &pool.ids, &expansion.priority, &groups, PROBE);
+            for &i in probe.iter() {
+                if first.len() == PROBE {
                     break;
                 }
-            }
-            let best = direct.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            if fast && candidate_count > 0 && best < self.models.confidence {
-                prior_query = Some(questions[0].clone());
-                for &i in &indices {
-                    prior.insert(documents[i].clone(), direct[i]);
+                if admitted.contains(&i) && !first.contains(&i) {
+                    first.push(i);
                 }
-                previous_rerank += start.elapsed();
-                previous_vector += pool.vector_time;
-                previous_recall += recall;
-                let now = Instant::now();
-                plan = self.models.splitter.plan(question)?;
-                split += now.elapsed();
-                fast = false;
-                continue;
             }
-            let mut scopes = scopes;
-            let mut skipped_leaders = vec![false; scopes.len()];
-            let scores = if yuanbao && !scopes.is_empty() {
-                let mut leaders: Vec<_> = (0..candidate_count)
-                    .filter(|&i| direct[i] >= self.models.confidence)
-                    .collect();
-                leaders.sort_by(|&a, &b| direct[b].total_cmp(&direct[a]));
-                leaders.truncate(k.min(8));
-                for (scope, skipped) in scopes.iter_mut().zip(&mut skipped_leaders) {
-                    let before = scope.len();
-                    scope.retain(|i| !leaders.contains(i));
-                    *skipped = scope.len() != before;
-                }
-                pairs.clear();
-                add_aspect_pairs(&mut pairs, &scopes, &questions[1..], &documents);
-                ranker.score_timed(&pairs, &mut model_scoring, &mut scored_pairs)?
-            } else {
-                legacy_aspects
-            };
-
-            let mut remaining = scores.as_slice();
-            let mut aspects: Vec<_> = scopes
+            *probe = first;
+        }
+        let gate_time = gate_start.elapsed();
+        let mut direct = vec![f32::NEG_INFINITY; candidate_count];
+        let mut pairs = Vec::new();
+        let mut indices = Vec::new();
+        let ranker = &self.models.reranker;
+        let yuanbao = self.models.yuanbao;
+        let document_keys = yuanbao.then(|| {
+            records
                 .iter()
-                .zip(skipped_leaders)
-                .map(|(scope, skipped)| {
-                    let (subset, rest) = remaining.split_at(scope.len());
-                    remaining = rest;
-                    let mut aligned = vec![f32::NEG_INFINITY; candidate_count];
-                    if skipped && subset.iter().all(|&score| score < 0.) {
-                        return aligned;
-                    }
-                    for (&i, &score) in scope.iter().zip(subset) {
-                        aligned[i] = score;
-                    }
-                    aligned
-                })
-                .collect();
-            let mut order = evidence::evidence_order(&direct, &aspects, coarse);
-            if lookup_pairs_skipped > 0 {
-                order.retain(|&i| direct[i].is_finite());
-            }
-            let relevance = effective_scores(&direct, &aspects);
-            evidence::diversify(&mut order, &records, &relevance, k);
-            evidence::retain_channel_winners(&mut order, &pool.ids, &pool.lanes[0], &relevance, k);
-            if let (Some(passages), Some(index)) = (&focus, inventory_index) {
-                let vectors = pool
-                    .ids
-                    .iter()
-                    .map(|id| index.embedding_of(id))
-                    .collect::<Vec<_>>();
-                passages.fuse(&mut order, &records, &pool.lanes[0], &vectors);
-            }
-            let inventory_start = Instant::now();
-            let inventory = if plan.intent == QueryIntent::Inventory {
-                let relevant = |i: usize| {
-                    !yuanbao || direct[i] >= 0. || aspects.iter().any(|scores| scores[i] >= 0.)
-                };
-                let originals_and_atoms: Vec<_> = order
+                .zip(&adjacent)
+                .map(|(r, neighbors)| yuanbao::DocKey::for_record(context, r, neighbors))
+                .collect::<Vec<_>>()
+        });
+        let mut first_pass_rerank_calls = 0;
+        let mut aspect_scores = Vec::new();
+        let mut lookup_pairs_skipped = 0;
+        let admitted = &coarse[..coarse.len().min(limit)];
+        let (first, tail) = if let Some(ref head) = probe {
+            (
+                head.as_slice(),
+                admitted
                     .iter()
                     .copied()
-                    .filter(|&i| !rollups.contains_key(&pool.ids[i]))
-                    .collect();
-                let mut window = self.models.inventory.select(&originals_and_atoms, k, |i| {
-                    relevant(i) || focus.as_ref().is_some_and(|p| p.supports(i))
-                });
-                let extraction_focus = focus.as_ref().filter(|p| {
-                    candidate_count > self.models.inventory.window
-                        && window
-                            .indices
-                            .iter()
-                            .filter(|&&i| p.best(i).is_some())
-                            .take(4)
-                            .count()
-                            == 4
-                });
-                if let Some(passages) = extraction_focus {
-                    passages.select_sources(&mut window.indices, &records, window.slots, relevant);
+                    .filter(|i| !head.contains(i))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (admitted, Vec::new())
+        };
+        for (stage, wave) in [first, tail.as_slice()].into_iter().enumerate() {
+            if wave.is_empty() {
+                continue;
+            }
+            pairs.clear();
+            let start = indices.len();
+            for &i in wave {
+                if !direct[i].is_finite() {
+                    indices.push(i);
+                    pairs.push((questions[0].as_str(), i));
                 }
-                if side.through_revision == revision.revision() {
-                    window.settled = read.inventory_items(question, &records, &window.indices);
-                }
-                self.models.inventory_pool.install(|| {
-                    select_inventory(
-                        &self.models.splitter,
-                        &asked,
-                        context,
-                        &records,
-                        &mut order,
-                        window,
-                        extraction_focus,
-                    )
-                })
-            } else {
-                InventorySelection::default()
-            };
-            let inventory_time = if plan.intent == QueryIntent::Inventory {
-                inventory_start.elapsed()
-            } else {
-                Duration::ZERO
-            };
-            let mut follow_up_time = Duration::ZERO;
-            let mut hop2_queries = Vec::new();
-            let mut hop2_new_candidates = 0;
-            let mut hop2_pairs = 0;
-            let mut hop_retrieval = Duration::ZERO;
-            let mut hop2_error = None;
-            let mut pinned = None;
-            if yuanbao
-                && !(plan.intent == QueryIntent::Lookup && view.resolved_interval)
-                && !view.supported_chain(&pool.ids, &direct)
-                && let Some(&anchor) = order.first()
-                && hop::needed(
-                    plan.intent,
-                    plan.bridge_needed,
-                    anchor,
-                    &direct,
-                    &aspects,
-                    &plan.keywords,
-                    &records[anchor].memory.body,
-                )
-            {
-                let mut clues = Vec::new();
-                if let Some((parent, children)) = order
+            }
+            if !adaptive {
+                add_aspect_pairs(&mut pairs, &scopes, &questions[1..]);
+            }
+            first_pass_rerank_calls += usize::from(!pairs.is_empty());
+            let mut scores = ranker.score_timed(
+                &pairs,
+                document,
+                document_keys
+                    .as_deref()
+                    .map(|keys| (self.token_cache.as_ref(), keys)),
+                &mut model_scoring,
+                &mut scored_pairs,
+            )?;
+            let scored = &indices[start..];
+            direct_pairs += scored.len();
+            aspect_scores = scores.split_off(scored.len());
+            for (&i, score) in scored.iter().zip(scores) {
+                direct[i] = score;
+            }
+            if stage == 0
+                && !tail.is_empty()
+                && wave
                     .iter()
-                    .take(4)
-                    .filter(|&&i| relevance[i] >= 0.)
-                    .find_map(|&i| groups.get_key_value(&records[i].memory.id))
-                {
-                    clues.push(parent.clone());
-                    if let Some(source) = children.iter().max_by(|a, b| {
-                        let score = |id: &String| {
-                            pool.ids
-                                .binary_search(id)
-                                .map_or(f32::NEG_INFINITY, |i| relevance[i])
-                        };
-                        score(a).total_cmp(&score(b))
-                    }) {
-                        clues.push(source.clone());
-                    }
-                }
-                clues.extend(view.proof.iter().cloned());
-                let snippets = hop::snippets(&order, &records, &documents, &clues, context);
-                let since = Instant::now();
-                let follow = self.models.splitter.follow_up(question, &snippets);
-                follow_up_time = since.elapsed();
-                let result = follow.and_then(|f| {
-                    f.map(|f| {
-                        hop::HopSearch {
-                            store: self,
-                            read: &read,
-                            intent: plan.intent,
-                        }
-                        .run(&asked, f, &records)
-                    })
-                    .transpose()
-                });
-                match result {
-                    Ok(Some(next)) => {
-                        groups.extend(next.groups);
-                        hop2_queries = next.queries;
-                        hop2_new_candidates = next.records.len();
-                        hop2_pairs = next.pairs;
-                        direct_pairs += next.direct.len();
-                        scored_pairs += next.pairs;
-                        model_scoring += next.scoring;
-                        hop_retrieval = next.encode + next.recall;
-                        encode += next.encode;
-                        recall += next.recall;
-                        pool.vector_time += next.vector;
-                        variants.extend(hop2_queries.iter().cloned());
-                        pool.lanes.extend(next.lanes);
-                        pool.ids
-                            .extend(next.records.iter().map(|r| r.memory.id.clone()));
-                        records.extend(next.records);
-                        direct.extend(next.direct);
-                        for a in &mut aspects {
-                            a.resize(records.len(), f32::NEG_INFINITY);
-                        }
-                        let start_aspect = aspects.len();
-                        aspects.extend(next.aspects);
-                        order.extend(candidate_count..records.len());
-                        order = evidence::evidence_order(&direct, &aspects, order);
-                        let relevance = effective_scores(&direct, &aspects);
-                        evidence::diversify(&mut order, &records, &relevance, k);
-                        evidence::retain_channel_winners(
-                            &mut order,
-                            &pool.ids,
-                            &pool.lanes[0],
-                            &relevance,
-                            k,
-                        );
-                        pinned = hop::pin(&mut order, anchor, &aspects[start_aspect..])
-                            .map(|target| (anchor, target));
-                    }
-                    Err(e) => hop2_error = Some(e.to_string()),
-                    Ok(None) => {}
-                }
+                    .filter(|&&i| !expansion.summaries.contains_key(&pool.ids[i]))
+                    .take(k)
+                    .count()
+                    == k
+                && wave.iter().any(|&i| {
+                    direct[i] >= 4.5f32.max(self.models.confidence)
+                        && !expansion.summaries.contains_key(&pool.ids[i])
+                        && lookup_covered(question, &plan.keywords, &records[i].memory.body)
+                })
+            {
+                lookup_pairs_skipped = tail.iter().filter(|&&i| !direct[i].is_finite()).count();
+                break;
             }
-            let mut bridge_read = Duration::ZERO;
-            if let Some(heads) = lookup_heads {
-                let extra =
-                    evidence::lookup_bridges(&mut order, &records, heads, &direct, &aspects, k);
-                if !extra.is_empty() {
-                    let read = Instant::now();
-                    records.extend(self.store.recalled_records(&extra)?);
-                    bridge_read = read.elapsed();
-                    recall += bridge_read;
-                    neighbor_candidates += extra.len();
-                    pool.ids.extend(extra);
-                }
-            }
-            if let Some((anchor, target)) = pinned {
-                for (pos, id) in [anchor, target].into_iter().enumerate() {
-                    let at = order.iter().position(|i| *i == id).unwrap();
-                    order[pos..=at].rotate_right(1);
-                }
-            }
-            if plan.intent != QueryIntent::Inventory {
-                view.promote(&mut order, &records, k, pinned);
-            }
-            let mut relevance = effective_scores(&direct, &aspects);
-            relevance.resize(records.len(), f32::NEG_INFINITY);
-            order.retain(|&i| groups.contains_key(&pool.ids[i]) || context.visible(&records[i]));
-            if mode == EvidenceMode::OriginalsOnly && !rollups.is_empty() {
-                let since = Instant::now();
-                let missing = evidence::missing_rollup_originals(&rollups, &pool.ids, &relevance);
-                if !missing.is_empty() {
-                    // Only winning cards need a materialized representative for clusters
-                    // with no original in the scoring pool. These incur zero new model pairs.
-                    for r in self.store.recalled_records(&missing)? {
-                        if context.visible(&r) {
-                            pool.ids.push(r.memory.id.clone());
-                            records.push(r);
-                            relevance.push(f32::NEG_INFINITY);
-                        }
-                    }
-                }
-                let elapsed = since.elapsed();
-                recall += elapsed;
-                bridge_read += elapsed;
-            }
-            let total_candidates = order.len();
-            order = evidence::select_with_rollups(
-                order, &pool.ids, &groups, &rollups, &relevance, mode,
-            );
-            for (id, card) in rollups {
-                groups.insert(id, card.sources);
-            }
-
-            let ranked_ids = order
-                .iter()
-                .map(|&i| std::mem::take(&mut pool.ids[i]))
-                .collect();
-            // Move the selected originals without cloning potentially long session bodies.
-            let mut records: Vec<_> = records.into_iter().map(Some).collect();
-            let records = order
-                .into_iter()
-                .take(k)
-                .map(|i| records[i].take().unwrap())
-                .collect();
-            return Ok(SearchProfile {
-                evidence_mode: mode,
-                rollup_time,
-                distilled_through_revision: side.through_revision,
-                summary_sources: groups.into_iter().collect(),
-                records,
-                variants,
-                bm25_keywords: plan.keywords,
-                neighbor_candidates,
-                candidate_count: total_candidates,
-                ranked_ids,
-                scored_pairs,
-                direct_pairs,
-                lookup_pairs_skipped,
-                gate_time,
-                derived_sources: view.candidates,
-                follow_up_time,
-                hop2_queries,
-                hop2_new_candidates,
-                hop2_pairs,
-                hop2_error,
-                fast_attempted,
-                split_fallback: fast_attempted && !fast,
-                recall_lanes: pool.lanes,
-                intent: plan.intent,
-                inventory_facts: inventory.facts,
-                inventory_skipped_chunks: inventory.skipped_chunks,
-                inventory_skipped_matches: inventory.skipped_matches,
-                inventory_budget_exhausted: inventory.budget_exhausted,
-                inventory_time,
-                inventory_fallback: inventory.fallback,
-                split,
-                encode,
-                recall: recall + previous_recall,
-                vector: pool.vector_time + previous_vector,
-                rerank: previous_rerank
-                    + start
-                        .elapsed()
-                        .saturating_sub(bridge_read + follow_up_time + hop_retrieval),
-                model_scoring,
-            });
         }
+        let mut remaining = aspect_scores.as_slice();
+        let mut aspects: Vec<_> = scopes
+            .iter()
+            .map(|scope| {
+                let (subset, rest) = remaining.split_at(scope.len());
+                remaining = rest;
+                let mut aligned = vec![f32::NEG_INFINITY; candidate_count];
+                for (&i, &score) in scope.iter().zip(subset) {
+                    aligned[i] = score;
+                }
+                aligned
+            })
+            .collect();
+        let mut order = evidence::evidence_order(&direct, &aspects, coarse);
+        if lookup_pairs_skipped > 0 {
+            order.retain(|&i| direct[i].is_finite());
+        }
+        let relevance = effective_scores(&direct, &aspects);
+        evidence::diversify(&mut order, &records, &relevance, k);
+        evidence::retain_channel_winners(&mut order, &pool.ids, &pool.lanes[0], &relevance, k);
+        let inventory_start = Instant::now();
+        let inventory = if plan.intent == QueryIntent::Inventory {
+            let relevant = |i: usize| {
+                !yuanbao || direct[i] >= 0. || aspects.iter().any(|scores| scores[i] >= 0.)
+            };
+            let originals_and_atoms: Vec<_> = order
+                .iter()
+                .copied()
+                .filter(|&i| !rollups.contains_key(&pool.ids[i]))
+                .collect();
+            let window = self
+                .models
+                .inventory
+                .select(&originals_and_atoms, k, relevant);
+            select_inventory(
+                &self.models.splitter,
+                &asked,
+                context,
+                &records,
+                &mut order,
+                window,
+            )
+        } else {
+            InventorySelection::default()
+        };
+        let inventory_time = if plan.intent == QueryIntent::Inventory {
+            inventory_start.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        let mut follow_up_time = Duration::ZERO;
+        let mut hop2_queries = Vec::new();
+        let mut hop2_new_candidates = 0;
+        let mut hop2_pairs = 0;
+        let mut hop_retrieval = Duration::ZERO;
+        let mut hop2_error = None;
+        let mut pinned = None;
+        if yuanbao
+            && let Some(&anchor) = order.first()
+            && hop::needed(
+                plan.intent,
+                plan.bridge_needed,
+                anchor,
+                &direct,
+                &aspects,
+                &plan.keywords,
+                &records[anchor].memory.body,
+            )
+        {
+            let mut clues = Vec::new();
+            if let Some((parent, children)) = order
+                .iter()
+                .take(4)
+                .filter(|&&i| relevance[i] >= 0.)
+                .find_map(|&i| groups.get_key_value(&records[i].memory.id))
+            {
+                clues.push(parent.clone());
+                if let Some(source) = children.iter().max_by(|a, b| {
+                    let score = |id: &String| {
+                        pool.ids
+                            .binary_search(id)
+                            .map_or(f32::NEG_INFINITY, |i| relevance[i])
+                    };
+                    score(a).total_cmp(&score(b))
+                }) {
+                    clues.push(source.clone());
+                }
+            }
+            let snippets = hop::snippets(&order, &records, document, &clues, context);
+            let since = Instant::now();
+            let follow = self.models.splitter.follow_up(question, &snippets);
+            follow_up_time = since.elapsed();
+            let result = follow.and_then(|f| {
+                f.map(|f| {
+                    hop::HopSearch {
+                        store: self,
+                        read: &read,
+                        intent: plan.intent,
+                    }
+                    .run(&asked, f, &records)
+                })
+                .transpose()
+            });
+            match result {
+                Ok(Some(next)) => {
+                    groups.extend(next.groups);
+                    hop2_queries = next.queries;
+                    hop2_new_candidates = next.records.len();
+                    hop2_pairs = next.pairs;
+                    direct_pairs += next.direct.len();
+                    scored_pairs += next.pairs;
+                    model_scoring += next.scoring;
+                    hop_retrieval = next.encode + next.recall;
+                    encode += next.encode;
+                    recall += next.recall;
+                    pool.vector_time += next.vector;
+                    variants.extend(hop2_queries.iter().cloned());
+                    pool.lanes.extend(next.lanes);
+                    pool.ids
+                        .extend(next.records.iter().map(|r| r.memory.id.clone()));
+                    records.extend(next.records);
+                    direct.extend(next.direct);
+                    for a in &mut aspects {
+                        a.resize(records.len(), f32::NEG_INFINITY);
+                    }
+                    let start_aspect = aspects.len();
+                    aspects.extend(next.aspects);
+                    order.extend(candidate_count..records.len());
+                    order = evidence::evidence_order(&direct, &aspects, order);
+                    let relevance = effective_scores(&direct, &aspects);
+                    evidence::diversify(&mut order, &records, &relevance, k);
+                    evidence::retain_channel_winners(
+                        &mut order,
+                        &pool.ids,
+                        &pool.lanes[0],
+                        &relevance,
+                        k,
+                    );
+                    pinned = hop::pin(&mut order, anchor, &aspects[start_aspect..])
+                        .map(|target| (anchor, target));
+                }
+                Err(e) => hop2_error = Some(e.to_string()),
+                Ok(None) => {}
+            }
+        }
+        let mut bridge_read = Duration::ZERO;
+        if let Some(heads) = lookup_heads {
+            let extra = evidence::lookup_bridges(&mut order, &records, heads, &direct, &aspects, k);
+            if !extra.is_empty() {
+                let read = Instant::now();
+                records.extend(self.store.recalled_records(&extra)?);
+                bridge_read = read.elapsed();
+                recall += bridge_read;
+                neighbor_candidates += extra.len();
+                pool.ids.extend(extra);
+            }
+        }
+        if let Some((anchor, target)) = pinned {
+            for (pos, id) in [anchor, target].into_iter().enumerate() {
+                let at = order.iter().position(|i| *i == id).unwrap();
+                order[pos..=at].rotate_right(1);
+            }
+        }
+        let mut relevance = effective_scores(&direct, &aspects);
+        relevance.resize(records.len(), f32::NEG_INFINITY);
+        order.retain(|&i| groups.contains_key(&pool.ids[i]) || context.visible(&records[i]));
+        if mode == EvidenceMode::OriginalsOnly && !rollups.is_empty() {
+            let since = Instant::now();
+            let missing = evidence::missing_rollup_originals(&rollups, &pool.ids, &relevance);
+            if !missing.is_empty() {
+                // Only winning cards need a materialized representative for clusters
+                // with no original in the scoring pool. These incur zero new model pairs.
+                for r in self.store.recalled_records(&missing)? {
+                    if context.visible(&r) {
+                        pool.ids.push(r.memory.id.clone());
+                        records.push(r);
+                        relevance.push(f32::NEG_INFINITY);
+                    }
+                }
+            }
+            let elapsed = since.elapsed();
+            recall += elapsed;
+            bridge_read += elapsed;
+        }
+        let total_candidates = order.len();
+        order =
+            evidence::select_with_rollups(order, &pool.ids, &groups, &rollups, &relevance, mode);
+        for (id, card) in rollups {
+            groups.insert(id, card.sources);
+        }
+
+        let ranked_ids = order
+            .iter()
+            .map(|&i| std::mem::take(&mut pool.ids[i]))
+            .collect();
+        // Move the selected originals without cloning potentially long session bodies.
+        let mut records: Vec<_> = records.into_iter().map(Some).collect();
+        let records = order
+            .into_iter()
+            .take(k)
+            .map(|i| records[i].take().unwrap())
+            .collect();
+        Ok(SearchProfile {
+            evidence_mode: mode,
+            rollup_time,
+            distilled_through_revision: side.through_revision,
+            summary_sources: groups.into_iter().collect(),
+            records,
+            variants,
+            bm25_keywords: plan.keywords,
+            neighbor_candidates,
+            candidate_count: total_candidates,
+            ranked_ids,
+            scored_pairs,
+            direct_pairs,
+            gate_time,
+            first_pass_rerank_calls,
+            lookup_pairs_skipped,
+            follow_up_time,
+            hop2_queries,
+            hop2_new_candidates,
+            hop2_pairs,
+            hop2_error,
+            recall_lanes: pool.lanes,
+            intent: plan.intent,
+            inventory_facts: inventory.facts,
+            inventory_skipped_chunks: inventory.skipped_chunks,
+            inventory_skipped_matches: inventory.skipped_matches,
+            inventory_budget_exhausted: inventory.budget_exhausted,
+            inventory_time,
+            inventory_fallback: inventory.fallback,
+            split,
+            encode,
+            recall,
+            vector: pool.vector_time,
+            rerank: start
+                .elapsed()
+                .saturating_sub(bridge_read + follow_up_time + hop_retrieval),
+            model_scoring,
+        })
     }
 }
 
@@ -1235,7 +1050,6 @@ struct InventoryOptions {
 struct InventoryWindow {
     indices: Vec<usize>,
     slots: usize,
-    settled: BTreeMap<usize, splitter::InventoryFact>,
     budget: Duration,
 }
 
@@ -1260,7 +1074,6 @@ impl InventoryOptions {
         InventoryWindow {
             indices,
             slots: k.min(head.len()),
-            settled: Default::default(),
             budget: self.budget,
         }
     }
@@ -1281,10 +1094,9 @@ fn select_inventory(
     context: &QueryContext,
     records: &[Record],
     order: &mut Vec<usize>,
-    mut window: InventoryWindow,
-    focus: Option<&inventory::InventoryPassages<'_>>,
+    window: InventoryWindow,
 ) -> InventorySelection {
-    use llm::CompletionError;
+    use rayon::prelude::*;
     let mut result = InventorySelection::default();
     let Some(deadline) = Instant::now().checked_add(window.budget) else {
         result.fallback = Some("invalid inventory deadline".into());
@@ -1294,7 +1106,6 @@ fn select_inventory(
     let mut work: Vec<_> = window
         .indices
         .iter()
-        .filter(|i| !window.settled.contains_key(i))
         .map(|&i| {
             let body = &records[i].memory.body;
             let assistant = body
@@ -1319,84 +1130,67 @@ fn select_inventory(
             (
                 (assistant, long),
                 i,
-                splitter::chunks(focus.and_then(|p| p.best(i)).unwrap_or(body)).take(if list {
-                    1
-                } else {
-                    usize::MAX
-                }),
+                splitter::chunks(body).take(if list { 1 } else { usize::MAX }),
             )
         })
         .collect();
     work.sort_by_key(|(priority, _, _)| *priority);
-    let mut known = Vec::new();
-    let mut pending: Vec<_> = std::mem::take(&mut window.settled).into_iter().collect();
-    let batch_identity = focus.is_some() || !pending.is_empty() || window.indices.len() > 4;
+    let pool = match splitter.router.inventory_pool() {
+        Ok(pool) => pool,
+        Err(e) => {
+            result.fallback = Some(e.to_string());
+            return result;
+        }
+    };
+    let mut pending = Vec::new();
     let mut facts = vec![BTreeSet::new(); records.len()];
     'rounds: loop {
-        let batch: Vec<_> = work
+        let round: Vec<_> = work
             .iter_mut()
-            .filter_map(|(priority, i, chunks)| chunks.next().map(|c| (*priority, *i, c)))
+            .filter_map(|(priority, i, chunks)| chunks.next().map(|c| (*priority, (*i, c))))
             .collect();
-        if batch.is_empty() {
+        if round.is_empty() {
             break;
         }
-        for tier in batch.chunk_by(|a, b| a.0 == b.0) {
-            let (lists, round): (Vec<_>, Vec<_>) = tier
-                .iter()
-                .map(|&(_, i, c)| (i, c))
-                .partition(|&(i, text)| focus.is_some_and(|p| p.enumerates(i, text)));
-            // Give an explicit list its own item-array extraction. Group short
-            // statements across the remaining originals to share the request.
-            use rayon::prelude::*;
-            let groups: Vec<_> = lists
-                .chunks(1)
-                .map(|g| (g, false))
-                .chain(round.chunks(4).map(|g| (g, true)))
-                .collect();
-            if Instant::now() >= deadline {
-                result.budget_exhausted = true;
-                break 'rounds;
-            }
-            let answers: Vec<_> = groups
-                .par_iter()
-                .map(|&(group, compact)| {
-                    if Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                    let sources: Vec<_> = group
-                        .iter()
-                        .map(|&(i, text)| splitter::InventoryChunk {
-                            // A short original can name the category or owner in the sentence before its list.
-                            text: if !compact
-                                && records[i].memory.body.len() <= splitter::CHUNK_BYTES
-                            {
-                                &records[i].memory.body
-                            } else {
-                                text
-                            },
-                            header: context.header(&records[i]),
-                            day: context.date_of(&records[i]),
-                        })
-                        .collect();
-                    let personal_statements = compact
-                        && focus.is_some_and(|p| {
-                            group.iter().all(|&(i, text)| p.best(i) == Some(text))
-                        });
-                    splitter
-                        .extract_group(asked, &sources, deadline, personal_statements)
-                        .map(Some)
-                })
-                .collect();
-            for ((group, _), answer) in groups.into_iter().zip(answers) {
+        // Group short statements across originals to share the request.
+        if Instant::now() >= deadline {
+            result.budget_exhausted = true;
+            break 'rounds;
+        }
+        for tier in round.chunk_by(|a, b| a.0 == b.0) {
+            let round: Vec<_> = tier.iter().map(|item| item.1).collect();
+            let extracted = pool.install(|| {
+                round
+                    .par_chunks(4)
+                    .map(|group| {
+                        if Instant::now() >= deadline {
+                            return Ok(None);
+                        }
+                        let sources: Vec<_> = group
+                            .iter()
+                            .map(|&(i, text)| splitter::InventoryChunk {
+                                text,
+                                session: evidence::turn(&records[i].memory.key).map_or_else(
+                                    || context.header(&records[i]),
+                                    |(prefix, _, _)| prefix.to_owned(),
+                                ),
+                                day: context.date_of(&records[i]),
+                            })
+                            .collect();
+                        splitter.extract_group(asked, &sources, deadline).map(Some)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for (group, answer) in round.chunks(4).zip(extracted) {
                 let extracted = match answer {
-                    Ok(Some(groups)) => groups,
+                    Ok(Some(items)) => items,
                     Ok(None) => {
                         result.budget_exhausted = true;
                         result.skipped_chunks += group.len();
                         continue;
                     }
-                    Err(error) => {
-                        result.fallback = Some(error.to_string());
+                    Err(e) => {
+                        result.fallback = Some(e.to_string());
                         return result;
                     }
                 };
@@ -1405,41 +1199,23 @@ fn select_inventory(
                         result.skipped_chunks += 1;
                         continue;
                     };
-                    if batch_identity {
-                        pending.extend(items.into_iter().map(|fact| (i, fact)));
-                        continue;
-                    }
-                    for item in items {
-                        match splitter.identify(asked, item, &mut known, deadline) {
-                            Ok(identity) => {
-                                facts[i].insert(identity);
-                            }
-                            Err(CompletionError::Timeout) => result.skipped_matches += 1,
-                            Err(error) => {
-                                result.fallback = Some(crate::Error::from(error).to_string());
-                                return result;
-                            }
-                        }
-                    }
+                    pending.extend(items.into_iter().map(|item| (i, item)));
                 }
             }
         }
     }
-    if !pending.is_empty() {
-        match splitter.identify_batch(asked, &pending, deadline) {
-            Ok(identities) => {
-                for ((i, _), identity) in pending.into_iter().zip(identities) {
-                    if let Some(id) = identity {
-                        facts[i].insert(id);
-                    } else {
-                        result.skipped_matches += 1;
-                    }
-                }
-            }
-            Err(error) => {
-                result.fallback = Some(error.to_string());
-                return result;
-            }
+    let decisions = match pool.install(|| splitter.identify_batch(asked, &pending, deadline)) {
+        Ok(decisions) => decisions,
+        Err(e) => {
+            result.fallback = Some(e.to_string());
+            return result;
+        }
+    };
+    for ((i, _), decision) in pending.into_iter().zip(decisions) {
+        if let Some(label) = decision {
+            facts[i].insert(label);
+        } else {
+            result.skipped_matches += 1;
         }
     }
     result.budget_exhausted |= Instant::now() >= deadline;
@@ -1503,13 +1279,6 @@ fn prioritize_expansion(
 }
 
 fn lookup_covered(question: &str, keywords: &[String], body: &str) -> bool {
-    let derived;
-    let keys = if keywords.is_empty() {
-        derived = inventory::inventory_terms(question).collect::<Vec<_>>();
-        &derived
-    } else {
-        keywords
-    };
     let body = body.to_lowercase();
     let covered = |key: &str| {
         let key = key.trim().to_lowercase();
@@ -1520,8 +1289,8 @@ fn lookup_covered(question: &str, keywords: &[String], body: &str) -> bool {
                         && !body[i + key.len()..].starts_with(|c: char| c.is_ascii_alphanumeric()))
             })
     };
-    !keys.is_empty()
-        && keys.iter().all(|key| covered(key))
+    !keywords.is_empty()
+        && keywords.iter().all(|key| covered(key))
         && question
             .split(|c: char| !c.is_alphanumeric())
             .filter(|w| w.bytes().any(|b| b.is_ascii_digit()))
@@ -1537,17 +1306,12 @@ fn effective_scores(direct: &[f32], aspects: &[Vec<f32>]) -> Vec<f32> {
 }
 
 fn add_aspect_pairs<'a>(
-    pairs: &mut Vec<(&'a str, &'a str)>,
+    pairs: &mut Vec<(&'a str, usize)>,
     scopes: &[Vec<usize>],
     queries: &'a [String],
-    documents: &'a [String],
 ) {
     for (scope, query) in scopes.iter().zip(queries) {
-        pairs.extend(
-            scope
-                .iter()
-                .map(|&i| (query.as_str(), documents[i].as_str())),
-        );
+        pairs.extend(scope.iter().map(|&i| (query.as_str(), i)));
     }
 }
 
@@ -1572,8 +1336,6 @@ fn fusion_order(ids: &[String], lanes: &[VariantRecall]) -> Vec<usize> {
     order
 }
 
-/// Blend cross-channel rank with the strongest available cosine across the question and its aspects.
-/// Keep leading lexical and semantic hits even if only one channel found them.
 fn gated_order(ids: &[String], lanes: &[VariantRecall], gate: bool) -> Vec<usize> {
     let mut fused = fusion_order(ids, lanes);
     if !gate || lanes.is_empty() {
@@ -1742,34 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn router_and_fusion_keep_complex_queries_and_cross_channel_winners() {
-        for text in [
-            "When did I move?",
-            "When did I first visit?",
-            "Which cafe did I visit last Tuesday?",
-            "What brand of laptop did I buy?",
-            "Did I prefer the window seat?",
-            "Where have I lived since 2022?",
-            "What was my best time?",
-            "我的钥匙在哪里？",
-            "What color was my coat?",
-        ] {
-            assert!(splitter::simple_lookup(text), "{text}");
-        }
-        for text in [
-            "When did I move and where did I work?",
-            "How many coats did I buy?",
-            "Where should I go?",
-            "Which cafe is best for me?",
-            "Where have I worked since I moved?",
-            "Which city did I visit more often?",
-            "我的钥匙和电脑在哪里？",
-            "比较两个班次分别几点到？",
-            "推荐我去哪？",
-            "列出我买过的书",
-        ] {
-            assert!(!splitter::simple_lookup(text), "{text}");
-        }
+    fn fusion_keeps_cross_channel_winners() {
         let ids = ["a", "b", "c"].map(str::to_owned);
         let hits = |a: &[&str]| {
             a.iter()

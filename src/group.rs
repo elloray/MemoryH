@@ -107,6 +107,11 @@ impl SharedStore {
         if mutations.is_empty() {
             return self.read(|store| Ok(store.revision()));
         }
+        let prepared = if prepared.is_empty() {
+            crate::retrieval::PreparedText::batch(mutations)
+        } else {
+            prepared
+        };
         let (reply, receiver) = mpsc::channel();
         let lead = {
             let mut queue = self.inner.queue.lock().unwrap();

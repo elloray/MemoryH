@@ -153,6 +153,31 @@ fn needs_date_resolution(sentence: &str) -> bool {
 }
 
 pub(in crate::qwen) fn needs_full_window(rows: &[crate::Record]) -> bool {
+    // A terse answer to the preceding speaker's question cannot be selected as
+    // a standalone quotation. The full protocol can cite both original turns.
+    if rows.windows(2).any(|pair| {
+        let Some((questioner, question)) = pair[0].memory.body.split_once(':') else {
+            return false;
+        };
+        let Some((speaker, answer)) = pair[1].memory.body.split_once(':') else {
+            return false;
+        };
+        let assistant = matches!(
+            questioner.trim().to_lowercase().as_str(),
+            "assistant" | "助手"
+        );
+        let user = matches!(speaker.trim().to_lowercase().as_str(), "user" | "用户");
+        let answer = answer.trim();
+        assistant
+            && user
+            && question.trim_end().ends_with(['?', '？'])
+            && !answer.is_empty()
+            && !answer.ends_with(['?', '？'])
+            && answer.chars().count() <= 56
+            && answer.split_whitespace().count() <= 8
+    }) {
+        return true;
+    }
     rows.iter().any(|r| {
         let (role, text) = r
             .memory

@@ -96,10 +96,31 @@ fn scann_error(error: impl std::fmt::Display) -> Error {
     Error::InvalidQuery(format!("ScaNN: {error}"))
 }
 
+// Translate native row numbers through the pinned read snapshot. Even a retired
+// and reinserted logical key receives a new document number.
+enum DocNumbers {
+    Small(Vec<u32>),
+    Wide(Vec<u64>),
+}
+impl DocNumbers {
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(v) => v.len(),
+            Self::Wide(v) => v.len(),
+        }
+    }
+    fn get(&self, row: usize) -> Option<u64> {
+        match self {
+            Self::Small(v) => v.get(row).map(|&n| u64::from(n)),
+            Self::Wide(v) => v.get(row).copied(),
+        }
+    }
+}
+
 pub(super) struct ScannVectors {
     lib: Arc<ScannLibrary>,
     index: NonNull<c_void>,
-    ids: Vec<String>,
+    ids: DocNumbers,
     dim: u32,
 }
 
@@ -109,18 +130,19 @@ unsafe impl Send for ScannVectors {}
 unsafe impl Sync for ScannVectors {}
 
 impl ScannVectors {
-    pub(super) fn build<'a>(
+    pub(super) fn build<V: AsRef<[f32]>>(
         library: &Arc<ScannLibrary>,
-        docs: impl IntoIterator<Item = (&'a String, &'a [f32])>,
+        docs: impl IntoIterator<Item = (u64, V)>,
         dim: usize,
     ) -> Result<Option<Self>> {
         let mut ids = Vec::new();
         let mut rows = Vec::new();
         for (id, v) in docs {
+            let v = v.as_ref();
             if v.len() != dim || dim == 0 {
                 return Err(scann_error("inconsistent document vector dimensions"));
             }
-            ids.push(id.clone());
+            ids.push(id);
             rows.extend_from_slice(v);
         }
         Self::build_packed(library, ids, rows, dim)
@@ -128,13 +150,18 @@ impl ScannVectors {
 
     pub(super) fn build_packed(
         library: &Arc<ScannLibrary>,
-        ids: Vec<String>,
+        ids: Vec<u64>,
         rows: Vec<f32>,
         dim: usize,
     ) -> Result<Option<Self>> {
         if ids.is_empty() {
             return Ok(None);
         }
+        let ids = if ids.iter().all(|&n| n <= u64::from(u32::MAX)) {
+            DocNumbers::Small(ids.into_iter().map(|n| n as u32).collect())
+        } else {
+            DocNumbers::Wide(ids)
+        };
         let count = u32::try_from(ids.len()).map_err(scann_error)?;
         let dim = u32::try_from(dim).map_err(scann_error)?;
         let mut error = [0; 512];
@@ -162,7 +189,7 @@ impl ScannVectors {
         }))
     }
 
-    pub(super) fn search(&self, vector: &[f32], limit: usize) -> Result<Vec<(&String, f64)>> {
+    pub(super) fn search(&self, vector: &[f32], limit: usize) -> Result<Vec<(u64, f64)>> {
         if vector.len() != self.dim as usize {
             return Err(scann_error("query dimension mismatch"));
         }

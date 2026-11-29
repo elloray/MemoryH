@@ -1,4 +1,4 @@
-//! Framed transport for the native Metal embedding and reranking workers.
+//! In-process GGML inference and the legacy framed Metal worker transport.
 mod native;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -197,26 +197,30 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) fn send(&mut self, tails: &[Vec<u32>]) -> Result<()> {
+    pub(super) fn send(&mut self, tails: &[impl AsRef<[u32]>]) -> Result<()> {
         let pipe = match &mut self.backend {
             Backend::Native(n) => return n.send(tails),
             Backend::Pipe(p) => p,
         };
-        let width = tails.iter().map(Vec::len).max().unwrap();
-        let mut request =
-            Vec::with_capacity(8 + 4 * tails.iter().map(|row| 1 + row.len()).sum::<usize>());
+        let width = tails.iter().map(|row| row.as_ref().len()).max().unwrap();
+        let mut request = Vec::with_capacity(
+            8 + 4 * tails
+                .iter()
+                .map(|row| 1 + row.as_ref().len())
+                .sum::<usize>(),
+        );
         request.extend_from_slice(&(tails.len() as u32).to_le_bytes());
         if let Some(prefix) = &self.legacy_prefix {
             // Existing FP16 exports accept padded i64 IDs and a full mask.
             let width = prefix.len() + width;
             request.extend_from_slice(&(width as u32).to_le_bytes());
-            for tail in tails {
+            for tail in tails.iter().map(AsRef::as_ref) {
                 for &id in prefix.iter().chain(tail) {
                     request.extend_from_slice(&i64::from(id).to_le_bytes());
                 }
                 request.resize(request.len() + 8 * (width - prefix.len() - tail.len()), 0);
             }
-            for tail in tails {
+            for tail in tails.iter().map(AsRef::as_ref) {
                 for i in 0..width {
                     request
                         .extend_from_slice(&i64::from(i < prefix.len() + tail.len()).to_le_bytes());
@@ -224,10 +228,10 @@ impl Worker {
             }
         } else {
             request.extend_from_slice(&(width as u32).to_le_bytes());
-            for tail in tails {
+            for tail in tails.iter().map(AsRef::as_ref) {
                 request.extend_from_slice(&(tail.len() as u32).to_le_bytes());
             }
-            for tail in tails {
+            for tail in tails.iter().map(AsRef::as_ref) {
                 request.extend(tail.iter().flat_map(|id| id.to_le_bytes()));
             }
         }

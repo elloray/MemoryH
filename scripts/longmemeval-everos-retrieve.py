@@ -37,7 +37,10 @@ DEFAULT_SETTINGS = {
 }
 
 
-def ggml_assets(directory, weights):
+def ggml_assets(directory, weights, *, allow_ffi=True):
+    library = directory / "libmemoryh-ggml-ffi.dylib"
+    if allow_ffi and library.is_file() and not (directory / "memoryh-ggml").is_file():
+        return [library, directory / weights]
     marker = directory / "memoryh-ggml-static-v1"
     if marker.is_file():
         return [directory / "memoryh-ggml", directory / weights, marker]
@@ -71,7 +74,7 @@ def new_run_settings():
             native = prepared / f"{worker}-v2"
         if native.is_file() and native.with_suffix(".pt").is_file():
             settings[key] = str(prepared)
-    for key in ("MEMORYH_MAIN_CANDIDATES", "MEMORYH_ASPECT_CANDIDATES", "MEMORYH_FAST_LOOKUP", "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS"):
+    for key in ("MEMORYH_MAIN_CANDIDATES", "MEMORYH_ASPECT_CANDIDATES", "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS"):
         if key in os.environ:
             settings[key] = os.environ[key]
     return settings
@@ -127,7 +130,7 @@ def start_worker(binary, initial_store, address, settings, log, *, recall_limits
         ),
     )
     for key in ("MEMORYH_ENCODER_MPS_DIR", "MEMORYH_MAIN_CANDIDATES",
-                "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_FAST_LOOKUP", "MEMORYH_DERIVED_VIEWS"):
+                "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS"):
         if key not in settings:
             env.pop(key, None)
     env["MEMORYH_YUANBAO_MPS_DIR"] = settings.get("MEMORYH_YUANBAO_MPS_DIR", str(ROOT / "target/yuanbao-mps"))
@@ -347,8 +350,9 @@ def main(prepare_only):
         manifest["ggml_protocol"] = 1
 
     mps = Path(settings.get("MEMORYH_YUANBAO_MPS_DIR", ROOT / "target/yuanbao-mps"))
-    if knows_ggml and (mps / "memoryh-ggml").is_file():
-        paths.extend(ggml_assets(mps, "yuanbao.gguf"))
+    if knows_ggml and ((mps / "memoryh-ggml").is_file() or
+                       (knows_ffi and (mps / "libmemoryh-ggml-ffi.dylib").is_file())):
+        paths.extend(ggml_assets(mps, "yuanbao.gguf", allow_ffi=knows_ffi))
         if knows_ffi and (mps / "libmemoryh-ggml-ffi.dylib").is_file():
             paths.append(mps / "libmemoryh-ggml-ffi.dylib")
         manifest["reranker"] = "Yuanbao ggml-metal"
@@ -361,8 +365,9 @@ def main(prepare_only):
         paths.extend([mps / worker, mps / f"{worker}.pt"])
     if encoder := settings.get("MEMORYH_ENCODER_MPS_DIR"):
         directory = Path(encoder)
-        if knows_ggml and (directory / "memoryh-ggml").is_file():
-            paths.extend(ggml_assets(directory, "qwen-embedding.gguf"))
+        if knows_ggml and ((directory / "memoryh-ggml").is_file() or
+                           (knows_ffi and (directory / "libmemoryh-ggml-ffi.dylib").is_file())):
+            paths.extend(ggml_assets(directory, "qwen-embedding.gguf", allow_ffi=knows_ffi))
             if knows_ffi and (directory / "libmemoryh-ggml-ffi.dylib").is_file():
                 paths.append(directory / "libmemoryh-ggml-ffi.dylib")
         else:

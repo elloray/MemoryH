@@ -91,11 +91,11 @@ impl Native {
             (self.prefix)(self.handle.as_ptr(), ids.as_ptr(), ids.len(), err, size)
         })
     }
-    pub fn send(&mut self, rows: &[Vec<u32>]) -> Result<()> {
-        let pointers: Vec<_> = rows.iter().map(|r| r.as_ptr()).collect();
+    pub fn send(&mut self, rows: &[impl AsRef<[u32]>]) -> Result<()> {
+        let pointers: Vec<_> = rows.iter().map(|r| r.as_ref().as_ptr()).collect();
         let lengths: Vec<_> = rows
             .iter()
-            .map(|r| u32::try_from(r.len()))
+            .map(|r| u32::try_from(r.as_ref().len()))
             .collect::<std::result::Result<_, _>>()
             .map_err(inference_error)?;
         let count = u32::try_from(rows.len()).map_err(inference_error)?;

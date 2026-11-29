@@ -35,7 +35,6 @@ fn inherited_match_contributes_one_quarter_and_never_stacks_with_body_frequency(
         .lexical_scores("Bob", 3)
         .unwrap()
         .into_iter()
-        .map(|(id, score)| (id.as_str(), score))
         .collect();
     assert_eq!(scores.len(), 3);
     assert!(scores["first"] > 0.);

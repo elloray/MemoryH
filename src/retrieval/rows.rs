@@ -1,6 +1,8 @@
 //! Immutable snapshots share dense row blocks. A write copies at most one touched
 //! block of floats. Retired slots are ignored, and empty blocks are released.
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
+#[cfg(feature = "qwen")]
+mod sq8;
 
 const ROWS: usize = 128;
 
@@ -12,7 +14,7 @@ pub(super) struct VectorRows {
 
 #[derive(Clone, Default)]
 struct Block {
-    ids: Vec<Option<String>>,
+    live_rows: Vec<bool>,
     values: Values,
     live: usize,
 }
@@ -26,76 +28,74 @@ enum Values {
 
 // A sealed checkpoint stores only the validated WAL location of each vector.
 struct WalBlock {
-    checksum: u32,
+    checksum: Option<u32>,
     verified: std::sync::OnceLock<bool>,
     rows: Vec<Option<(Arc<memmap2::Mmap>, usize)>>,
     dim: usize,
-    decoded: std::sync::OnceLock<Vec<f32>>,
+    #[cfg(feature = "qwen")]
+    quantized: std::sync::OnceLock<sq8::Codes>,
 }
 
+impl Clone for WalBlock {
+    fn clone(&self) -> Self {
+        Self {
+            checksum: self.checksum,
+            verified: self.verified.clone(),
+            rows: self.rows.clone(),
+            dim: self.dim,
+            #[cfg(feature = "qwen")]
+            quantized: Default::default(),
+        }
+    }
+}
 impl WalBlock {
     fn valid(&self) -> bool {
+        let Some(checksum) = self.checksum else {
+            return true;
+        };
         *self.verified.get_or_init(|| {
             let mut hash = crc32fast::Hasher::new();
             for (map, start) in self.rows.iter().flatten() {
                 hash.update(&map[*start..*start + self.dim * 4]);
             }
-            hash.finalize() == self.checksum
+            hash.finalize() == checksum
         })
     }
 
-    fn decode(&self) -> Vec<f32> {
-        let mut values = Vec::with_capacity(self.rows.len() * self.dim);
-        for row in &self.rows {
-            if let Some((file, start)) = row {
-                let bytes = &file[*start..*start + self.dim * 4];
-                let offset = values.len();
-                values.extend(crate::embedding_values(bytes));
-                let norm = values[offset..]
-                    .iter()
-                    .map(|&v| f64::from(v).powi(2))
-                    .sum::<f64>()
-                    .sqrt();
-                for value in &mut values[offset..] {
-                    *value = (f64::from(*value) / norm) as f32;
-                }
-            } else {
-                values.resize(values.len() + self.dim, 0.);
+    fn row(&self, row: usize) -> Vec<f32> {
+        match &self.rows[row] {
+            Some((map, at)) => {
+                crate::retrieval::normalize(crate::embedding_values(&map[*at..*at + self.dim * 4]))
+                    .expect("validated nonzero WAL vector")
             }
+            None => vec![0.; self.dim],
         }
-        values
+    }
+    fn decode(&self) -> Vec<f32> {
+        (0..self.rows.len()).flat_map(|i| self.row(i)).collect()
     }
 }
 
-#[cfg(feature = "qwen")]
 impl Values {
-    // During partition training a full exact scan and the native builder can overlap.
-    // Keep at most one decoded WAL block per caller until the base is published.
-    fn scan(&self, cache: bool) -> std::borrow::Cow<'_, [f32]> {
-        if !cache
-            && let Self::Wal(w) = self
-            && w.decoded.get().is_none()
-        {
-            return std::borrow::Cow::Owned(w.decode());
+    fn full(&self) -> Cow<'_, [f32]> {
+        match self {
+            Self::Active(v) => Cow::Borrowed(v),
+            Self::Sealed(m) => Cow::Borrowed(m.as_slice()),
+            Self::Wal(w) => Cow::Owned(w.decode()),
         }
-        std::borrow::Cow::Borrowed(self)
+    }
+    fn row(&self, i: usize, dim: usize) -> Cow<'_, [f32]> {
+        let start = i * dim;
+        match self {
+            Self::Active(v) => Cow::Borrowed(&v[start..start + dim]),
+            Self::Sealed(m) => Cow::Borrowed(&m.as_slice()[start..start + dim]),
+            Self::Wal(w) => Cow::Owned(w.row(i)),
+        }
     }
 }
-
 impl Default for Values {
     fn default() -> Self {
         Self::Active(Vec::new())
-    }
-}
-
-impl std::ops::Deref for Values {
-    type Target = [f32];
-    fn deref(&self) -> &[f32] {
-        match self {
-            Self::Active(v) => v,
-            Self::Sealed(v) => v.as_slice(),
-            Self::Wal(w) => w.decoded.get_or_init(|| w.decode()),
-        }
     }
 }
 
@@ -134,19 +134,28 @@ impl VectorRows {
         }
         Ok(())
     }
-    pub(super) fn save(
+    pub(super) fn save<'a>(
         &self,
         since: u64,
         dim: usize,
         locations: &im::HashMap<String, crate::RecordLocation>,
         writer: &mut crate::checkpoint::Writer,
+        name: impl Fn(u64) -> &'a str,
     ) -> crate::Result<Vec<DiskBlock>> {
         self.blocks
             .range(since / ROWS as u64..)
             .map(|(&key, block)| {
-                let mut offsets = Vec::with_capacity(block.ids.len() + 1);
+                let ids: Vec<_> = block
+                    .live_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, live)| {
+                        live.then(|| name(key * ROWS as u64 + i as u64 + 1).to_owned())
+                    })
+                    .collect();
+                let mut offsets = Vec::with_capacity(ids.len() + 1);
                 let mut hash = crc32fast::Hasher::new();
-                for id in &block.ids {
+                for id in &ids {
                     let Some(id) = id else {
                         offsets.push([0, 0]);
                         continue;
@@ -162,7 +171,7 @@ impl VectorRows {
                 offsets.push([0, u64::from(hash.finalize())]);
                 Ok(DiskBlock {
                     key,
-                    ids: block.ids.clone(),
+                    ids,
                     values: writer.array(&offsets)?,
                 })
             })
@@ -182,49 +191,52 @@ impl VectorRows {
                     "invalid checkpoint vector shape".into(),
                 ));
             }
-            let values = if file.wal_backed {
-                let offsets = file.array::<[u64; 2]>(block.values)?;
-                offsets.verify()?;
-                if offsets.as_slice().len() != block.ids.len() + 1 {
-                    return Err(crate::Error::Corrupt(
-                        "invalid checkpoint vector offsets".into(),
-                    ));
-                }
-                let mut rows = Vec::with_capacity(block.ids.len());
-                for (id, &[segment, offset]) in block.ids.iter().zip(offsets.as_slice()) {
-                    rows.push(if id.is_some() {
-                        Some(file.wal.vector(segment, offset, dim)?)
-                    } else {
-                        None
-                    });
-                }
-                let &[0, crc] = offsets.as_slice().last().unwrap() else {
-                    return Err(crate::Error::Corrupt("invalid WAL block trailer".into()));
+            let values =
+                if file.wal_backed {
+                    let offsets = file.array::<[u64; 2]>(block.values)?;
+                    offsets.verify()?;
+                    if offsets.as_slice().len() != block.ids.len() + 1 {
+                        return Err(crate::Error::Corrupt(
+                            "invalid checkpoint vector offsets".into(),
+                        ));
+                    }
+                    let mut rows = Vec::with_capacity(block.ids.len());
+                    for (id, &[segment, offset]) in block.ids.iter().zip(offsets.as_slice()) {
+                        rows.push(if id.is_some() {
+                            Some(file.wal.vector(segment, offset, dim)?)
+                        } else {
+                            None
+                        });
+                    }
+                    let &[0, crc] = offsets.as_slice().last().unwrap() else {
+                        return Err(crate::Error::Corrupt("invalid WAL block trailer".into()));
+                    };
+                    Values::Wal(Arc::new(WalBlock {
+                        checksum: Some(u32::try_from(crc).map_err(|_| {
+                            crate::Error::Corrupt("invalid WAL block checksum".into())
+                        })?),
+                        verified: Default::default(),
+                        rows,
+                        dim,
+                        #[cfg(feature = "qwen")]
+                        quantized: Default::default(),
+                    }))
+                } else {
+                    let values = file.array::<f32>(block.values)?;
+                    if block.ids.len() > ROWS
+                        || block.ids.len().checked_mul(dim) != Some(values.as_slice().len())
+                    {
+                        return Err(crate::Error::Corrupt(
+                            "invalid checkpoint vector block".into(),
+                        ));
+                    }
+                    Values::Sealed(values)
                 };
-                Values::Wal(Arc::new(WalBlock {
-                    checksum: u32::try_from(crc)
-                        .map_err(|_| crate::Error::Corrupt("invalid WAL block checksum".into()))?,
-                    verified: Default::default(),
-                    rows,
-                    dim,
-                    decoded: Default::default(),
-                }))
-            } else {
-                let values = file.array::<f32>(block.values)?;
-                if block.ids.len() > ROWS
-                    || block.ids.len().checked_mul(dim) != Some(values.as_slice().len())
-                {
-                    return Err(crate::Error::Corrupt(
-                        "invalid checkpoint vector block".into(),
-                    ));
-                }
-                Values::Sealed(values)
-            };
             let live = block.ids.iter().flatten().count();
             rows.blocks.insert(
                 block.key,
                 Arc::new(Block {
-                    ids: block.ids,
+                    live_rows: block.ids.iter().map(Option::is_some).collect(),
                     values,
                     live,
                 }),
@@ -240,20 +252,49 @@ impl VectorRows {
         }
     }
 
-    pub fn insert(&mut self, generation: u64, id: &str, vector: &[f32]) {
+    pub fn insert(
+        &mut self,
+        generation: u64,
+        vector: &[f32],
+        original: Option<(Arc<memmap2::Mmap>, usize)>,
+    ) {
         let (key, row) = slot(generation);
         let block = Arc::make_mut(self.blocks.entry(key).or_default());
-        block.ids.resize(row + 1, None);
-        block.ids[row] = Some(id.to_owned());
+        block.live_rows.resize(row + 1, false);
+        block.live_rows[row] = true;
+        block.live += 1;
+        if let Some(original) = original {
+            if matches!(&block.values, Values::Active(v) if v.is_empty()) {
+                block.values = Values::Wal(Arc::new(WalBlock {
+                    checksum: None,
+                    verified: Default::default(),
+                    rows: Vec::new(),
+                    dim: vector.len(),
+                    #[cfg(feature = "qwen")]
+                    quantized: Default::default(),
+                }));
+            }
+            if let Values::Wal(w) = &mut block.values {
+                let w = Arc::make_mut(w);
+                // A checkpoint tail is checked before appending to it.
+                w.checksum = None;
+                #[cfg(feature = "qwen")]
+                {
+                    w.quantized.take();
+                }
+                w.rows.resize(row + 1, None);
+                w.rows[row] = Some(original);
+                return;
+            }
+        }
         if !matches!(block.values, Values::Active(_)) {
-            block.values = Values::Active(block.values.to_vec());
+            block.values = Values::Active(block.values.full().into_owned());
         }
         let Values::Active(values) = &mut block.values else {
             unreachable!()
         };
         values.resize(row * vector.len(), 0.);
         values.extend_from_slice(vector);
-        block.live += 1;
     }
 
     pub fn remove(&mut self, generation: u64) {
@@ -263,20 +304,30 @@ impl VectorRows {
             self.blocks.remove(&key);
         } else {
             let block = Arc::make_mut(block);
-            block.ids[row] = None;
+            block.live_rows[row] = false;
             block.live -= 1;
         }
     }
 
     #[cfg(feature = "qwen")]
-    pub(super) fn pack(&self, count: usize, dim: usize) -> (Vec<String>, Vec<f32>) {
+    pub(super) fn pack(
+        &self,
+        count: usize,
+        dim: usize,
+        number: impl Fn(u64) -> u64,
+    ) -> (Vec<u64>, Vec<f32>) {
         let mut ids = Vec::with_capacity(count);
         let mut values = Vec::with_capacity(count * dim);
-        for block in self.blocks.values() {
-            let rows = block.values.scan(false);
-            for (id, row) in block.ids.iter().zip(rows.chunks_exact(dim)) {
-                if let Some(id) = id {
-                    ids.push(id.clone());
+        for (&key, block) in &self.blocks {
+            let rows = block.values.full();
+            for (i, (live, row)) in block
+                .live_rows
+                .iter()
+                .zip(rows.chunks_exact(dim))
+                .enumerate()
+            {
+                if *live {
+                    ids.push(number(key * ROWS as u64 + i as u64 + 1));
                     values.extend_from_slice(row);
                 }
             }
@@ -284,17 +335,18 @@ impl VectorRows {
         (ids, values)
     }
 
-    pub fn get(&self, generation: u64, dim: usize) -> &[f32] {
+    pub fn get(&self, generation: u64, dim: usize) -> Cow<'_, [f32]> {
         let (key, row) = slot(generation);
-        &self.blocks[&key].values[row * dim..(row + 1) * dim]
+        self.blocks[&key].values.row(row, dim)
     }
 
     #[cfg(feature = "qwen")]
-    pub fn scores_batch(
+    pub fn scores_batch<'a>(
         &self,
         queries: &[&[f32]],
         limit: usize,
         cache: bool,
+        name: impl Fn(u64) -> &'a str,
     ) -> Vec<Vec<super::RecallHit>> {
         use std::collections::BinaryHeap;
         let capacity = limit.min(self.blocks.len().saturating_mul(ROWS));
@@ -306,14 +358,47 @@ impl VectorRows {
             && limit != 0
         {
             let packed: Vec<_> = queries.iter().flat_map(|q| q.iter().copied()).collect();
+            let quantized_queries = std::cell::OnceCell::new();
             let count = queries.len();
             let mut products = vec![0.; ROWS * count];
-            for block in self.blocks.values() {
-                let out = &mut products[..block.ids.len() * count];
-                multiply(&block.values.scan(cache), &packed, first.len(), count, out);
-                for (id, row) in block.ids.iter().zip(out.chunks_exact(count)) {
-                    let Some(id) = id else { continue };
+            for (&key, block) in &self.blocks {
+                let out = &mut products[..block.live_rows.len() * count];
+                if cache
+                    && let Values::Wal(w) = &block.values
+                    && (32..=16384).contains(&w.dim)
+                {
+                    let codes = w.quantized.get_or_init(|| sq8::Codes::new(w));
+                    codes.search(
+                        w,
+                        |i| block.live_rows[i].then(|| name(key * ROWS as u64 + i as u64 + 1)),
+                        quantized_queries.get_or_init(|| {
+                            queries
+                                .iter()
+                                .map(|q| sq8::Query::new(q))
+                                .collect::<Vec<_>>()
+                        }),
+                        queries,
+                        limit,
+                        &mut heaps,
+                    );
+                    continue;
+                }
+                multiply(&block.values.full(), &packed, first.len(), count, out);
+                for (i, (live, row)) in block
+                    .live_rows
+                    .iter()
+                    .zip(out.chunks_exact(count))
+                    .enumerate()
+                {
+                    if !live {
+                        continue;
+                    }
+                    let mut id = None;
                     for (heap, &score) in heaps.iter_mut().zip(row) {
+                        if heap.len() == limit && score < heap.peek().unwrap().score {
+                            continue;
+                        }
+                        let id = *id.get_or_insert_with(|| name(key * ROWS as u64 + i as u64 + 1));
                         let hit = Neighbor { id, score };
                         if heap.len() < limit {
                             heap.push(hit);
@@ -474,9 +559,11 @@ mod tests {
     #[test]
     fn batched_heaps_match_scalar_search_with_ties_holes_and_shared_snapshots() {
         let mut rows = VectorRows::default();
+        let names: Vec<_> = (0..=288).map(|n| format!("r{n:03}")).collect();
+        let name = |g: u64| names[g as usize].as_str();
         for n in 1..=288 {
             let v = [(n % 7) as f32 - 3., (n % 5) as f32 - 2.];
-            rows.insert(n, &format!("r{n:03}"), &v);
+            rows.insert(n, &v, None);
         }
         let old = rows.clone();
         for n in (2..=288).step_by(3) {
@@ -484,7 +571,10 @@ mod tests {
         }
         let queries: &[&[f32]] = &[&[0., 1.], &[1., 0.], &[1., -1.]];
         for (index, retired) in [(&old, false), (&rows, true)] {
-            for (query, hits) in queries.iter().zip(index.scores_batch(queries, 17, true)) {
+            for (query, hits) in queries
+                .iter()
+                .zip(index.scores_batch(queries, 17, true, name))
+            {
                 let mut expected: Vec<_> = (1..=288)
                     .filter(|n| !retired || n % 3 != 2)
                     .map(|n| {
@@ -501,8 +591,8 @@ mod tests {
                     assert_eq!(hit.score, f64::from(*score));
                 }
             }
-            assert!(index.scores_batch(&[], 2, false).is_empty());
-            assert!(index.scores_batch(&[queries[0]], 0, true)[0].is_empty());
+            assert!(index.scores_batch(&[], 2, false, name).is_empty());
+            assert!(index.scores_batch(&[queries[0]], 0, true, name)[0].is_empty());
         }
     }
 }

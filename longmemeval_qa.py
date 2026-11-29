@@ -5,20 +5,19 @@
 
 import argparse
 import ast
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from hashlib import sha256
+from pathlib import Path
 from threading import Lock
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import tiktoken
-
 
 MODEL = "gpt-4o-2024-08-06"
 ENDPOINT = "https://api.openai.com/v1/chat/completions"
@@ -44,7 +43,7 @@ def official_function(path, name):
     source = ast.parse(official_source(path))
     function = next(node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == name)
     namespace = {"json": json}
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)  # noqa: S102 -- SHA-256 verified above
     return namespace[name]
 
 
@@ -125,6 +124,30 @@ def prepare_jobs(entries, top_k, prepare, tokenizer, label):
     return jobs, ceiling
 
 
+def answer_and_judge(job, label, api_key, pacer, tokenizer, *, previous=None, on_answer=None):
+    entry, prompt, digest, tokens = job
+    question_id = entry["question_id"]
+    if previous is None:
+        pacer.reserve(tokens + ANSWER_TOKENS)
+        hypothesis, answer_usage = request_completion(api_key, prompt, ANSWER_TOKENS)
+        previous = {"question_id": question_id, "hypothesis": hypothesis,
+                    "prompt_sha256": digest, "answer_usage": answer_usage}
+        if on_answer:
+            on_answer(previous)
+    if previous["prompt_sha256"] != digest or previous["question_id"] != question_id:
+        raise ValueError("saved answer does not match current prompt")
+    hypothesis = previous["hypothesis"]
+    judge_prompt = label(entry["question_type"], entry["question"], entry["answer"], hypothesis,
+                         abstention="_abs" in question_id)
+    pacer.reserve(len(tokenizer.encode_ordinary(judge_prompt)) + 16 + JUDGE_TOKENS)
+    decision, judge_usage = request_completion(api_key, judge_prompt, JUDGE_TOKENS)
+    return {
+        "question_id": question_id, "hypothesis": hypothesis, "prompt_sha256": digest,
+        "autoeval_label": {"model": MODEL, "label": "yes" in decision.lower()},
+        "usage": {"answer": previous["answer_usage"], "judge": judge_usage},
+    }
+
+
 def evaluate(jobs, label, api_key, output_path, workers, pacer, tokenizer):
     saved = {row["question_id"]: row for row in load_rows(output_path)} if output_path.exists() else {}
     compatible = {entry["question_id"] for entry, _, digest, _ in jobs
@@ -132,24 +155,10 @@ def evaluate(jobs, label, api_key, output_path, workers, pacer, tokenizer):
     if compatible != set(saved):
         raise ValueError("已有结果对应不同提示词或检索输入")
 
-    def run_one(entry, prompt, digest, tokens):
-        question_id = entry["question_id"]
-        pacer.reserve(tokens + ANSWER_TOKENS)
-        hypothesis, answer_usage = request_completion(api_key, prompt, ANSWER_TOKENS)
-        judge_prompt = label(entry["question_type"], entry["question"], entry["answer"], hypothesis,
-                             abstention="_abs" in question_id)
-        pacer.reserve(len(tokenizer.encode_ordinary(judge_prompt)) + 16 + JUDGE_TOKENS)
-        decision, judge_usage = request_completion(api_key, judge_prompt, JUDGE_TOKENS)
-        return {
-            "question_id": question_id, "hypothesis": hypothesis, "prompt_sha256": digest,
-            "autoeval_label": {"model": MODEL, "label": "yes" in decision.lower()},
-            "usage": {"answer": answer_usage, "judge": judge_usage},
-        }
-
     remaining = [job for job in jobs if job[0]["question_id"] not in saved]
     errors = []
     with output_path.open("a", encoding="utf-8") as output, ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = {executor.submit(run_one, *job): job[0]["question_id"] for job in remaining}
+        futures = {executor.submit(answer_and_judge, job, label, api_key, pacer, tokenizer): job[0]["question_id"] for job in remaining}
         for future in as_completed(futures):
             try:
                 row = future.result()

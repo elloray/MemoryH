@@ -142,7 +142,7 @@ impl Qwen3Embedding {
         })
     }
 
-    /// Clip only the dense representation of long assistant responses. Token offsets refer to
+    /// Clip only the dense representation of long user and assistant turns. Token offsets refer to
     /// the immutable original, including overflow beyond the encoder's 2048-token context.
     pub(super) fn index_body<'a>(&self, body: &'a str) -> Result<std::borrow::Cow<'a, str>> {
         let role = body.trim_start().split_once(':').map(|(r, _)| r.trim());
