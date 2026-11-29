@@ -152,6 +152,40 @@ impl DistilledMeta {
 }
 
 impl Draft {
+    /// Decode a compact wire entry, then let ground() validate its citations and dates.
+    pub(super) fn from_tuple(value: &serde_json::Value) -> Option<Self> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Dates {
+            Event(String),
+            Limited((String, String, String, String)),
+        }
+        let (refs, kind, domain, body, topics, dates): (
+            Vec<usize>,
+            DistilledKind,
+            FacetDomain,
+            String,
+            Vec<String>,
+            Option<Dates>,
+        ) = serde_json::from_value(value.clone()).ok()?;
+        let (event_date, valid_from, valid_until, limit_quote) = match dates {
+            None => Default::default(),
+            Some(Dates::Event(day)) => (day, String::new(), String::new(), String::new()),
+            Some(Dates::Limited(window)) => window,
+        };
+        Some(Self {
+            kind,
+            domain,
+            body,
+            topics,
+            sources: refs,
+            event_date,
+            valid_from,
+            valid_until,
+            limit_quote,
+        })
+    }
+
     pub(super) fn ground(
         self,
         lines: &[Line<'_>],

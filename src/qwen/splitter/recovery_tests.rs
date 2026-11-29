@@ -618,37 +618,42 @@ fn distillation_retains_valid_siblings_and_retries_truncated_windows_with_one_en
     with_model(
         |request| {
             assert_eq!(request["max_tokens"], 640);
-            let entry =
-                &request["response_format"]["json_schema"]["schema"]["properties"]["memories"];
-            assert!(entry["items"]["properties"].get("valid_window").is_none());
-            if entry["maxItems"] == 4 {
+            let grammar = request["grammar"].as_str().unwrap();
+            assert!(grammar.contains("id ::= \"1\""));
+            if grammar.contains("(\",\" entry){0,3}") {
                 return completion("length", "");
             }
-            assert_eq!(entry["maxItems"], 1);
-            answer(
-                json!({"memories":[{"body":"Drinks tea.","kind":"preference","domain":"diet","topics":["tea"],
-            "sources":[1],"event_date":"","valid_from":"","valid_until":"","limit_quote":""}]}),
-            )
+            assert!(grammar.contains("entry?"));
+            answer(json!({"memories":[[[1],"preference","diet","Drinks tea.",["tea"],null]]}))
         },
         |s| {
             assert_eq!(
-                s.distill(&[record("t1", "I drink tea.".into())], 1)
-                    .unwrap()
-                    .len(),
+                s.distill(
+                    &[record("t1", "I drink tea.".into())],
+                    1,
+                    &std::sync::atomic::AtomicBool::new(false)
+                )
+                .unwrap()
+                .len(),
                 1
             );
         },
     );
     with_model(
         |_| {
-            let good = json!({"body":"Drinks tea.","kind":"preference","domain":"diet","topics":["tea"],"sources":[1]});
+            let good = json!([[1], "preference", "diet", "Drinks tea.", ["tea"], null]);
             let mut invalid = good.clone();
-            invalid["event_date"] = json!("2025-02-30");
-            answer(json!({"memories":[invalid,good,{"kind":"unknown"}]}))
+            invalid[5] = json!("2025-02-30");
+            let bad_source = json!([[2], "preference", "diet", "Avoids soda.", ["soda"], null]);
+            answer(json!({"memories":[invalid,good,bad_source]}))
         },
         |s| {
             let entries = s
-                .distill(&[record("t1", "I drink tea.".into())], 1)
+                .distill(
+                    &[record("t1", "I drink tea.".into())],
+                    1,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
                 .unwrap();
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].1.domain, crate::qwen::FacetDomain::Diet);

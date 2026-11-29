@@ -1,3 +1,5 @@
+#[cfg(feature = "qwen")]
+mod qwen;
 use std::path::PathBuf;
 
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
@@ -61,24 +63,7 @@ impl PyStore {
         records: Vec<Write>,
         embeddings: Option<Vec<Option<Vec<f32>>>>,
     ) -> PyResult<u64> {
-        let mutations = records
-            .into_iter()
-            .map(|(id, key, source, body, supersedes)| {
-                let memory = Memory {
-                    id,
-                    key,
-                    source,
-                    body,
-                };
-                match supersedes {
-                    Some(expected_id) => Mutation::Replace {
-                        expected_id,
-                        memory,
-                    },
-                    None => Mutation::Put(memory),
-                }
-            })
-            .collect::<Vec<_>>();
+        let mutations = mutations(records);
         let store = self.store()?;
         match embeddings {
             Some(vectors) => {
@@ -168,6 +153,27 @@ impl PyStore {
     }
 }
 
+fn mutations(records: Vec<Write>) -> Vec<Mutation> {
+    records
+        .into_iter()
+        .map(|(id, key, source, body, supersedes)| {
+            let memory = Memory {
+                id,
+                key,
+                source,
+                body,
+            };
+            match supersedes {
+                Some(expected_id) => Mutation::Replace {
+                    expected_id,
+                    memory,
+                },
+                None => Mutation::Put(memory),
+            }
+        })
+        .collect::<Vec<_>>()
+}
+
 impl PyStore {
     fn store(&mut self) -> PyResult<&mut Store> {
         self.0
@@ -208,6 +214,8 @@ fn query_variants(question: &str) -> Vec<String> {
 #[pymodule]
 fn memoryh_store(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyStore>()?;
+    #[cfg(feature = "qwen")]
+    module.add_class::<qwen::PyQwenStore>()?;
     module.add_function(wrap_pyfunction!(query_variants, module)?)?;
     Ok(())
 }

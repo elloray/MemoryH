@@ -1,5 +1,9 @@
+mod distillation;
 mod identity;
 use super::evidence::{Date, session_date};
+use super::llm::{
+    CompletionError, HttpAdapter, LlmRole, ModelRouter, ResourceKind, SchemaSpec, StructuredRequest,
+};
 use crate::{Error, Result};
 use identity::Matches;
 use rayon::prelude::*;
@@ -108,51 +112,6 @@ impl InventoryChunk<'_> {
 enum Passages {
     OneOriginal,
     SeparateOriginals,
-}
-
-pub(super) enum CompletionError {
-    Timeout,
-    Truncated,
-    Failed(Error),
-}
-
-impl CompletionError {
-    fn failed(reason: impl std::fmt::Display) -> Self {
-        Self::Failed(split_error(reason))
-    }
-
-    fn transport(error: ureq::Error) -> Self {
-        match error {
-            ureq::Error::Timeout(_) | ureq::Error::StatusCode(408 | 504) => Self::Timeout,
-            ureq::Error::Io(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
-                Self::Timeout
-            }
-            other => Self::failed(other),
-        }
-    }
-
-    fn json(err: serde_json::Error) -> Self {
-        if err.is_eof() {
-            Self::Truncated
-        } else {
-            Self::failed(err)
-        }
-    }
-}
-
-impl From<CompletionError> for Error {
-    fn from(error: CompletionError) -> Self {
-        match error {
-            CompletionError::Timeout => split_error("request timed out"),
-            CompletionError::Truncated => split_error("incomplete response"),
-            CompletionError::Failed(error) => error,
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -367,38 +326,26 @@ pub(super) fn simple_lookup(query: &str) -> bool {
 
 #[derive(Clone)]
 pub(super) struct Splitter {
-    agent: ureq::Agent,
-    url: String,
+    pub(super) router: ModelRouter,
     chunk_timeout: Duration,
 }
 
 impl Splitter {
     pub(super) fn from_env() -> Result<Self> {
-        let address = match std::env::var("MEMORYH_SPLITTER_ADDR") {
-            Ok(address) => address.parse().map_err(split_error)?,
-            Err(std::env::VarError::NotPresent) => SocketAddr::from(([127, 0, 0, 1], 8080)),
-            Err(error) => return Err(split_error(error)),
-        };
-        Self::new(address)
+        Ok(Self::with_router(ModelRouter::from_env()?))
     }
 
     pub(super) fn new(addr: SocketAddr) -> Result<Self> {
-        if !addr.ip().is_loopback() {
-            return Err(Error::InvalidQuery(
-                "splitter requires a local loopback socket".into(),
-            ));
-        }
-        let agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(120)))
-            .build()
-            .into();
-        Ok(Self {
-            agent,
-            url: format!("http://{addr}/v1/chat/completions"),
+        Ok(Self::with_router(ModelRouter::new(HttpAdapter::local(
+            addr,
+        )?)))
+    }
+
+    pub(super) fn with_router(router: ModelRouter) -> Self {
+        Self {
+            router,
             chunk_timeout: Duration::from_secs(12),
-        })
+        }
     }
     pub(super) fn plan(&self, query: &str) -> Result<Plan> {
         if let Some((measure, event)) = temporal_operands(query) {
@@ -411,7 +358,7 @@ impl Splitter {
                 "start date for an elapsed duration). Preserve the owner and the object exactly. Do not ",
                 "calculate or invent a value. Use the speaker's language and first person. Include two short retrieval keywords."
             );
-            let reply = self.complete(prompt, measure, schema, 128, None)?;
+            let reply = self.complete(LlmRole::Plan, prompt, measure, schema, 128, None)?;
             let event_query = if query.trim_start().to_ascii_lowercase().starts_with("how ") {
                 format!("What is the date or timing of this event: {event}?")
             } else {
@@ -455,6 +402,7 @@ impl Splitter {
             schema["required"] = json!(["keywords", "subquestions"]);
             let input = json!({"category":category, "question":query});
             let mut output = self.complete(
+                LlmRole::Plan,
                 PERSONAL_INVENTORY_PLAN,
                 &input.to_string(),
                 schema,
@@ -485,63 +433,8 @@ impl Splitter {
             plan.personal_category = Some(category);
             return Ok(plan);
         }
-        let output = self.complete(INSTRUCTION, query, schema, 512, None)?;
+        let output = self.complete(LlmRole::Plan, INSTRUCTION, query, schema, 512, None)?;
         parse(query, &output)
-    }
-
-    pub(super) fn distill(
-        &self,
-        rows: &[crate::Record],
-        revision: u64,
-    ) -> Result<Vec<(String, super::DistilledMeta)>> {
-        use super::distilled::{Draft, lines};
-        let lines = lines(rows);
-        if lines.is_empty() {
-            return Ok(Vec::new());
-        }
-        let turns: Vec<_> = lines.iter().enumerate().map(|(i,line)| json!({
-            "line":i+1,"turn":line.turn+1,"session_date":session_date(&line.record.memory.source).map(|d| d.to_string()),"text":line.text
-        })).collect();
-        let source = json!({"type":"integer","minimum":1,"maximum":lines.len()});
-        let schema = json!({"type":"object","properties":{"memories":{"type":"array","maxItems":4,"items":{
-            "type":"object","properties":{"sources":{"type":"array","minItems":1,"maxItems":6,"items":source},
-            "kind":{"enum":["episodic","relation","preference","foresight"]},"domain":{"enum":["diet","health","work","tech","travel","home","social","finance","hobby","other"]},"body":{"type":"string"},
-            "topics":{"type":"array","items":{"type":"string"},"maxItems":6},"event_date":{"type":"string"},"valid_from":{"type":"string"},"valid_until":{"type":"string"},"limit_quote":{"type":"string"}},
-            "required":["sources","kind","domain","body","topics"],"additionalProperties":false}}},
-            "required":["memories"],"additionalProperties":false});
-        let prompt = r#"You write standalone memory sentences from conversations. Each body must state what happened or what the person prefers, in the dialogue's language. Produce up to four different memories. List the numeric line IDs supporting every detail, including the lines that supply names for pronouns. Use only the displayed lines. Keep negation and tentative plans. Classify a repeated choice or avoidance as a preference. Choose the domain of the choice itself: food, drink and fasting belong to diet even at work or when motivated by health. Use health for symptoms or treatment. Use specific topics for the details. Skip greetings and generic advice.
-One supported statement is sufficient, including in a one-line window. Example: 1 "I avoid peanuts." -> {"memories":[{"body":"The user avoids peanuts.","domain":"diet","kind":"preference","sources":[1],"topics":["peanuts"]}]}.
-When a fact spans turns, cite each required line. Example: 1 "Mia is my cousin." 2 "She joined Acme on 2025-03-10." -> {"memories":[{"body":"Mia, the user's cousin, joined Acme on 2025-03-10.","domain":"work","kind":"episodic","event_date":"2025-03-10","sources":[1,2],"topics":["employment"]}]}.
-Assign kind and domain independently for each fact.
-Use episodic for events, relation for entity links, preference for preferences/habits, foresight for explicitly time-limited plans. Use an event_date (YYYY-MM-DD or YYYY-MM) only for a dated event. Interpret relative dates using the session date. Omit date fields and limit_quote when they do not apply. A temporary constraint requires a verbatim limit_quote and both inclusive ISO days. Keep each entry brief. A recurring time of day or day of the week is a habit, not a validity window. The session timestamp alone never limits a preference. Return {"memories":[]} if no supported fact exists."#;
-        let timeout = Duration::from_secs(30);
-        let input = serde_json::to_string(&turns).map_err(split_error)?;
-        let request = |schema| {
-            self.complete(
-                prompt,
-                &input,
-                schema,
-                640,
-                Some((Instant::now() + timeout, timeout)),
-            )
-        };
-        let response = match request(schema.clone()) {
-            Err(CompletionError::Truncated) => {
-                // A long generation must not strand the durable cursor at this window.
-                let mut single = schema;
-                single["properties"]["memories"]["maxItems"] = json!(1);
-                request(single)?
-            }
-            result => result?,
-        };
-        let entries = response["memories"]
-            .as_array()
-            .ok_or_else(|| split_error("missing memories"))?;
-        Ok(entries
-            .iter()
-            .filter_map(|entry| serde_json::from_value::<Draft>(entry.clone()).ok())
-            .filter_map(|draft| draft.ground(&lines, revision))
-            .collect())
     }
 
     pub(super) fn follow_up(
@@ -559,6 +452,13 @@ Use episodic for events, relation for entity links, preference for preferences/h
             {"type":"object","properties":{"anchor":{"const":""},"status":{"const":"sufficient"}},
              "required":["anchor","status"],"additionalProperties":false}
         ]});
+        let schema = SchemaSpec::Alternatives {
+            native: schema,
+            portable: json!({"type":"object","properties":{
+                "status":{"type":"string","enum":["need_hop2","sufficient"]},"anchor":{"type":"string"},
+                "queries":{"type":"array","items":{"type":"string"},"maxItems":2},
+                "keywords":{"type":"array","items":{"type":"string"},"maxItems":4}}}),
+        };
         let input = json!({"question":question,"evidence":evidence});
         let timeout = Duration::from_secs(8);
         let instruction = r#"Resolve a serial memory question from quoted evidence. Read the missing attribute separately from the clue that identifies its owner. If a passage identifies the owner but gives no value for that attribute, copy the owner's name as anchor and search for the attribute. Use a session date only for a time question.
@@ -567,6 +467,7 @@ Evidence: Mara hired Jo. Some teachers play music.
 Return: {"anchor":"Mara","keywords":["Mara"],"queries":["Which instrument does Mara play?"],"status":"need_hop2"}
 If another passage says Mara plays the harp, return {"anchor":"","status":"sufficient"}. Use the same empty response when no evidence identifies the referenced person or event. Check the direction of the relationship and which person owns the missing fact. Preserve first-person references when another person only supplies an event date. Respond in the question's language."#;
         let reply = self.complete(
+            LlmRole::FollowUp,
             instruction,
             &input.to_string(),
             schema,
@@ -649,6 +550,7 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
             "required":properties.keys().collect::<Vec<_>>(),"additionalProperties":false});
         let input = json!({"question":query,"passages":passages});
         let output = self.complete(
+            LlmRole::Inventory,
             PERSONAL_FACT_INSTRUCTION,
             &input.to_string(),
             schema,
@@ -714,6 +616,7 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
             "required":["source",field,"status","event_day"],"additionalProperties":false}}},
             "required":["facts"],"additionalProperties":false});
         let result = self.complete(
+            LlmRole::Inventory,
             instruction,
             &input.to_string(),
             schema,
@@ -805,6 +708,7 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
             let schema = json!({"type":"object","properties":{"match":{"type":"integer","minimum":0,
                 "maximum":candidates.len()}},"required":["match"],"additionalProperties":false});
             let result = self.complete(
+                LlmRole::Inventory,
                 MATCH_INSTRUCTION,
                 &input.to_string(),
                 schema,
@@ -831,56 +735,46 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
 
     fn complete(
         &self,
+        role: LlmRole,
         instruction: &str,
-        user: &str,
-        schema: Value,
+        input: &str,
+        constraints: impl Into<SchemaSpec>,
         max_tokens: u32,
         deadline: Option<(Instant, Duration)>,
     ) -> std::result::Result<Value, CompletionError> {
-        let format = json!({"type":"json_schema","json_schema":{"name":"result","strict":true,"schema":schema}});
-        let payload = json!({"model":"memoryh-qwen3.5-2b","messages":[
-            {"role":"system","content":instruction},{"role":"user","content":user}],
-            "response_format":format,"temperature":0,"seed":42,"max_tokens":max_tokens,"cache_prompt":true,
-            "chat_template_kwargs":{"enable_thinking":false}});
+        let adapter = self.router.adapter(role);
+        let _query = (role != LlmRole::Distill
+            && adapter.resource_kind() == ResourceKind::LocalGpu)
+            .then(|| super::distilled::ACTIVITY.enter());
+        let start = Instant::now();
         let timeout = match deadline {
             Some((end, cap)) => end
-                .checked_duration_since(Instant::now())
+                .checked_duration_since(start)
                 .filter(|d| !d.is_zero())
                 .ok_or(CompletionError::Timeout)?
                 .min(cap),
             None => Duration::from_secs(120),
         };
-        let bytes = self
-            .agent
-            .post(&self.url)
-            .config()
-            .timeout_global(Some(timeout))
-            .build()
-            .send_json(payload)
-            .map_err(CompletionError::transport)?
-            .body_mut()
-            .read_to_vec()
-            .map_err(CompletionError::transport)?;
-        let response: Value = serde_json::from_slice(&bytes).map_err(CompletionError::json)?;
-        let choice = &response["choices"][0];
-        match choice["finish_reason"].as_str() {
-            Some("stop") => {}
-            Some("length") => return Err(CompletionError::Truncated),
-            reason => {
-                return Err(CompletionError::failed(format!(
-                    "unexpected finish reason {reason:?}"
-                )));
-            }
+        let output = adapter.complete(StructuredRequest {
+            role,
+            instruction,
+            input,
+            schema: constraints.into(),
+            max_tokens,
+            timeout,
+        })?;
+        if start.elapsed() > timeout {
+            return Err(CompletionError::Timeout);
         }
-        let body = choice["message"]["content"]
-            .as_str()
-            .ok_or_else(|| CompletionError::failed("missing content"))?;
-        serde_json::from_str(body).map_err(CompletionError::json)
+        if !output.is_object() {
+            return Err(CompletionError::failed("expected a JSON object"));
+        }
+        Ok(output)
     }
 }
 
 fn split_error(err: impl std::fmt::Display) -> Error {
-    Error::InvalidQuery(format!("Qwen3.5-2B splitter: {err}"))
+    Error::InvalidQuery(format!("memory splitter: {err}"))
 }
 
 // Bound each extraction prompt without silently dropping the rest of a long original.

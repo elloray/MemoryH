@@ -27,9 +27,79 @@ target/scann-eval/deps/llama/llama-server \
   -ngl 0 -t 2 -tb 2 -np 4 -c 8192 --reasoning off --cache-prompt --cache-ram 64
 ```
 
+## 切换生成模型
+
+`QwenModels::load` 读取一次生成配置。默认四个角色都使用本地 Qwen3.5-2B。按角色配置后，每个端点收到的数据取决于它承担的任务。
+
+| 角色 | 发送给该端点的内容 |
+| --- | --- |
+| `Plan` | 用户问题及拆题或关键词提取指令 |
+| `FollowUp` | 用户问题及首轮命中的证据摘录 |
+| `Inventory` | 清点问题、候选原句、相关日期和待归并的实体 |
+| `Distill` | 按窗口编号的会话摘录及日期 |
+
+例如，本机 Ollama 已加载 `qwen3:14b` 时，可让四个角色都走它的 OpenAI 兼容入口。
+
+```sh
+export MEMORYH_LLM_BASE_URL=http://127.0.0.1:11434/v1
+export MEMORYH_LLM_MODEL=qwen3:14b
+export MEMORYH_LLM_DIALECT=local_compat
+```
+
+要让本地 2B 负责清点和蒸馏，可在默认配置上只配置 `REASONER`。下面的密钥从调用进程已有的环境中取得。
+
+```sh
+export MEMORYH_REASONER_BASE_URL=https://api.openai.com/v1
+export MEMORYH_REASONER_MODEL=gpt-4.1-mini
+export MEMORYH_REASONER_API_KEY="$OPENAI_API_KEY"
+```
+
+单角色前缀 `MEMORYH_PLAN_`、`MEMORYH_FOLLOWUP_`、`MEMORYH_INVENTORY_`、`MEMORYH_DISTILL_` 优先于 `MEMORYH_REASONER_`（仅拆题、二跳）和全局 `MEMORYH_LLM_`。每组独立指定 `BASE_URL`、`MODEL` 及该端点自己的凭据。地址写到 API 基路径，Adapter 追加 `/chat/completions`。本机回环支持 HTTP，其他主机使用 HTTPS。
+
+| 配置项 | 用法 |
+| --- | --- |
+| `DIALECT` | `llama_cpp` 启用提示缓存与本地模板参数。vLLM、Ollama、SGLang 或 MLX 可用 `local_compat`。云端用 `cloud_compat`。显式端点默认按回环或外部主机选择后两者。 |
+| `OUTPUT_MODE` | `grammar` 为 llama.cpp 提供 GBNF，为 vLLM 提供 `structured_outputs`。`strict_json_schema` 使用命名字段和完整必填属性。`json_object` 将响应格式示例及字段约束放进指令。DeepSeek 官方端点默认用 JSON Object。兼容端点明确拒绝 JSON Schema 时，Adapter 在同一端点重试 JSON Object。 |
+| `API_KEY`、`HEADERS` | Bearer 密钥或 JSON 字符串字典形式的自定义请求头。 |
+| `REASONING_EFFORT`、`MAX_COMPLETION_TOKENS` | 推理强度按需设置，如 `low`。o1/o3/o4 和 GPT-5/6 系列自动使用 `max_completion_tokens`。网关模型别名可用 `true` 或 `false` 指定 token 参数。 |
+| `RESOURCE` | `local_gpu` 与本机向量和重排共享资源。`remote_api` 有独立推理资源，也适用于另一台机器上的 vLLM。远端生成遇到 429、502、503 会按剩余时间预算退避，支持 `Retry-After`。 |
+
+OpenRouter 使用 `https://openrouter.ai/api/v1`，Gemini 使用 `https://generativelanguage.googleapis.com/v1beta/openai`，DeepSeek 使用 `https://api.deepseek.com`。模型名填该服务实际提供的 ID。远端蒸馏并发度由 `MEMORYH_DISTILL_CONCURRENCY` 设置，默认 2，有效范围 1–64。同一路由器的多个存储句柄共享配额。本地蒸馏沿用两个后台槽，前台使用本地模型时暂停提交新任务。每次落库仍由 Rust 校验来源、日期和限期引文，读取时继续按可见版本、撤回状态和 `question_date` 筛选。[OpenAI 结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs) · [Gemini 兼容入口](https://ai.google.dev/gemini-api/docs/openai) · [DeepSeek JSON 模式](https://api-docs.deepseek.com/guides/json_mode/) · [vLLM 结构化输出](https://docs.vllm.ai/en/latest/features/structured_outputs/)
+
+Rust 宿主可以为每套模型注入路由器。已有 SDK 的宿主也可以用 `CallbackAdapter::new(resource, callback)`，回调接收 `StructuredRequest`，按 `req.schema.native()` 返回 JSON，并将 `req.timeout` 传给底层请求。
+
+```rust
+use memoryh::qwen::llm::{Dialect, HttpAdapter, LlmRole, ModelRouter, ProviderConfig};
+use std::sync::Arc;
+
+let mut cloud = ProviderConfig::new("https://api.openai.com/v1", "gpt-4.1-mini",
+                                    Dialect::CloudOpenAiCompat)?;
+cloud.api_key = Some(std::env::var("OPENAI_API_KEY")?);
+let reasoner = Arc::new(HttpAdapter::new(cloud)?);
+let router = ModelRouter::new(HttpAdapter::local("127.0.0.1:8080".parse()?)?)
+    .with_role(LlmRole::Plan, reasoner.clone())
+    .with_role(LlmRole::FollowUp, reasoner);
+let models = models.with_llm_router(router);
+```
+
+Python 宿主可在虚拟环境运行 `maturin develop --release --features python,qwen,pyo3/extension-module`。为 `memoryh_store.QwenStore` 的 `callbacks` 参数传入角色与 `(resource, callable)` 的映射。下例中的 `host_generate` 是宿主提供的函数，返回符合 `schema` 的 Python 字典。键 `default` 可覆盖默认 Adapter；显式的角色配置优先。工作线程可以并发调用回调，宿主应遵守 `timeout_s`。
+
+```python
+from memoryh_store import QwenStore
+
+store = QwenStore(path, encoder_dir, reranker_dir, ort_library, callbacks={
+    "plan": ("remote_api", host_generate),
+    "followup": ("remote_api", host_generate),
+})
+try:
+    hits = store.search(question, k=5, question_date="2025-06-20")
+finally:
+    store.close()
+```
+
 ## 本地 Qwen 检索
 
-调用方把记忆原文传给 `QwenStore::apply`，把问题文本传给 `retrieve`，普通问题默认拿回三条带 ID、来源和版本的原文，清点问题默认拿回五条。`retrieve_top_k` 可显式指定条数。拆题由本机 llama.cpp 服务执行，编码和重排都支持 CPU ONNX 或 Apple Silicon Metal。
+调用方把记忆原文传给 `QwenStore::apply`，把问题文本传给 `retrieve`，普通问题默认拿回三条带 ID、来源和版本的原文，清点问题默认拿回五条。`retrieve_top_k` 可显式指定条数。拆题默认由本机 llama.cpp 服务执行，编码和重排都支持 CPU ONNX 或 Apple Silicon Metal。
 
 1. 写入时，Qwen3-Embedding-0.6B 对会话轮次键（如 `D1:11`）将日期与前序实体放在原文前一起编码，其他键直接编码原文。引擎取最后一个有效 token 的隐藏状态，L2 归一化成 1,024 维向量，随原文一起提交。BM25 另外用 Rust 的 Jieba 词典分词，并保留连续的字母数字编号。
 2. Yuanbao 路线遇到简短的中英文事实问句时，先用原句向量与 BM25 检索；整题最高分低于阈值时再拆题，同一查询与同一候选文本的打分可复用。复杂问句的 Qwen3.5-2B 拆题与整题编码并行。CPU 编码器对各子问并发执行单条推理，保留原有 INT8 激活范围。Metal 编码器将子问合批。拆题同时给出 2–4 个核心词或同义词，补充整题的 BM25 查询。

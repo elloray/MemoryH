@@ -10,7 +10,7 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 bge = ["inference"]
-qwen = ["inference", "dep:rayon", "dep:ureq", "dep:serde_json", "dep:libloading", "dep:time"]
+qwen = ["inference", "dep:rayon", "dep:ureq", "dep:serde_json", "dep:libloading", "dep:time", "dep:url", "dep:httpdate"]
 inference = ["dep:ort", "dep:tokenizers"]
 python = ["dep:pyo3"]
 
@@ -24,7 +24,9 @@ tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"
 pyo3 = { version = "0.27", features = ["abi3-py312"], optional = true }
 jieba-rs = "0.8.1"
 rayon = { version = "1.11", optional = true }
-ureq = { version = "3.1.4", default-features = false, features = ["json"], optional = true }
+ureq = { version = "3.1.4", default-features = false, features = ["json", "rustls"], optional = true }
+url = { version = "2", optional = true }
+httpdate = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 time = { version = "0.3", optional = true }
 libloading = { version = "0.9", optional = true }

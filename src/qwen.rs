@@ -7,6 +7,7 @@ mod hop;
 #[cfg(test)]
 mod hop_tests;
 mod inventory;
+pub mod llm;
 mod mps;
 mod views;
 pub use evidence::{Date, QueryContext, session_date};
@@ -55,6 +56,7 @@ impl Reranker {
             return Ok(Vec::new());
         }
         let now = Instant::now();
+        let _gpu = distilled::ACTIVITY.enter();
         let scores = self.score(pairs)?;
         *elapsed += now.elapsed();
         *count += pairs.len();
@@ -95,6 +97,16 @@ impl QwenModels {
     pub fn with_splitter(mut self, address: std::net::SocketAddr) -> Result<Self> {
         self.splitter = splitter::Splitter::new(address)?;
         Ok(self)
+    }
+
+    pub fn llm_router(&self) -> &llm::ModelRouter {
+        &self.splitter.router
+    }
+
+    /// Set the default generation backend and optional per-role overrides.
+    pub fn with_llm_router(mut self, router: llm::ModelRouter) -> Self {
+        self.splitter = splitter::Splitter::with_router(router);
+        self
     }
 
     /// Override the native ScaNN library location before opening a store.
@@ -418,7 +430,12 @@ impl QwenStore {
         context: &QueryContext,
         mode: EvidenceMode,
     ) -> Result<SearchProfile> {
-        let _query = distilled::ACTIVITY.enter();
+        let _query = self
+            .models
+            .splitter
+            .router
+            .all_foreground_local()
+            .then(|| distilled::ACTIVITY.enter());
         if k == Some(0) || question.trim().is_empty() {
             return Ok(SearchProfile {
                 evidence_mode: mode,
@@ -450,6 +467,7 @@ impl QwenStore {
             && self.models.yuanbao;
         let fast_attempted = fast;
         let encode_whole = || {
+            let _gpu = distilled::ACTIVITY.enter();
             let now = Instant::now();
             self.models
                 .encoder
@@ -1090,7 +1108,7 @@ fn select_inventory(
     window: InventoryWindow,
     focus: Option<&inventory::InventoryPassages<'_>>,
 ) -> InventorySelection {
-    use splitter::CompletionError;
+    use llm::CompletionError;
     let mut result = InventorySelection::default();
     let Some(deadline) = Instant::now().checked_add(window.budget) else {
         result.fallback = Some("invalid inventory deadline".into());

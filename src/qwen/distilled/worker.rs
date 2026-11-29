@@ -41,7 +41,11 @@ impl Activity {
         Foreground(self)
     }
 
-    fn idle<T>(&self, stop: &AtomicBool, f: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+    pub(in crate::qwen) fn idle<T, E>(
+        &self,
+        stop: &AtomicBool,
+        f: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<Option<T>, E> {
         while !stop.load(Ordering::Acquire) {
             if self.queries.load(Ordering::SeqCst) == 0
                 && let Some(_permit) = self.background.iter().find_map(|lock| lock.try_lock().ok())
@@ -480,13 +484,14 @@ impl Worker<'_> {
                 let rows = self.source.recalled_records(&ids)?;
                 let mut items = Vec::new();
                 for chunk in rows.chunks((STRIDE + OVERLAP) as usize) {
-                    let Some(drafts) = ACTIVITY.idle(self.stop, || {
-                        self.models.splitter.distill(chunk, end.revision())
-                    })?
-                    else {
+                    let drafts = self
+                        .models
+                        .splitter
+                        .distill(chunk, end.revision(), self.stop);
+                    if self.stop.load(Ordering::Acquire) {
                         return Ok(collected);
-                    };
-                    items.extend(drafts);
+                    }
+                    items.extend(drafts?);
                 }
                 items.truncate(MAX_SUMMARIES);
                 collected.push((
@@ -500,9 +505,10 @@ impl Worker<'_> {
             Ok(collected)
         };
         let mut results = thread::scope(|scope| -> Result<_> {
-            let other = (windows.len() > 1).then(|| scope.spawn(lane));
+            let lanes = self.models.splitter.router.lanes().min(windows.len());
+            let others: Vec<_> = (1..lanes).map(|_| scope.spawn(lane)).collect();
             let mut results = lane()?;
-            if let Some(other) = other {
+            for other in others {
                 results.extend(other.join().expect("distillation lane panicked")?);
             }
             Ok(results)
@@ -787,7 +793,7 @@ mod tests {
             for _ in 0..2 {
                 scope.spawn(|| {
                     activity
-                        .idle(&stop, || {
+                        .idle(&stop, || -> Result<()> {
                             entered.send(()).unwrap();
                             release.wait();
                             Ok(())
@@ -800,7 +806,7 @@ mod tests {
             }
             scope.spawn(|| {
                 activity
-                    .idle(&stop, || {
+                    .idle(&stop, || -> Result<()> {
                         entered.send(()).unwrap();
                         Ok(())
                     })
@@ -825,7 +831,7 @@ mod tests {
             let b = activity.enter();
             s.spawn(|| {
                 activity
-                    .idle(&stop, || {
+                    .idle(&stop, || -> Result<()> {
                         tx.send(()).unwrap();
                         Ok(())
                     })
