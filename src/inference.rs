@@ -28,7 +28,7 @@ pub(crate) fn cpu_session(
         .map_err(inference_error)?
         .with_intra_threads(threads)
         .map_err(inference_error)?
-        .with_inter_threads(threads)
+        .with_inter_threads(1)
         .map_err(inference_error)?
         .commit_from_file(model_path)
         .map_err(inference_error)
@@ -38,30 +38,165 @@ pub(crate) fn inference_error(error: impl Display) -> Error {
     Error::Embedding(error.to_string())
 }
 
+#[cfg(feature = "bge")]
 pub(crate) fn apply_encoded(
     store: &SharedStore,
     mutations: &[Mutation],
     embed: impl FnOnce(&[&str]) -> Result<Vec<Vec<f32>>>,
 ) -> Result<u64> {
+    let batch = encode_mutations(mutations, embed)?;
+    batch.commit(store, mutations, mutations.len().max(1))
+}
+
+pub(crate) struct EncodedBatch {
+    values: Vec<Vec<f32>>,
+    positions: Vec<Option<usize>>,
+}
+
+impl EncodedBatch {
+    pub(crate) fn commit(
+        &self,
+        store: &SharedStore,
+        mutations: &[Mutation],
+        chunk: usize,
+    ) -> Result<u64> {
+        let vectors: Vec<_> = self
+            .positions
+            .iter()
+            .map(|p| p.map(|i| self.values[i].as_slice()))
+            .collect();
+        if mutations.is_empty() {
+            return store.apply_with_embeddings(&[], &[]);
+        }
+        let mut revision = 0;
+        for (batch, rows) in mutations.chunks(chunk).zip(vectors.chunks(chunk)) {
+            revision = store.apply_with_embeddings(batch, rows)?;
+        }
+        Ok(revision)
+    }
+}
+
+#[cfg(any(feature = "bge", test))]
+fn encode_mutations(
+    mutations: &[Mutation],
+    embed: impl FnOnce(&[&str]) -> Result<Vec<Vec<f32>>>,
+) -> Result<EncodedBatch> {
+    encode_inputs(
+        mutations.iter().map(|m| match m {
+            Mutation::Put(m) | Mutation::Replace { memory: m, .. } => Some(m.body.as_str().into()),
+            Mutation::Retract { .. } => None,
+        }),
+        embed,
+    )
+}
+
+pub(crate) fn encode_inputs<'a>(
+    inputs: impl Iterator<Item = Option<std::borrow::Cow<'a, str>>>,
+    embed: impl FnOnce(&[&str]) -> Result<Vec<Vec<f32>>>,
+) -> Result<EncodedBatch> {
     let mut by_text = HashMap::new();
-    let mut texts = Vec::new();
-    let positions: Vec<_> = mutations
-        .iter()
-        .map(|mutation| {
-            let memory = match mutation {
-                Mutation::Put(memory) | Mutation::Replace { memory, .. } => memory,
-                Mutation::Retract { .. } => return None,
-            };
-            Some(*by_text.entry(memory.body.as_str()).or_insert_with(|| {
-                texts.push(memory.body.as_str());
-                texts.len() - 1
-            }))
+    let positions = inputs
+        .map(|item| {
+            item.map(|text| {
+                let next = by_text.len();
+                *by_text.entry(text).or_insert(next)
+            })
         })
         .collect();
-    let embeddings = embed(&texts)?;
-    let vectors: Vec<_> = positions
-        .into_iter()
-        .map(|position| position.map(|index| embeddings[index].as_slice()))
-        .collect();
-    store.apply_with_embeddings(mutations, &vectors)
+    let mut texts = vec![""; by_text.len()];
+    for (text, &i) in &by_text {
+        texts[i] = text.as_ref();
+    }
+    let values = embed(&texts)?;
+    if values.len() != texts.len() {
+        return Err(inference_error("incorrect embedding count"));
+    }
+    Ok(EncodedBatch { values, positions })
+}
+
+#[cfg(feature = "qwen")]
+pub(crate) fn ingest_encoded(
+    store: &SharedStore,
+    mutations: &[Mutation],
+    mut encode: impl FnMut(&[Mutation]) -> Result<EncodedBatch>,
+    notify: impl Fn() + Send,
+) -> Result<u64> {
+    if mutations.is_empty() {
+        return store.apply(&[]);
+    }
+    // A 495-turn history is one inference window. Longer imports overlap WAL commits.
+    let window = 512;
+    std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::sync_channel(0);
+        let writer = scope.spawn(move || -> Result<u64> {
+            let mut revision = 0;
+            for (batch, encoded) in receive {
+                let encoded: EncodedBatch = encoded;
+                let committed = encoded.commit(store, batch, 128);
+                notify();
+                revision = committed?;
+            }
+            Ok(revision)
+        });
+        let mut result = Ok(());
+        for batch in mutations.chunks(window) {
+            match encode(batch) {
+                Ok(encoded) => {
+                    if send.send((batch, encoded)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        drop(send);
+        let revision = writer.join().expect("ingest writer panicked")?;
+        result.map(|()| revision)
+    })
+}
+
+#[cfg(all(test, feature = "qwen"))]
+mod tests {
+    use super::*;
+    use crate::{Memory, Options, Store};
+
+    #[test]
+    fn bulk_error_leaves_only_the_durable_prefix_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path(), Options::default())
+            .unwrap()
+            .into_shared();
+        let mut mutations: Vec<_> = (0..600)
+            .map(|i| {
+                Mutation::Put(Memory {
+                    id: i.to_string(),
+                    key: i.to_string(),
+                    source: String::new(),
+                    body: "shared".into(),
+                })
+            })
+            .collect();
+        mutations[133] = mutations[0].clone();
+        let result = ingest_encoded(
+            &store,
+            &mutations,
+            |m| {
+                encode_mutations(m, |rows| {
+                    assert_eq!(rows, &["shared"]);
+                    Ok(vec![vec![1.]])
+                })
+            },
+            || {},
+        );
+        assert!(matches!(result, Err(Error::Conflict(_))));
+        drop(store);
+        let mut store = Store::open(tmp.path(), Options::default()).unwrap();
+        assert_eq!(store.revision(), 1);
+        assert_eq!(store.visible_keys(1).unwrap().count(), 128);
+        assert!(store.get_by_id("127").unwrap().is_some());
+        assert!(store.get_by_id("128").unwrap().is_none());
+    }
 }

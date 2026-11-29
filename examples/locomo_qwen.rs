@@ -23,6 +23,8 @@ enum Request {
     },
     Insert {
         turns: Vec<Turn>,
+        #[serde(default)]
+        bulk: bool,
     },
     Search {
         question: String,
@@ -46,7 +48,7 @@ fn handle(
             *store = Some(QwenStore::open(dir, Options::default(), models.clone())?);
             Ok(json!({"reset": true}))
         }
-        Request::Insert { turns } => {
+        Request::Insert { turns, bulk } => {
             let store = store.as_ref().ok_or("no active store, reset required")?;
             let count = turns.len();
             let mutations: Vec<_> = turns
@@ -60,7 +62,11 @@ fn handle(
                     })
                 })
                 .collect();
-            store.apply(&mutations)?;
+            if bulk {
+                store.ingest(&mutations)?;
+            } else {
+                store.apply(&mutations)?;
+            }
             Ok(json!({"inserted": count}))
         }
         Request::Search {
@@ -84,6 +90,12 @@ fn handle(
                 "variants":profile.variants.len(),
                 "intent":format!("{:?}",profile.intent),
                 "scored_pairs":profile.scored_pairs,
+                "direct_pairs":profile.direct_pairs,
+                "fast_attempted":profile.fast_attempted,
+                "split_fallback":profile.split_fallback,
+                "follow_up_ms":profile.follow_up_time.as_secs_f64()*1000.,
+                "hop2_queries":profile.hop2_queries,"hop2_new_candidates":profile.hop2_new_candidates,"hop2_pairs":profile.hop2_pairs,"hop2_error":profile.hop2_error,
+                "derived_sources":profile.derived_sources,
                 "inventory_skipped_chunks":profile.inventory_skipped_chunks,
                 "inventory_fallback":profile.inventory_fallback,
                 "inventory_skipped_matches":profile.inventory_skipped_matches,

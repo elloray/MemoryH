@@ -35,24 +35,24 @@ def matches(path, digest):
         return hashlib.file_digest(file, "sha256").hexdigest() == digest
 
 
-def prepare_source(stage, preferred):
-    for name, digest in SOURCE_HASHES.items():
+def prepare_source(stage, preferred, model=MODEL, revision=REVISION, hashes=SOURCE_HASHES):
+    for name, digest in hashes.items():
         local = preferred / name if preferred else None
         if local is None or not matches(local, digest):
-            cached = try_to_load_from_cache(MODEL, name, revision=REVISION)
+            cached = try_to_load_from_cache(model, name, revision=revision)
             if isinstance(cached, str) and matches(Path(cached), digest):
                 local = Path(cached)
             else:
                 local = Path(
                     hf_hub_download(
-                        MODEL,
+                        model,
                         name,
-                        revision=REVISION,
+                        revision=revision,
                         force_download=isinstance(cached, str),
                     )
                 )
                 if not matches(local, digest):
-                    raise ValueError(f"{name} does not match {MODEL}@{REVISION}")
+                    raise ValueError(f"{name} does not match {model}@{revision}")
         (stage / name).symlink_to(local.resolve())
 
 

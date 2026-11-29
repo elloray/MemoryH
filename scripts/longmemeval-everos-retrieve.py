@@ -36,6 +36,29 @@ DEFAULT_SETTINGS = {
 }
 
 
+def new_run_settings():
+    settings = DEFAULT_SETTINGS.copy()
+    for key, worker in (
+        ("MEMORYH_ENCODER_MPS_DIR", "qwen-embedding-mps"),
+        ("MEMORYH_YUANBAO_MPS_DIR", "yuanbao-mps-sdpa"),
+    ):
+        override = os.environ.get(key)
+        if override is not None:
+            if override:
+                settings[key] = str(Path(override).expanduser().resolve())
+            continue
+        prepared = ROOT / "target" / worker
+        native = prepared / worker
+        if key == "MEMORYH_ENCODER_MPS_DIR" and all((prepared / name).is_file() for name in (f"{worker}-v2", f"{worker}-v2.pt")):
+            native = prepared / f"{worker}-v2"
+        if native.is_file() and native.with_suffix(".pt").is_file():
+            settings[key] = str(prepared)
+    for key in ("MEMORYH_MAIN_CANDIDATES", "MEMORYH_FAST_LOOKUP", "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS"):
+        if key in os.environ:
+            settings[key] = os.environ[key]
+    return settings
+
+
 def module(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
@@ -75,21 +98,25 @@ def history_turns(unit):
     return turns
 
 
-def start_worker(binary, initial_store, address, settings, log):
+def start_worker(binary, initial_store, address, settings, log, *, recall_limits=(128, 32)):
     env = dict(
         os.environ,
         **settings,
-        MEMORYH_YUANBAO_MPS_DIR=str(ROOT / "target/yuanbao-mps"),
         MEMORYH_SPLITTER_ADDR=address,
         MEMORYH_SCANN_EXACT_THRESHOLD="19999",
         MEMORYH_SCANN_LIB=str(
             ROOT / "target/scann-eval/deps/build/libscann_core.dylib"
         ),
     )
+    for key in ("MEMORYH_ENCODER_MPS_DIR", "MEMORYH_MAIN_CANDIDATES",
+                "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_FAST_LOOKUP", "MEMORYH_DERIVED_VIEWS"):
+        if key not in settings:
+            env.pop(key, None)
+    env["MEMORYH_YUANBAO_MPS_DIR"] = settings.get("MEMORYH_YUANBAO_MPS_DIR", str(ROOT / "target/yuanbao-mps"))
     return subprocess.Popen(
         [
             binary, initial_store, ROOT / "target/memoryh-models",
-            ROOT / "target/ort-cpu/build/Release/libonnxruntime.1.32.0.dylib", "128", "32",
+            ROOT / "target/ort-cpu/build/Release/libonnxruntime.1.32.0.dylib", *map(str, recall_limits),
         ],
         text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env,
     )
@@ -103,7 +130,10 @@ def build_index(proc, directory, number, turns, batch_size):
         raise RuntimeError("native worker failed to switch history")
     for first in range(0, len(turns), batch_size):
         chunk = turns[first : first + batch_size]
-        if request(proc, {"op": "insert", "turns": chunk})["inserted"] != len(chunk):
+        payload = {"op": "insert", "turns": chunk}
+        if batch_size > 128:
+            payload["bulk"] = True
+        if request(proc, payload)["inserted"] != len(chunk):
             raise ValueError("incomplete native ingest")
         status(number, "index", written=first + len(chunk), turns=len(turns))
     return {
@@ -250,7 +280,7 @@ def main(prepare_only):
         temporary = binary.with_suffix(".tmp")
         shutil.copy2(build / "release/examples/locomo_qwen", temporary)
         temporary.replace(binary)
-    settings = prior["native_settings"] if prior else DEFAULT_SETTINGS
+    settings = prior["native_settings"] if prior else new_run_settings()
     manifest = {
         "data_sha256": SHA,
         "data_revision": DATA_REV,
@@ -268,12 +298,19 @@ def main(prepare_only):
         "exact_threshold": 19_999,
         "unit": "one dated speaker turn",
         "reranker": "Yuanbao MPS",
-        "insert_batch": 128,
+        "insert_batch": 1024,
         "splitter_slots": 4,
         "cache_prompt": True,
     }
-    mps = ROOT / "target/yuanbao-mps"
+    mps = Path(settings.get("MEMORYH_YUANBAO_MPS_DIR", ROOT / "target/yuanbao-mps"))
     worker = "yuanbao-mps-v2" if (mps / "yuanbao-mps-v2").is_file() else "yuanbao-mps"
+    # Old frozen executables know only MPS1/2. New executables select SDPA
+    # when present, so installing it later must invalidate their frozen run.
+    knows_sdpa = not prior or prior.get("mps_protocol") == 3
+    if knows_sdpa:
+        manifest["mps_protocol"] = 3
+    if knows_sdpa and (mps / "yuanbao-mps-sdpa").is_file():
+        worker = "yuanbao-mps-sdpa"
     models = ROOT / "target/memoryh-models"
     paths = [
         mps / worker, mps / f"{worker}.pt", models / "qwen/model_int8.onnx",
@@ -282,7 +319,15 @@ def main(prepare_only):
         bench.DEPS / "build/libscann_core.dylib",
         ROOT / "target/ort-cpu/build/Release/libonnxruntime.1.32.0.dylib",
     ]
-    manifest["runtime_sha256"] = {str(p.relative_to(ROOT)): digest(p) for p in paths}
+    if encoder := settings.get("MEMORYH_ENCODER_MPS_DIR"):
+        paths.remove(models / "qwen/model_int8.onnx")
+        encoder_worker = "qwen-embedding-mps"
+        if not prior or prior.get("embedding_protocol") == 2:
+            manifest["embedding_protocol"] = 2
+            if all((Path(encoder) / name).is_file() for name in (f"{encoder_worker}-v2", f"{encoder_worker}-v2.pt")):
+                encoder_worker += "-v2"
+        paths.extend(Path(encoder) / name for name in (encoder_worker, f"{encoder_worker}.pt"))
+    manifest["runtime_sha256"] = {os.path.relpath(p, ROOT): digest(p) for p in paths}
     if prior is not None:
         if prior["runtime_sha256"] != manifest["runtime_sha256"]:
             raise RuntimeError(f"Model or runtime changed for frozen run {OUT}")

@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use crate::format::{FRAME_HEADER_SIZE, SEGMENT_HEADER, frame_header, frame_info};
 use crate::{Error, Result};
 
-#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(
+    Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) struct Location {
     pub(crate) segment: u64,
     pub(crate) offset: u64,
@@ -41,11 +43,7 @@ impl Drop for DirectoryLock {
 }
 
 impl Log {
-    pub(crate) fn open(
-        path: &Path,
-        target_bytes: u64,
-        mut replay: impl FnMut(Location, &[u8]) -> Result<()>,
-    ) -> Result<Self> {
+    pub(crate) fn open(path: &Path, target_bytes: u64, state: &mut crate::Index) -> Result<Self> {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
@@ -75,17 +73,22 @@ impl Log {
         let mut active = None;
         for (index, segment) in segments.iter().copied().enumerate() {
             let last = index + 1 == segments.len();
+            if !last && state.resume_segment(&directory, segment) {
+                continue;
+            }
             let file = OpenOptions::new()
                 .read(true)
                 .write(last)
                 .open(segment_path(&directory, segment))?;
             let (file, length) = replay_segment(file, segment, last, &mut |location, payload| {
-                replay(location, payload).map_err(|err| {
+                state.replay(location, payload).map_err(|err| {
                     at_batch(err, segment, location.offset - FRAME_HEADER_SIZE as u64)
                 })
             })?;
             if last {
                 active = Some((segment, file, length));
+            } else {
+                state.seal(&directory, segment);
             }
         }
         let (segment, active, length) = match active {
@@ -110,6 +113,16 @@ impl Log {
         })
     }
 
+    pub(crate) fn end(&self) -> Location {
+        Location {
+            segment: self.segment,
+            offset: self.length,
+        }
+    }
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     /// Read verified, complete frames under the source store's exclusive handle.
     pub(crate) fn visit_committed(&self, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         for segment in 1..=self.segment {
@@ -119,7 +132,11 @@ impl Log {
         Ok(())
     }
 
-    pub(crate) fn append_frame(&mut self, payload: &[u8]) -> Result<Location> {
+    pub(crate) fn append_frame(
+        &mut self,
+        payload: &[u8],
+        state: &mut crate::Index,
+    ) -> Result<Location> {
         let frame_size = (FRAME_HEADER_SIZE + payload.len()) as u64;
         let next_length = self.length.saturating_add(frame_size);
         if self.length > SEGMENT_HEADER.len() as u64 && next_length > self.target_bytes {
@@ -129,6 +146,7 @@ impl Log {
                 .checked_add(1)
                 .ok_or(Error::SequenceExhausted)?;
             self.active = create_segment(&self.directory, next_segment)?;
+            state.seal(&self.directory, self.segment);
             self.segment = next_segment;
             self.length = SEGMENT_HEADER.len() as u64;
         }
@@ -251,7 +269,7 @@ fn disable_read_cache(_: &File) -> io::Result<()> {
     ))
 }
 
-fn segment_path(directory: &Path, id: u64) -> PathBuf {
+pub(crate) fn segment_path(directory: &Path, id: u64) -> PathBuf {
     directory.join(format!("{id:016x}.mhl"))
 }
 
@@ -303,7 +321,7 @@ fn create_segment(directory: &Path, id: u64) -> Result<File> {
     Ok(OpenOptions::new().append(true).open(path)?)
 }
 
-fn sync_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 

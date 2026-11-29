@@ -13,6 +13,7 @@ use std::{
 pub(super) const CHUNK_BYTES: usize = 896;
 
 const INSTRUCTION: &str = concat!(
+    "bridge_needed 只在需要先查到未具名的人、地点或事件日期才能回答时为 true。并列的独立问题为 false。",
     "你负责记忆检索。",
     "只分析问题，不作答，检索用语保持与原问题同一语言。",
     "intent 选 lookup（普通事实、时间、计算和比较）、recommendation（用户要适合自己情况的建议、选择或方案）、inventory（需要清点、列举不同物件或事件，包括数有几件或几次）。",
@@ -163,11 +164,118 @@ pub enum QueryIntent {
 }
 
 pub(super) struct Plan {
+    pub bridge_needed: bool,
     pub intent: QueryIntent,
     pub variants: Vec<String>,
     pub keywords: Vec<String>,
     pub personal_category: Option<String>,
     pub inventory_probe: Option<String>,
+}
+
+impl Plan {
+    pub(super) fn lookup(query: &str) -> Self {
+        Self {
+            bridge_needed: false,
+            intent: QueryIntent::Lookup,
+            variants: vec![query.to_owned()],
+            keywords: Vec::new(),
+            personal_category: None,
+            inventory_probe: None,
+        }
+    }
+}
+
+/// Only unambiguous, short factual interrogatives bypass the model planner.
+pub(super) fn simple_lookup(query: &str) -> bool {
+    let q = query
+        .trim()
+        .trim_end_matches(['?', '？'])
+        .trim_end()
+        .to_lowercase();
+    if q.is_empty()
+        || q.chars().count() > 140
+        || q.contains([
+            '?', '？', '.', '。', ',', '，', ':', '：', ';', '；', '、', '\n',
+        ])
+    {
+        return false;
+    }
+    let words: Vec<_> = q
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    const COMPLEX: &[&str] = &[
+        "and",
+        "or",
+        "both",
+        "between",
+        "before",
+        "after",
+        "since",
+        "until",
+        "first",
+        "last",
+        "earlier",
+        "later",
+        "most",
+        "least",
+        "more",
+        "less",
+        "many",
+        "much",
+        "often",
+        "all",
+        "each",
+        "every",
+        "list",
+        "total",
+        "count",
+        "times",
+        "compare",
+        "difference",
+        "versus",
+        "recommend",
+        "recommendation",
+        "recommendations",
+        "should",
+        "suggest",
+        "suggestions",
+        "advice",
+        "best",
+        "prefer",
+    ];
+    if words.iter().any(|w| COMPLEX.contains(w))
+        || q.contains("number of ")
+        || q.contains(" as well as ")
+    {
+        return false;
+    }
+    if words
+        .first()
+        .is_some_and(|w| matches!(*w, "what" | "who" | "when" | "where"))
+    {
+        return words.len() <= 20
+            && (matches!(words.first(), Some(&"who" | &"when" | &"where"))
+                || [
+                    "what is ",
+                    "what was ",
+                    "what did ",
+                    "what color ",
+                    "what time ",
+                    "what date ",
+                ]
+                .iter()
+                .any(|p| q.starts_with(p)));
+    }
+    ["是谁", "什么时候", "在哪", "叫什么", "是什么颜色", "几点"]
+        .iter()
+        .any(|s| q.contains(s))
+        && ![
+            "和", "或", "与", "且", "还", "分别", "比较", "比", "多少", "几次", "哪些", "建议",
+            "推荐", "应该", "之前", "之后", "最", "更", "所有", "总共", "一共",
+        ]
+        .iter()
+        .any(|s| q.contains(s))
 }
 
 #[derive(Clone)]
@@ -207,10 +315,11 @@ impl Splitter {
     }
     pub(super) fn plan(&self, query: &str) -> Result<Plan> {
         let schema = json!({"type":"object","properties":{
+            "bridge_needed":{"type":"boolean"},
             "intent":{"type":"string","enum":["lookup","recommendation","inventory"]},
             "subquestions":{"type":"array","items":{"type":"string"},"maxItems":4},
             "keywords":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4}
-        },"required":["intent","subquestions","keywords"],"additionalProperties":false});
+        },"required":["intent","subquestions","keywords","bridge_needed"],"additionalProperties":false});
         if personal_count(query) {
             let target = &query.trim_start()["how many ".len()..];
             let category = super::inventory::counted_category(target);
@@ -219,6 +328,10 @@ impl Splitter {
                 .as_object_mut()
                 .unwrap()
                 .remove("intent");
+            schema["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("bridge_needed");
             schema["required"] = json!(["keywords", "subquestions"]);
             let input = json!({"category":category, "question":query});
             let mut output = self.complete(
@@ -254,6 +367,38 @@ impl Splitter {
         }
         let output = self.complete(INSTRUCTION, query, schema, 512, None)?;
         parse(query, &output)
+    }
+
+    pub(super) fn follow_up(
+        &self,
+        question: &str,
+        evidence: &[String],
+    ) -> Result<Option<super::hop::FollowUp>> {
+        let list =
+            |limit| json!({"type":"array","items":{"type":"string"},"minItems":1,"maxItems":limit});
+        // In particular, disallow a "sufficient" decision accompanied by unanswered queries.
+        let schema = json!({"oneOf":[
+            {"type":"object","properties":{"anchor":{"type":"string","minLength":1},"keywords":list(4),
+              "queries":list(2),"status":{"const":"need_hop2"}},
+             "required":["anchor","keywords","queries","status"],"additionalProperties":false},
+            {"type":"object","properties":{"anchor":{"const":""},"status":{"const":"sufficient"}},
+             "required":["anchor","status"],"additionalProperties":false}
+        ]});
+        let input = json!({"question":question,"original_evidence":evidence});
+        let timeout = Duration::from_secs(8);
+        let instruction = r#"Resolve a serial memory question from quoted evidence. Read the missing attribute separately from the clue that identifies its owner. If a passage identifies the owner but gives no value for that attribute, copy the owner's name as anchor and search for the attribute. Use a session date only for a time question.
+Example question: Which instrument does the teacher who hired Jo play?
+Evidence: Mara hired Jo. Some teachers play music.
+Return: {"anchor":"Mara","keywords":["Mara"],"queries":["Which instrument does Mara play?"],"status":"need_hop2"}
+If another passage says Mara plays the harp, return {"anchor":"","status":"sufficient"}. Use the same empty response when no evidence identifies the referenced person or event. Check the direction of the relationship. Respond in the question's language."#;
+        let reply = self.complete(
+            instruction,
+            &input.to_string(),
+            schema,
+            192,
+            Some((Instant::now() + timeout, timeout)),
+        )?;
+        Ok(super::hop::FollowUp::grounded(&reply, evidence, question))
     }
 
     pub(super) fn extract_group(
@@ -837,6 +982,24 @@ fn parse(query: &str, decoded: &Value) -> Result<Plan> {
             clauses.push(clause);
         }
     }
+    if intent == QueryIntent::Lookup && clauses.len() < 2 {
+        // The planner occasionally collapses two fully written questions into
+        // one lookup. Keep independent question sentences as retrieval views.
+        let mut explicit = Vec::new();
+        for sentence in evidence_sentences(query).filter(|s| s.ends_with(['?', '？'])) {
+            if !sentence.trim_end_matches(['?', '？']).trim().is_empty()
+                && !explicit.contains(&sentence)
+            {
+                explicit.push(sentence);
+                if explicit.len() > 4 {
+                    break;
+                }
+            }
+        }
+        if (2..=4).contains(&explicit.len()) {
+            clauses = explicit;
+        }
+    }
     let mut variants = vec![query.to_owned()];
     if clauses.len() > 1 {
         variants.extend(clauses.into_iter().map(str::to_owned));
@@ -856,6 +1019,8 @@ fn parse(query: &str, decoded: &Value) -> Result<Plan> {
         }
     }
     Ok(Plan {
+        bridge_needed: decoded["bridge_needed"].as_bool().unwrap_or(false)
+            || super::hop::structural_hint(query),
         intent,
         variants,
         keywords,
@@ -867,6 +1032,23 @@ fn parse(query: &str, decoded: &Value) -> Result<Plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compound_lookup_keeps_explicit_questions_when_the_model_returns_no_clauses() {
+        let output = json!({"intent":"lookup","subquestions":[],"keywords":["coat","notebook"]});
+        let query = "Answer separately. What color was my coat? Where is my notebook?";
+        assert_eq!(
+            parse(query, &output).unwrap().variants,
+            [query, "What color was my coat?", "Where is my notebook?"]
+        );
+        let query = "外套是什么颜色？笔记本在哪里？";
+        assert_eq!(
+            parse(query, &output).unwrap().variants,
+            [query, "外套是什么颜色？", "笔记本在哪里？"]
+        );
+        let query = "What color was my coat?";
+        assert_eq!(parse(query, &output).unwrap().variants, [query]);
+    }
+
     #[test]
     fn extracted_fact_requires_an_observed_mention_in_quoted_evidence() {
         let source = "上月买了一盏台灯。\nIt cost 2.50 euros! I visited Dr. Patel.";

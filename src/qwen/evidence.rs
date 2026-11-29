@@ -74,23 +74,7 @@ impl QueryContext {
     }
 }
 
-/// A dated source can span multiple sessions. Only a structured logical turn
-/// key supplies a session and ordinal (also across replacement record IDs).
-pub(super) fn turn(key: &str) -> Option<(&str, u64, usize)> {
-    [":", "_c"].into_iter().find_map(|separator| {
-        let (session, number) = key.rsplit_once(separator)?;
-        if session.is_empty() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let width = if number.starts_with('0') {
-            number.len()
-        } else {
-            0
-        };
-        let prefix = &key[..session.len() + separator.len()];
-        Some((prefix, number.parse().ok()?, width))
-    })
-}
+pub(super) use crate::retrieval::context::turn;
 
 fn offset_keys(key: &str, offsets: &'static [i64]) -> impl Iterator<Item = String> {
     turn(key).into_iter().flat_map(move |(session, n, width)| {
@@ -121,7 +105,34 @@ fn append_adjacent(text: &mut String, body: &str) {
     }
 }
 
-pub(super) fn documents(context: &QueryContext, records: &[Record]) -> Vec<String> {
+// An acknowledgement can borrow a neighbour's answer when both texts are
+// reranked as one passage. Keep the bridge attributable to a substantive turn.
+pub(super) fn acknowledgement(body: &str) -> bool {
+    let text = body
+        .split_once(':')
+        .filter(|(role, _)| {
+            role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("assistant")
+        })
+        .map_or(body, |(_, text)| text)
+        .trim_matches(|c: char| {
+            c.is_whitespace() || c.is_ascii_punctuation() || "。！".contains(c)
+        });
+    text.len() <= 24
+        && [
+            "ok",
+            "okay",
+            "thanks",
+            "thank you",
+            "好的",
+            "嗯",
+            "谢谢",
+            "收到",
+        ]
+        .iter()
+        .any(|s| text.eq_ignore_ascii_case(s))
+}
+
+pub(super) fn documents(context: &QueryContext, records: &[Record], bridge: bool) -> Vec<String> {
     let turns: HashMap<_, _> = records
         .iter()
         .map(|r| (r.memory.key.as_str(), &r.memory.body))
@@ -130,7 +141,8 @@ pub(super) fn documents(context: &QueryContext, records: &[Record]) -> Vec<Strin
         .iter()
         .map(|record| {
             let mut text = context.document(record);
-            if record.memory.body.len() <= 512 {
+            if record.memory.body.len() <= 512 && !(bridge && acknowledgement(&record.memory.body))
+            {
                 for key in neighbor_keys(&record.memory.key) {
                     if let Some(body) = turns.get(key.as_str()) {
                         append_adjacent(&mut text, body);
@@ -143,7 +155,7 @@ pub(super) fn documents(context: &QueryContext, records: &[Record]) -> Vec<Strin
 }
 
 /// Defer repeated wording and dense runs within a bounded relevance window.
-pub(super) fn diversify(order: &mut [usize], records: &[Record], direct: &[f32], k: usize) {
+pub(super) fn diversify(order: &mut [usize], records: &[Record], relevance: &[f32], k: usize) {
     let sessions: Vec<_> = records
         .iter()
         .map(|r| turn(&r.memory.key).map(|(prefix, _, _)| prefix))
@@ -153,8 +165,8 @@ pub(super) fn diversify(order: &mut [usize], records: &[Record], direct: &[f32],
     }
     // Stable on both sides, including ties and previously reserved aspects.
     // An unrelated session may not borrow a slot from a nonnegative turn.
-    order.sort_by_key(|&i| direct[i] < 0.);
-    let positive = order.partition_point(|&i| direct[i] >= 0.);
+    order.sort_by_key(|&i| relevance[i] < 0.);
+    let positive = order.partition_point(|&i| relevance[i] >= 0.);
     let order = &mut order[..positive];
     let mut counts = HashMap::new();
     let mut seen = HashSet::new();
@@ -191,9 +203,21 @@ pub(super) fn diversify(order: &mut [usize], records: &[Record], direct: &[f32],
 
 /// Reserve the strongest evidence for each independently scored aspect. The whole-query
 /// winner leads, then remaining slots follow the direct relevance ranking.
-pub(super) fn evidence_order(whole: &[f32], aspects: &[Vec<f32>]) -> Vec<usize> {
-    let mut direct: Vec<_> = (0..whole.len()).collect();
-    direct.sort_by(|&a, &b| whole[b].total_cmp(&whole[a]));
+pub(super) fn evidence_order(
+    whole: &[f32],
+    aspects: &[Vec<f32>],
+    mut direct: Vec<usize>,
+) -> Vec<usize> {
+    // A stable sort leaves the unscored tail in reciprocal-rank fusion order.
+    direct.sort_by(|&a, &b| {
+        whole[b].total_cmp(&whole[a]).then_with(|| {
+            if whole[a].is_finite() {
+                a.cmp(&b)
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+    });
     let Some(&first) = direct.first() else {
         return direct;
     };
@@ -222,7 +246,7 @@ pub(super) fn retain_channel_winners(
     order: &mut [usize],
     ids: &[String],
     lane: &super::VariantRecall,
-    direct: &[f32],
+    relevance: &[f32],
     k: usize,
 ) {
     let end = k.min(order.len());
@@ -236,7 +260,8 @@ pub(super) fn retain_channel_winners(
             && other.iter().take(32).any(|h| h.id == hit.id)
         {
             let index = ids
-                .binary_search(&hit.id)
+                .iter()
+                .position(|id| id == &hit.id)
                 .expect("whole question candidate");
             if !winners.contains(&index) {
                 winners.push(index);
@@ -246,10 +271,9 @@ pub(super) fn retain_channel_winners(
     winners.truncate(slots);
     for &index in &winners {
         if let Some(offset) = order[end..].iter().position(|&i| i == index) {
-            let Some(at) = order[..end]
-                .iter()
-                .rposition(|i| !winners.contains(i) && (direct[index] >= 0. || direct[*i] < 0.))
-            else {
+            let Some(at) = order[..end].iter().rposition(|i| {
+                !winners.contains(i) && (relevance[index] >= 0. || relevance[*i] < 0.)
+            }) else {
                 continue;
             };
             order[end..=end + offset].rotate_right(1);
@@ -402,7 +426,7 @@ mod tests {
         let ending = "Do you have any favorite features or tips for using the Cartwheel app?";
         records[0].memory.body = format!("{opening}{}{ending}", "中".repeat(200));
         let before = records[1].memory.body.clone();
-        let docs = documents(&QueryContext::default(), &records);
+        let docs = documents(&QueryContext::default(), &records, false);
         assert!(docs[1].contains(&opening));
         assert!(docs[1].ends_with(ending));
         assert!(!docs[1].contains(&"中".repeat(96)));
@@ -471,7 +495,7 @@ mod tests {
                 supersedes: None,
             })
             .collect();
-        let docs = documents(&QueryContext::default(), &records);
+        let docs = documents(&QueryContext::default(), &records, false);
         assert!(docs[1].contains("a retriever"));
         assert!(!docs[4].contains("Adjacent turn"));
         assert_eq!(records[1].memory.body, "the dog is called Max");
@@ -519,6 +543,7 @@ mod tests {
                 vec![1., 1., 1., 1., 1., 1., 10.],
                 vec![0., 1., 1., 1., 1., 9., 1.],
             ],
+            (0..direct.len()).collect(),
         );
         assert_eq!(&order[..3], &[0, 6, 5]);
         let facts =

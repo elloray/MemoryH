@@ -1,6 +1,10 @@
+pub(crate) mod context;
+#[cfg(test)]
+mod context_tests;
 mod rows;
 #[cfg(feature = "qwen")]
 pub(crate) mod scann;
+pub(crate) mod sealed;
 #[cfg(all(test, feature = "qwen"))]
 use scann::ScannVectors;
 #[cfg(feature = "qwen")]
@@ -80,6 +84,7 @@ pub struct SearchResult {
 
 #[derive(Clone, Default)]
 pub(crate) struct RetrievalIndex {
+    pub(crate) context: context::ContextIndex,
     documents: im::OrdMap<String, Arc<Document>>,
     vector_generation: u64,
     vectors: rows::VectorRows,
@@ -122,18 +127,24 @@ pub(crate) struct RecallPool {
 
 #[derive(Clone)]
 struct PostingList {
+    frozen: Option<Arc<sealed::PostingRun>>,
+    live: usize,
     term: Arc<str>,
     hits: im::Vector<Posting>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
 struct Posting {
     doc: u64,
     frequency: u32,
     length: u32,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Document {
+    anchors: Vec<String>,
+    user: bool,
     number: u64,
     key: String,
     terms: Vec<u64>,
@@ -143,7 +154,7 @@ struct Document {
 
 impl RetrievalIndex {
     pub(crate) fn insert(&mut self, id: &str, key: &str, body: &str, embedding: Option<Vec<f32>>) {
-        let mut terms = HashMap::new();
+        let mut terms = BTreeMap::new();
         let mut len = 0;
         let normalized = normalized_text(body);
         for term in tokenize(&normalized) {
@@ -152,11 +163,17 @@ impl RetrievalIndex {
         }
         let number = self.next_doc;
         self.next_doc += 1;
-        #[cfg(feature = "qwen")]
-        if body
+        let anchors = if context::turn(key).is_some() {
+            context::entities(body)
+        } else {
+            Vec::new()
+        };
+        self.context.set(key, Some((number, anchors.clone())));
+        let user = body
             .split_once(':')
-            .is_some_and(|(role, _)| role.trim().eq_ignore_ascii_case("user"))
-        {
+            .is_some_and(|(role, _)| role.trim().eq_ignore_ascii_case("user"));
+        #[cfg(feature = "qwen")]
+        if user {
             self.user_turns.insert(number);
         }
         self.names.insert(number, id.to_owned());
@@ -173,6 +190,8 @@ impl RetrievalIndex {
                         term_id,
                         PostingList {
                             term,
+                            frozen: None,
+                            live: 0,
                             hits: Default::default(),
                         },
                     );
@@ -180,15 +199,13 @@ impl RetrievalIndex {
                 }
             };
             // A single log frame is limited to 64 MiB, bounding term counts and length.
-            self.postings
-                .get_mut(&term_id)
-                .unwrap()
-                .hits
-                .push_back(Posting {
-                    doc: number,
-                    frequency,
-                    length: len as u32,
-                });
+            let list = self.postings.get_mut(&term_id).unwrap();
+            list.live += 1;
+            list.hits.push_back(Posting {
+                doc: number,
+                frequency,
+                length: len as u32,
+            });
             term_ids.push(term_id);
         }
         self.total_terms += len;
@@ -204,6 +221,8 @@ impl RetrievalIndex {
         self.documents.insert(
             id.to_owned(),
             Arc::new(Document {
+                anchors,
+                user,
                 number,
                 key: key.into(),
                 terms: term_ids,
@@ -216,6 +235,7 @@ impl RetrievalIndex {
 
     pub(crate) fn remove(&mut self, id: &str) {
         if let Some(document) = self.documents.remove(id) {
+            self.context.set(&document.key, None);
             #[cfg(feature = "qwen")]
             self.user_turns.remove(&document.number);
             if let Some(row) = document.vector {
@@ -228,12 +248,11 @@ impl RetrievalIndex {
             self.names.remove(&document.number);
             for term in &document.terms {
                 let list = self.postings.get_mut(term).expect("indexed document term");
-                let at = list
-                    .hits
-                    .binary_search_by_key(&document.number, |p| p.doc)
-                    .expect("document in posting list");
-                list.hits.remove(at);
-                if list.hits.is_empty() {
+                if let Ok(at) = list.hits.binary_search_by_key(&document.number, |p| p.doc) {
+                    list.hits.remove(at);
+                }
+                list.live -= 1;
+                if list.live == 0 {
                     let empty = self.postings.remove(term).unwrap();
                     self.lexicon.remove(&empty.term);
                 }
@@ -279,17 +298,41 @@ impl RetrievalIndex {
         let mut terms = HashSet::new();
         let normalized = normalized_text(text);
         for term in tokenize(&normalized) {
-            let Some(&term) = self.lexicon.get(term) else {
-                continue;
-            };
             if !terms.insert(term) {
                 continue;
             }
-            let postings = &self.postings[&term].hits;
-            let matched = postings.len() as f64;
+            let term_id = self.lexicon.get(term);
+            let postings = term_id.map(|id| &self.postings[id]);
+            let inherited = || {
+                self.context
+                    .postings
+                    .get(term)
+                    .into_iter()
+                    .flatten()
+                    .filter(|number| {
+                        !term_id.is_some_and(|id| {
+                            self.documents[&self.names[number]].terms.contains(id)
+                        })
+                    })
+            };
+            let matched = (postings.map_or(0, |p| p.live) + inherited().count()) as f64;
             let idf = ((count - matched + 0.5) / (matched + 0.5)).ln();
             let idf = if idf > 0.0 { idf } else { 1e-6 };
-            for posting in postings {
+            for &number in inherited() {
+                if include(number) {
+                    let len = self.documents[&self.names[&number]].len as f64;
+                    *scores.entry(number).or_insert(0.0) +=
+                        0.25 * idf * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * len / average_len));
+                }
+            }
+            let Some(postings) = postings else { continue };
+            let retired = postings.live
+                < postings.hits.len() + postings.frozen.as_ref().map_or(0, |run| run.total);
+            let frozen =
+                std::iter::successors(postings.frozen.as_deref(), |run| run.previous.as_deref())
+                    .flat_map(|run| run.hits.as_slice())
+                    .filter(|hit| !retired || self.names.contains_key(&hit.doc));
+            for posting in postings.hits.iter().chain(frozen) {
                 if !include(posting.doc) {
                     continue;
                 }
@@ -552,9 +595,10 @@ pub(crate) fn normalized_text(text: &str) -> std::borrow::Cow<'_, str> {
         .into()
 }
 
+static SEGMENTER: LazyLock<Jieba> = LazyLock::new(Jieba::new);
+
 /// Borrow words from the one normalized buffer; ASCII serial numbers stay intact.
 pub(crate) fn tokenize(normalized: &str) -> Vec<&str> {
-    static SEGMENTER: LazyLock<Jieba> = LazyLock::new(Jieba::new);
     let mut terms = Vec::new();
     for word in normalized
         .split(|c: char| !c.is_alphanumeric())

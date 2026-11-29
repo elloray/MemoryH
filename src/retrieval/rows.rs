@@ -12,18 +12,104 @@ pub(super) struct VectorRows {
 #[derive(Clone, Default)]
 struct Block {
     ids: Vec<Option<String>>,
-    values: Vec<f32>,
+    values: Values,
     live: usize,
 }
 
+#[derive(Clone)]
+enum Values {
+    Active(Vec<f32>),
+    Sealed(crate::checkpoint::Mapped<f32>),
+}
+
+impl Default for Values {
+    fn default() -> Self {
+        Self::Active(Vec::new())
+    }
+}
+
+impl std::ops::Deref for Values {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        match self {
+            Self::Active(v) => v,
+            Self::Sealed(v) => v.as_slice(),
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct DiskBlock {
+    key: u64,
+    ids: Vec<Option<String>>,
+    values: crate::checkpoint::Span,
+}
+
 impl VectorRows {
+    pub(super) fn save(
+        &self,
+        since: u64,
+        writer: &mut crate::checkpoint::Writer,
+    ) -> crate::Result<Vec<DiskBlock>> {
+        self.blocks
+            .range(since / ROWS as u64..)
+            .map(|(&key, block)| {
+                Ok(DiskBlock {
+                    key,
+                    ids: block.ids.clone(),
+                    values: writer.array(&block.values[..])?,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn mapped(
+        blocks: Vec<DiskBlock>,
+        file: &crate::checkpoint::Mapping,
+        dim: Option<usize>,
+    ) -> crate::Result<Self> {
+        let mut rows = Self::default();
+        for block in blocks {
+            let values = file.array::<f32>(block.values)?;
+            if block.ids.len() > ROWS
+                || block.ids.len().checked_mul(dim.unwrap_or(0)) != Some(values.as_slice().len())
+            {
+                return Err(crate::Error::Corrupt(
+                    "invalid checkpoint vector block".into(),
+                ));
+            }
+            let live = block.ids.iter().flatten().count();
+            rows.blocks.insert(
+                block.key,
+                Arc::new(Block {
+                    ids: block.ids,
+                    values: Values::Sealed(values),
+                    live,
+                }),
+            );
+        }
+        Ok(rows)
+    }
+
+    pub(super) fn overlay(&mut self, rows: Self) {
+        for (key, block) in rows.blocks {
+            self.blocks.insert(key, block);
+        }
+    }
+
     pub fn insert(&mut self, generation: u64, id: &str, vector: &[f32]) {
         let (key, row) = slot(generation);
         let block = Arc::make_mut(self.blocks.entry(key).or_default());
         block.ids.resize(row + 1, None);
         block.ids[row] = Some(id.to_owned());
-        block.values.resize(row * vector.len(), 0.);
-        block.values.extend_from_slice(vector);
+        if let Values::Sealed(v) = &block.values {
+            block.values = Values::Active(v.as_slice().to_vec());
+        }
+        let Values::Active(values) = &mut block.values else {
+            unreachable!()
+        };
+        values.resize(row * vector.len(), 0.);
+        values.extend_from_slice(vector);
         block.live += 1;
     }
 

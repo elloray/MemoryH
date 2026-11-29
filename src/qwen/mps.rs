@@ -1,4 +1,4 @@
-//! Persistent native Metal worker. Rust owns all tokenization and ranking.
+//! Framed transport for the native Metal embedding and reranking workers.
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -8,6 +8,7 @@ use crate::inference::inference_error;
 
 pub(super) struct Mps {
     dir: PathBuf,
+    embedding: bool,
     worker: Option<Worker>,
 }
 
@@ -16,16 +17,26 @@ pub(super) struct Worker {
     input: ChildStdin,
     output: ChildStdout,
     legacy_prefix: Option<Vec<u32>>,
+    pub(super) grouped: bool,
 }
 
 impl Mps {
     pub(super) fn open(dir: &Path) -> Result<Self> {
+        Self::open_model(dir, false)
+    }
+
+    pub(super) fn open_model(dir: &Path, embedding: bool) -> Result<Self> {
         let dir = dir.canonicalize()?;
-        let worker = Worker::open(&dir)?;
+        let worker = Worker::open(&dir, embedding)?;
         Ok(Self {
             dir,
+            embedding,
             worker: Some(worker),
         })
+    }
+
+    pub(super) fn grouped(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| w.grouped)
     }
 
     pub(super) fn default_batch_size(&self) -> usize {
@@ -40,17 +51,17 @@ impl Mps {
     // logit invalidates its framing; a later question must start at a handshake.
     pub(super) fn run(&mut self, score: impl FnOnce(&mut Worker) -> Result<()>) -> Result<()> {
         if self.worker.is_none() {
-            self.worker = Some(Worker::open(&self.dir)?);
+            self.worker = Some(Worker::open(&self.dir, self.embedding)?);
         }
         if let Err(error) = score(self.worker.as_mut().unwrap()) {
             drop(self.worker.take());
-            return match Worker::open(&self.dir) {
+            return match Worker::open(&self.dir, self.embedding) {
                 Ok(replacement) => {
                     self.worker = Some(replacement);
                     Err(error)
                 }
                 Err(restart) => Err(inference_error(format!(
-                    "Yuanbao MPS scoring failed ({error}); restarting worker failed ({restart})"
+                    "Metal inference failed ({error}), restarting worker failed ({restart})"
                 ))),
             };
         }
@@ -59,8 +70,17 @@ impl Mps {
 }
 
 impl Worker {
-    fn open(dir: &Path) -> Result<Self> {
-        let name = if dir.join("yuanbao-mps-v2").try_exists()? {
+    fn open(dir: &Path, embedding: bool) -> Result<Self> {
+        let name = if embedding
+            && dir.join("qwen-embedding-mps-v2").is_file()
+            && dir.join("qwen-embedding-mps-v2.pt").is_file()
+        {
+            "qwen-embedding-mps-v2"
+        } else if embedding {
+            "qwen-embedding-mps"
+        } else if dir.join("yuanbao-mps-sdpa").try_exists()? {
+            "yuanbao-mps-sdpa"
+        } else if dir.join("yuanbao-mps-v2").try_exists()? {
             "yuanbao-mps-v2"
         } else {
             "yuanbao-mps"
@@ -76,11 +96,19 @@ impl Worker {
             output: child.stdout.take().unwrap(),
             child,
             legacy_prefix: None,
+            grouped: false,
         };
         let mut hello = [0; 4];
         worker.output.read_exact(&mut hello)?;
-        if &hello == b"MPS1" {
+        if embedding {
+            worker.grouped = &hello == b"EMB2";
+            if !worker.grouped && &hello != b"EMB1" {
+                return Err(inference_error("invalid Qwen embedding handshake"));
+            }
+        } else if &hello == b"MPS1" {
             worker.legacy_prefix = Some(Vec::new());
+        } else if &hello == b"MPS3" {
+            worker.grouped = true;
         } else if &hello != b"MPS2" {
             return Err(inference_error("invalid Yuanbao MPS handshake"));
         }
@@ -137,7 +165,19 @@ impl Worker {
     }
 
     pub(super) fn receive(&mut self, rows: usize) -> Result<Vec<f32>> {
-        let mut bytes = vec![0; rows * 8];
+        self.receive_group(rows * 2)
+    }
+
+    pub(super) fn receive_group(&mut self, count: usize) -> Result<Vec<f32>> {
+        if self.grouped {
+            self.input.write_all(&[0; 8])?;
+            self.input.flush()?;
+        }
+        self.receive_values(count)
+    }
+
+    pub(super) fn receive_values(&mut self, count: usize) -> Result<Vec<f32>> {
+        let mut bytes = vec![0; count * 4];
         self.output.read_exact(&mut bytes)?;
         Ok(bytes
             .chunks_exact(4)
@@ -194,7 +234,7 @@ exec cat >/dev/null
             let result = mps.run(|worker| {
                 worker.send(&[vec![1]])?;
                 worker.send(&[vec![2]])?;
-                super::super::scatter(&mut [0.], &[0], &worker.receive(1)?)
+                crate::qwen::yuanbao::scatter(&mut [0.], &[0], &worker.receive(1)?)
             });
             assert!(result.is_err());
             if interrupt_restart {

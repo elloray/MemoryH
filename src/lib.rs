@@ -4,11 +4,16 @@
 #[cfg(feature = "bge")]
 pub mod bge;
 mod cache;
+mod checkpoint;
 mod format;
 mod group;
 #[cfg(any(feature = "bge", feature = "qwen"))]
 mod inference;
+mod journal;
+#[cfg(test)]
+mod journal_tests;
 mod log;
+pub use journal::RevisionCursor;
 #[cfg(feature = "qwen")]
 pub mod qwen;
 pub use group::SharedStore;
@@ -142,16 +147,11 @@ impl Store {
                 )
             })?;
         let blocks = BlockCache::new(block_cache_bytes)?;
-        let mut index = Index::default();
-        let log = Log::open(path.as_ref(), options.segment_bytes, |location, payload| {
-            let (revision, entries) = decode_batch(payload)?;
-            if revision != index.next_revision()? {
-                return Err(Error::Corrupt("nonconsecutive revision".into()));
-            }
-            index.validate(&entries)?;
-            index.install(revision, location, payload, entries);
-            Ok(())
-        })?;
+        let mut index = Index {
+            delta: cfg!(all(unix, target_endian = "little")).then(checkpoint::Delta::default),
+            ..Default::default()
+        };
+        let log = Log::open(path.as_ref(), options.segment_bytes, &mut index)?;
         Ok(Self {
             reader: Arc::new(Mutex::new(RecordReader {
                 log: log.reader(),
@@ -206,12 +206,15 @@ impl Store {
         let (_, entries) = decode_batch(payload)?;
         self.index.validate(&entries)?;
 
-        let appended = self.log.append_frame(payload).and_then(|location| {
-            if sync_now {
-                self.log.sync_pending()?;
-            }
-            Ok(location)
-        });
+        let appended = self
+            .log
+            .append_frame(payload, &mut self.index)
+            .and_then(|location| {
+                if sync_now {
+                    self.log.sync_pending()?;
+                }
+                Ok(location)
+            });
         let location = match appended {
             Ok(location) => location,
             Err(error) => {
@@ -327,39 +330,20 @@ impl Store {
     ) -> Result<()> {
         self.ensure_available()?;
         self.log.visit_committed(|payload| {
-            let (revision, entries) = decode_batch(payload)?;
-            let batch: Vec<_> = entries
-                .into_iter()
-                .map(|entry| match entry.operation {
-                    Operation::Write {
-                        id,
-                        key,
-                        body,
-                        source,
-                        supersedes,
-                    } => {
-                        let memory = Memory {
-                            id: id.into(),
-                            key: key.into(),
-                            source: source.into(),
-                            body: body.into(),
-                        };
-                        match supersedes {
-                            Some(id) => Mutation::Replace {
-                                expected_id: id.into(),
-                                memory,
-                            },
-                            None => Mutation::Put(memory),
-                        }
-                    }
-                    Operation::Retract { key, expected_id } => Mutation::Retract {
-                        key: key.into(),
-                        expected_id: expected_id.into(),
-                    },
-                })
-                .collect();
+            let (revision, batch) = owned_mutations(payload)?;
             visit(revision, &batch)
         })
+    }
+
+    /// Visit new durable transactions after this same store's cursor.
+    /// Persist the cursor to resume. It advances only after the callback succeeds.
+    pub fn visit_mutations_since(
+        &self,
+        cursor: &mut RevisionCursor,
+        visit: impl FnMut(u64, &[Mutation]) -> Result<()>,
+    ) -> Result<()> {
+        self.ensure_available()?;
+        cursor.visit(self.log.directory(), self.log.end(), visit)
     }
 
     /// Enumerate visible keys and their record IDs for a retrieval index.
@@ -398,7 +382,7 @@ impl Store {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct RecordLocation {
     location: Location,
     len: usize,
@@ -408,6 +392,8 @@ struct RecordLocation {
 
 #[derive(Default)]
 struct Index {
+    delta: Option<checkpoint::Delta>,
+    history_hash: u32,
     revision: u64,
     versions: BTreeMap<String, Vec<Version>>,
     heads: im::HashMap<String, String>,
@@ -416,6 +402,16 @@ struct Index {
 }
 
 impl Index {
+    fn replay(&mut self, location: Location, payload: &[u8]) -> Result<()> {
+        let (revision, entries) = decode_batch(payload)?;
+        if revision != self.next_revision()? {
+            return Err(Error::Corrupt("nonconsecutive revision".into()));
+        }
+        self.validate(&entries)?;
+        self.install(revision, location, payload, entries);
+        Ok(())
+    }
+
     fn next_revision(&self) -> Result<u64> {
         self.revision.checked_add(1).ok_or(Error::SequenceExhausted)
     }
@@ -527,13 +523,59 @@ impl Index {
                     self.heads.remove(key);
                 }
             }
+            if let Some(delta) = &mut self.delta {
+                delta.edits.push(checkpoint::Edit {
+                    key: key.into(),
+                    record: id.as_ref().map(|id| self.by_id[id]),
+                    id: id.clone(),
+                    revision,
+                });
+            }
             self.versions
                 .entry(key.to_owned())
                 .or_default()
                 .push(Version { revision, id });
         }
+        let mut history = crc32fast::Hasher::new_with_initial(self.history_hash);
+        history.update(payload);
+        self.history_hash = history.finalize();
         self.revision = revision;
     }
+}
+
+fn owned_mutations(payload: &[u8]) -> Result<(u64, Vec<Mutation>)> {
+    let (revision, entries) = decode_batch(payload)?;
+    let batch: Vec<_> = entries
+        .into_iter()
+        .map(|entry| match entry.operation {
+            Operation::Write {
+                id,
+                key,
+                body,
+                source,
+                supersedes,
+            } => {
+                let memory = Memory {
+                    id: id.into(),
+                    key: key.into(),
+                    source: source.into(),
+                    body: body.into(),
+                };
+                match supersedes {
+                    Some(id) => Mutation::Replace {
+                        expected_id: id.into(),
+                        memory,
+                    },
+                    None => Mutation::Put(memory),
+                }
+            }
+            Operation::Retract { key, expected_id } => Mutation::Retract {
+                key: key.into(),
+                expected_id: expected_id.into(),
+            },
+        })
+        .collect();
+    Ok((revision, batch))
 }
 
 fn embedding_values(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
