@@ -62,23 +62,23 @@ pub(super) struct Draft {
 
 pub(super) struct Line<'a> {
     pub record: &'a Record,
-    pub turn: usize,
     pub text: &'a str,
+    pub tail: Option<&'a str>,
 }
 
-/// All numbered excerpts are slices of immutable originals. A long turn gets
-/// separate line IDs for its opening and closing, so a citation never spans a cut.
-pub(super) fn lines(rows: &[Record]) -> Vec<Line<'_>> {
-    let budget = 4000 / rows.len().max(1);
+/// One numbered row per original. Opening and closing slices remain separate
+/// so the model cannot quote across the omitted middle.
+pub(super) fn lines(rows: &[Record], total_rows: usize) -> Vec<Line<'_>> {
+    let budget = 4000 / total_rows.max(1);
     let mut lines = Vec::new();
-    for (turn, record) in rows.iter().enumerate() {
+    for record in rows {
         let body = record.memory.body.as_str();
         if body.len() <= budget {
             if !body.trim().is_empty() {
                 lines.push(Line {
                     record,
-                    turn,
                     text: body,
+                    tail: None,
                 });
             }
             continue;
@@ -91,16 +91,19 @@ pub(super) fn lines(rows: &[Record]) -> Vec<Line<'_>> {
         while !body.is_char_boundary(tail) {
             tail += 1;
         }
-        for text in [&body[..head], &body[tail..]] {
-            if !text.trim().is_empty() {
-                lines.push(Line { record, turn, text });
-            }
+        let (text, tail) = (&body[..head], &body[tail..]);
+        if !text.trim().is_empty() || !tail.trim().is_empty() {
+            lines.push(Line {
+                record,
+                text,
+                tail: Some(tail),
+            });
         }
     }
     lines
 }
 
-fn day(s: &str) -> bool {
+pub(super) fn day(s: &str) -> bool {
     s.len() == 10 && session_date(s).is_some_and(|d| d.to_string() == s)
 }
 
@@ -152,8 +155,13 @@ impl DistilledMeta {
 }
 
 impl Draft {
-    /// Decode a compact wire entry, then let ground() validate its citations and dates.
-    pub(super) fn from_tuple(value: &serde_json::Value) -> Option<Self> {
+    /// A fixed-position wire tuple. Translate its request-wide citations to this
+    /// window's own line numbers before allowing normal provenance validation.
+    pub(super) fn from_tuple(
+        value: &serde_json::Value,
+        offset: usize,
+        count: usize,
+    ) -> Option<Self> {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Dates {
@@ -173,12 +181,16 @@ impl Draft {
             Some(Dates::Event(day)) => (day, String::new(), String::new(), String::new()),
             Some(Dates::Limited(window)) => window,
         };
+        let sources = refs
+            .into_iter()
+            .map(|id| id.checked_sub(offset).filter(|id| (1..=count).contains(id)))
+            .collect::<Option<_>>()?;
         Some(Self {
             kind,
             domain,
             body,
             topics,
-            sources: refs,
+            sources,
             event_date,
             valid_from,
             valid_until,
@@ -208,6 +220,7 @@ impl Draft {
             let excerpt = lines.get(line.checked_sub(1)?)?;
             let m = &excerpt.record.memory;
             cited.push(excerpt.text);
+            cited.extend(excerpt.tail);
             if !sources.iter().any(|(_, id)| id == &m.id) {
                 sources.push((m.key.clone(), m.id.clone()));
                 source_days.push(session_date(&m.source).map(|d| d.to_julian_day()));
@@ -264,16 +277,19 @@ impl Draft {
 
 #[derive(Clone)]
 struct Summary {
+    row_bound: Option<usize>,
     record: Record,
     meta: DistilledMeta,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Snapshot {
+    tokenizer: Option<super::yuanbao::CardTokenizer>,
     pub through_revision: u64,
     index: Arc<RetrievalIndex>,
     base: Arc<ScannBase>,
     entries: im::HashMap<String, Arc<Summary>>,
+    by_source: im::HashMap<String, im::OrdSet<String>>,
     calendar: Calendar,
     by_domain: im::HashMap<FacetDomain, im::OrdSet<String>>,
     by_topic: im::HashMap<String, im::OrdSet<String>>,
@@ -348,12 +364,21 @@ struct SideRecall {
 }
 
 impl Snapshot {
-    fn insert(&mut self, summary: Summary) {
+    fn insert(&mut self, mut summary: Summary) {
+        if let Some(tok) = &self.tokenizer {
+            summary.row_bound = tok.row_bound(&summary.record.memory.body);
+        }
         let id = summary.record.memory.id.clone();
         if summary.meta.kind == DistilledKind::Foresight
             && let Some((start, until)) = &summary.meta.valid_window
         {
             self.calendar.update(&id, start, until, true);
+        }
+        for (_, source) in &summary.meta.source_ids {
+            self.by_source
+                .entry(source.clone())
+                .or_default()
+                .insert(id.clone());
         }
         self.index_facets(&summary, true);
         self.entries.insert(id, Arc::new(summary));
@@ -365,6 +390,14 @@ impl Snapshot {
                 && let Some((start, until)) = &s.meta.valid_window
             {
                 self.calendar.update(id, start, until, false);
+            }
+            for (_, source) in &s.meta.source_ids {
+                if let Some(ids) = self.by_source.get_mut(source) {
+                    ids.remove(id);
+                    if ids.is_empty() {
+                        self.by_source.remove(source);
+                    }
+                }
             }
             self.index_facets(&s, false);
         }
@@ -541,6 +574,47 @@ pub(super) struct AsOf<'a> {
 }
 
 impl ReadSnapshot<'_> {
+    pub(super) fn inventory_items(
+        &self,
+        question: &str,
+        records: &[Record],
+        indices: &[usize],
+    ) -> std::collections::BTreeMap<usize, super::splitter::InventoryFact> {
+        let mut facts = std::collections::BTreeMap::new();
+        let date = self.context.question_date.map(|d| d.to_string());
+        for &i in indices {
+            let r = &records[i];
+            if self.heads.get(&r.memory.key) != Some(&r.memory.id) || !self.context.visible(r) {
+                continue;
+            }
+            for id in self.side.by_source.get(&r.memory.id).into_iter().flatten() {
+                let s = &self.side.entries[id];
+                if s.meta.source_ids.len() != 1
+                    || s.meta.through_revision > self.revision
+                    || s.meta.source_ids[0].0 != r.memory.key
+                    || !s.meta.valid_on(date.as_deref())
+                {
+                    continue;
+                }
+                if let Some(topic) =
+                    super::inventory::owned_topic(question, &r.memory.body, &s.meta.topics)
+                {
+                    facts.insert(
+                        i,
+                        super::splitter::InventoryFact::new(
+                            topic,
+                            &r.memory.body,
+                            &self.context.header(r),
+                            None,
+                        ),
+                    );
+                    break;
+                }
+            }
+        }
+        facts
+    }
+
     pub(super) fn as_of(&self) -> AsOf<'_> {
         AsOf {
             raw: self.raw,

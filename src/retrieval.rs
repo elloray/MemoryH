@@ -1,6 +1,8 @@
+mod block_max;
 pub(crate) mod context;
 #[cfg(test)]
 mod context_tests;
+mod numbers;
 mod rows;
 #[cfg(feature = "qwen")]
 pub(crate) mod scann;
@@ -95,7 +97,7 @@ pub(crate) struct RetrievalIndex {
     user_turns: im::HashSet<u64>,
     lexicon: im::HashMap<Arc<str>, u64>,
     postings: im::HashMap<u64, PostingList>,
-    names: im::HashMap<u64, String>,
+    names: numbers::DocNames,
     next_doc: u64,
     next_term: u64,
     total_terms: usize,
@@ -152,23 +154,61 @@ struct Document {
     vector: Option<u64>,
 }
 
-impl RetrievalIndex {
-    pub(crate) fn insert(&mut self, id: &str, key: &str, body: &str, embedding: Option<Vec<f32>>) {
+pub(crate) struct PreparedText {
+    terms: Vec<(String, u32)>,
+    pub(crate) anchors: Vec<String>,
+    len: usize,
+}
+impl PreparedText {
+    pub(crate) fn new(key: &str, body: &str) -> Self {
+        let normalized = normalized_text(body);
         let mut terms = BTreeMap::new();
         let mut len = 0;
-        let normalized = normalized_text(body);
         for term in tokenize(&normalized) {
-            *terms.entry(term).or_insert(0_u32) += 1;
+            *terms.entry(term).or_insert(0u32) += 1;
             len += 1;
         }
+        Self {
+            terms: terms
+                .into_iter()
+                .map(|(term, count)| (term.to_owned(), count))
+                .collect(),
+            anchors: if context::turn(key).is_some() {
+                context::entities(body)
+            } else {
+                Vec::new()
+            },
+            len,
+        }
+    }
+}
+
+impl RetrievalIndex {
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, id: &str, key: &str, body: &str, embedding: Option<Vec<f32>>) {
+        self.insert_prepared(id, key, body, embedding, PreparedText::new(key, body))
+    }
+
+    pub(crate) fn verify_vector_tail(&self) -> Result<()> {
+        self.vectors.verify_tail()
+    }
+
+    pub(crate) fn insert_prepared(
+        &mut self,
+        id: &str,
+        key: &str,
+        body: &str,
+        embedding: Option<Vec<f32>>,
+        prepared: PreparedText,
+    ) {
+        let PreparedText {
+            terms,
+            anchors,
+            len,
+        } = prepared;
         let number = self.next_doc;
         self.next_doc += 1;
-        let anchors = if context::turn(key).is_some() {
-            context::entities(body)
-        } else {
-            Vec::new()
-        };
-        self.context.set(key, Some((number, anchors.clone())));
+
         let user = body
             .split_once(':')
             .is_some_and(|(role, _)| role.trim().eq_ignore_ascii_case("user"));
@@ -179,7 +219,7 @@ impl RetrievalIndex {
         self.names.insert(number, id.to_owned());
         let mut term_ids = Vec::with_capacity(terms.len());
         for (term, frequency) in terms {
-            let term_id = match self.lexicon.get(term) {
+            let term_id = match self.lexicon.get(term.as_str()) {
                 Some(&term_id) => term_id,
                 None => {
                     let term: Arc<str> = term.into();
@@ -218,6 +258,8 @@ impl RetrievalIndex {
             self.vectors.insert(self.vector_generation, id, &values);
             self.vector_generation
         });
+        let context = (number, anchors.clone());
+        term_ids.sort_unstable();
         self.documents.insert(
             id.to_owned(),
             Arc::new(Document {
@@ -230,12 +272,23 @@ impl RetrievalIndex {
                 vector,
             }),
         );
+        self.set_context(key, Some(context));
         self.tree = None;
+    }
+
+    fn set_context(&mut self, key: &str, entry: Option<(u64, Vec<String>)>) {
+        self.context.set(key, entry, |n, term| {
+            let doc = &self.documents[&self.names[&n]];
+            self.lexicon
+                .get(term)
+                .is_none_or(|id| doc.terms.binary_search(id).is_err())
+                .then_some(doc.len)
+        });
     }
 
     pub(crate) fn remove(&mut self, id: &str) {
         if let Some(document) = self.documents.remove(id) {
-            self.context.set(&document.key, None);
+            self.set_context(&document.key, None);
             #[cfg(feature = "qwen")]
             self.user_turns.remove(&document.number);
             if let Some(row) = document.vector {
@@ -272,14 +325,15 @@ impl RetrievalIndex {
             .filter_map(|(id, doc)| Some((id, self.vector(doc)?)))
     }
 
-    pub(crate) fn lexical(&self, text: &str, limit: usize) -> Vec<String> {
-        self.lexical_scores(text, limit)
+    pub(crate) fn lexical(&self, text: &str, limit: usize) -> Result<Vec<String>> {
+        Ok(self
+            .lexical_scores(text, limit)?
             .into_iter()
             .map(|(id, _)| id.clone())
-            .collect()
+            .collect())
     }
 
-    fn lexical_scores(&self, text: &str, limit: usize) -> Vec<(&String, f64)> {
+    fn lexical_scores(&self, text: &str, limit: usize) -> Result<Vec<(&String, f64)>> {
         self.lexical_scores_matching(text, limit, |_| true)
     }
 
@@ -288,14 +342,14 @@ impl RetrievalIndex {
         text: &str,
         limit: usize,
         include: impl Fn(u64) -> bool,
-    ) -> Vec<(&String, f64)> {
+    ) -> Result<Vec<(&String, f64)>> {
         if self.total_terms == 0 || limit == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let count = self.documents.len() as f64;
         let average_len = self.total_terms as f64 / count;
-        let mut scores = HashMap::new();
         let mut terms = HashSet::new();
+        let mut query_terms = Vec::new();
         let normalized = normalized_text(text);
         for term in tokenize(&normalized) {
             if !terms.insert(term) {
@@ -303,46 +357,65 @@ impl RetrievalIndex {
             }
             let term_id = self.lexicon.get(term);
             let postings = term_id.map(|id| &self.postings[id]);
-            let inherited = || {
-                self.context
-                    .postings
-                    .get(term)
-                    .into_iter()
-                    .flatten()
-                    .filter(|number| {
-                        !term_id.is_some_and(|id| {
-                            self.documents[&self.names[number]].terms.contains(id)
-                        })
-                    })
-            };
-            let matched = (postings.map_or(0, |p| p.live) + inherited().count()) as f64;
+            if let Some(list) = postings {
+                for run in std::iter::successors(list.frozen.as_deref(), |r| r.previous.as_deref())
+                {
+                    run.hits.verify()?;
+                }
+            }
+            let inherited = self.context.postings.get(term);
+            let matched =
+                (postings.map_or(0, |p| p.live) + inherited.map_or(0, |p| p.len())) as f64;
             let idf = ((count - matched + 0.5) / (matched + 0.5)).ln();
             let idf = if idf > 0.0 { idf } else { 1e-6 };
-            for &number in inherited() {
-                if include(number) {
-                    let len = self.documents[&self.names[&number]].len as f64;
-                    *scores.entry(number).or_insert(0.0) +=
-                        0.25 * idf * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * len / average_len));
-                }
-            }
-            let Some(postings) = postings else { continue };
-            let retired = postings.live
-                < postings.hits.len() + postings.frozen.as_ref().map_or(0, |run| run.total);
-            let frozen =
-                std::iter::successors(postings.frozen.as_deref(), |run| run.previous.as_deref())
-                    .flat_map(|run| run.hits.as_slice())
-                    .filter(|hit| !retired || self.names.contains_key(&hit.doc));
-            for posting in postings.hits.iter().chain(frozen) {
-                if !include(posting.doc) {
-                    continue;
-                }
-                let frequency = f64::from(posting.frequency);
-                let len = f64::from(posting.length);
-                let score =
-                    idf * (frequency * 2.2) / (frequency + 1.2 * (0.25 + 0.75 * len / average_len));
-                *scores.entry(posting.doc).or_insert(0.0) += score;
-            }
+            query_terms.push(block_max::Term {
+                body: postings,
+                inherited,
+                idf,
+            });
         }
+        let scores = if query_terms.iter().any(|t| {
+            t.body
+                .and_then(|p| p.frozen.as_ref())
+                .is_some_and(|r| r.total >= 2048)
+        }) {
+            block_max::search(self, &query_terms, limit, average_len, include)
+        } else {
+            let mut scores = HashMap::new();
+            for block_max::Term {
+                body: postings,
+                inherited,
+                idf,
+            } in query_terms
+            {
+                for (&number, &len) in inherited.into_iter().flatten() {
+                    if include(number) {
+                        let len = len as f64;
+                        *scores.entry(number).or_insert(0.0) +=
+                            0.25 * idf * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * len / average_len));
+                    }
+                }
+                let Some(postings) = postings else { continue };
+                let retired = postings.live
+                    < postings.hits.len() + postings.frozen.as_ref().map_or(0, |run| run.total);
+                let frozen = std::iter::successors(postings.frozen.as_deref(), |run| {
+                    run.previous.as_deref()
+                })
+                .flat_map(|run| run.hits.as_slice())
+                .filter(|hit| !retired || self.names.contains_key(&hit.doc));
+                for posting in postings.hits.iter().chain(frozen) {
+                    if !include(posting.doc) {
+                        continue;
+                    }
+                    let frequency = f64::from(posting.frequency);
+                    let len = f64::from(posting.length);
+                    let score = idf * (frequency * 2.2)
+                        / (frequency + 1.2 * (0.25 + 0.75 * len / average_len));
+                    *scores.entry(posting.doc).or_insert(0.0) += score;
+                }
+            }
+            scores
+        };
         // Resolve names only for winners. Preserve the historical lexical ID
         // tiebreak even if a tie straddles the numeric selection boundary.
         let mut by_number: Vec<_> = scores.into_iter().collect();
@@ -368,13 +441,13 @@ impl RetrievalIndex {
                 by_number.truncate(limit);
             }
         }
-        top_scores(
+        Ok(top_scores(
             by_number
                 .into_iter()
                 .map(|(n, s)| (&self.names[&n], s))
                 .collect(),
             limit,
-        )
+        ))
     }
 
     #[cfg(feature = "qwen")]
@@ -432,16 +505,16 @@ impl RetrievalIndex {
                             })
                         } else {
                             self.lexical_scores(q.text, limit)
-                        };
-                        matches
+                        }?;
+                        Ok(matches
                             .into_iter()
                             .map(|(id, score)| RecallHit {
                                 id: id.clone(),
                                 score,
                             })
-                            .collect()
+                            .collect())
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Result<Vec<_>>>()
             },
             || {
                 let now = Instant::now();
@@ -452,7 +525,7 @@ impl RetrievalIndex {
         let (semantic, vector_time) = semantic?;
         let mut ids = BTreeSet::new();
         let mut lanes = Vec::with_capacity(queries.len());
-        for (vector, keyword) in semantic.into_iter().zip(keywords) {
+        for (vector, keyword) in semantic.into_iter().zip(keywords?) {
             let lane = VariantRecall { vector, keyword };
             ids.extend(
                 lane.vector
@@ -499,6 +572,9 @@ impl RetrievalIndex {
             })
             .collect::<Result<_>>()?;
         let vectors: Vec<_> = embeddings.iter().flatten().collect();
+        if !vectors.is_empty() {
+            self.vectors.verify()?;
+        }
         if !vectors.is_empty()
             && self
                 .tree
@@ -510,14 +586,14 @@ impl RetrievalIndex {
                 Arc::new(Tree::build(self, &options.tree)),
             ));
         }
-        let whole = self.rank(question.text, &vectors, options);
+        let whole = self.rank(question.text, &vectors, options)?;
         let parts: Vec<_> = queries[1..]
             .iter()
             .zip(&embeddings[1..])
             .map(|(query, embedding)| {
                 self.rank(query.text, &embedding.iter().collect::<Vec<_>>(), options)
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let (flat_split, flat_vector_first) = merge_variants(
             &whole.flat,
             &parts,
@@ -540,9 +616,9 @@ impl RetrievalIndex {
         })
     }
 
-    fn rank(&self, text: &str, vectors: &[&Vec<f32>], options: &SearchOptions) -> Ranking {
+    fn rank(&self, text: &str, vectors: &[&Vec<f32>], options: &SearchOptions) -> Result<Ranking> {
         let limit = options.top_k.saturating_mul(3);
-        let lexical = self.lexical(text, limit);
+        let lexical = self.lexical(text, limit)?;
         let mut routes = Vec::new();
         let mut tree_ids = Vec::new();
         if let Some((_, tree)) = &self.tree {
@@ -560,14 +636,14 @@ impl RetrievalIndex {
         let tree_vector = self.rank_vectors(tree_ids.into_iter(), vectors);
         let flat = fuse(&lexical, &flat_vector, limit);
         let tree = fuse(&lexical, &tree_vector, limit);
-        Ranking {
+        Ok(Ranking {
             lexical,
             flat,
             tree,
             flat_vector,
             tree_vector,
             routes,
-        }
+        })
     }
 
     fn rank_vectors<'a>(
@@ -949,13 +1025,14 @@ mod lexical_tests {
         let personal = |index: &RetrievalIndex| {
             index
                 .lexical_scores_matching("studio", 1, |n| index.user_turns.contains(&n))
+                .unwrap()
                 .into_iter()
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>()
         };
         assert_eq!(personal(&old), ["u"]);
         assert!(personal(&index).is_empty());
-        assert_eq!(index.lexical("studio", 2).len(), 2);
+        assert_eq!(index.lexical("studio", 2).unwrap().len(), 2);
     }
 
     #[test]
@@ -964,9 +1041,9 @@ mod lexical_tests {
         for id in ["z", "y", "x", "b", "a", "c"] {
             index.insert(id, id, "same", None);
         }
-        assert_eq!(index.lexical("same", 3), ["a", "b", "c"]);
+        assert_eq!(index.lexical("same", 3).unwrap(), ["a", "b", "c"]);
         index.remove("b");
-        assert_eq!(index.lexical("same", 3), ["a", "c", "x"]);
+        assert_eq!(index.lexical("same", 3).unwrap(), ["a", "c", "x"]);
     }
 }
 
@@ -1002,7 +1079,7 @@ mod candidate_tests {
             for i in 0..80 {
                 let query = &queries[i % queries.len()];
                 let time = std::time::Instant::now();
-                let hits = index.vectors.scores_batch(&[query], 128).remove(0);
+                let hits = index.vectors.scores_batch(&[query], 128, true).remove(0);
                 let block = time.elapsed();
                 let time = std::time::Instant::now();
                 let ids = native.search(query, 128).unwrap();

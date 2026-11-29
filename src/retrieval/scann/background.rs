@@ -21,7 +21,9 @@ impl ScannBase {
     pub(crate) fn build(lib: &Arc<ScannLibrary>, snapshot: &RetrievalIndex) -> Result<Self> {
         let main = match snapshot.dimension {
             Some(dim) if snapshot.vector_ids.len() > lib.options.exact_threshold as usize => {
-                ScannVectors::build(lib, snapshot.vector_entries(), dim)?.map(Arc::new)
+                snapshot.vectors.verify()?;
+                let (ids, rows) = snapshot.vectors.pack(snapshot.vector_ids.len(), dim);
+                ScannVectors::build_packed(lib, ids, rows, dim)?.map(Arc::new)
             }
             _ => None,
         };
@@ -38,6 +40,7 @@ impl ScannBase {
         lib: &Arc<ScannLibrary>,
         snapshot: &RetrievalIndex,
     ) -> Result<Self> {
+        snapshot.vectors.verify()?;
         let main_count = self.main.as_ref().map_or(0, |s| s.ids.len());
         let partitioned = |n: usize| n > lib.options.exact_threshold as usize;
         let edits = snapshot.vector_generation - self.main_through;
@@ -70,11 +73,12 @@ impl ScannBase {
         queries: &[&[f32]],
         opts: RecallOptions,
     ) -> Result<Vec<Vec<RecallHit>>> {
-        if snapshot.vector_ids.len() <= opts.exact_threshold as usize
-            || self.main.is_none()
-            || self.generation > snapshot.vector_generation
-        {
-            return Ok(snapshot.vectors.scores_batch(queries, opts.vector_limit));
+        snapshot.vectors.verify()?;
+        let exact = snapshot.vector_ids.len() <= opts.exact_threshold as usize;
+        if exact || self.main.is_none() || self.generation > snapshot.vector_generation {
+            return Ok(snapshot
+                .vectors
+                .scores_batch(queries, opts.vector_limit, exact));
         }
         use rayon::prelude::*;
         queries

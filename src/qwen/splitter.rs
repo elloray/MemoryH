@@ -1,4 +1,5 @@
 mod distillation;
+pub(super) use distillation::needs_full_window;
 mod identity;
 use super::evidence::{Date, session_date};
 use super::llm::{
@@ -39,7 +40,9 @@ const FACT_INSTRUCTION: &str = concat!(
     "For each evidence sentence, copy all the individual item names from that sentence into its items array. ",
     "For example, if the text says 'I own a red tent, a two-room tent and a camping hammock', the array is ['red tent','two-room tent','camping hammock']. ",
     "If the question asks how many, still extract the names. Never put a general category or a number in items. ",
-    "Confirm only the owner, kind and state asked for. A pending task counts if asked for outstanding items. ",
+    "Decide each numbered sentence independently. Mark confirmed only when its owner, kind and state match the question. ",
+    "If asked what remains to do, confirm an explicitly outstanding action and mark an already completed action excluded. ",
+    "For example, for errands still to pick up, 'I already picked up my parcel' is excluded. ",
     "For single-day events only, copy the occurrence day into event_day. Leave event_day empty for possessions.",
 );
 const SHORT_FACT_INSTRUCTION: &str = concat!(
@@ -76,7 +79,7 @@ pub(super) struct InventoryFact {
 }
 
 impl InventoryFact {
-    fn new(label: &str, quote: &str, session: &str, event_day: Option<Date>) -> Self {
+    pub(super) fn new(label: &str, quote: &str, session: &str, event_day: Option<Date>) -> Self {
         Self {
             identity: label.into(),
             terms: match_terms(label, quote),

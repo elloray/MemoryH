@@ -30,7 +30,7 @@ from longmemeval_everos_common import (
 
 DEFAULT_SETTINGS = {
     "MEMORYH_INVENTORY_WINDOW": "40",
-    "MEMORYH_ASPECT_CANDIDATES": "40",
+    "MEMORYH_ASPECT_CANDIDATES": "16",
     "MEMORYH_YUANBAO_BATCH_SIZE": "16",
     "MEMORYH_ENCODER_INSTANCES": "2",
     "MEMORYH_INVENTORY_BUDGET_SECS": "30",
@@ -71,7 +71,7 @@ def new_run_settings():
             native = prepared / f"{worker}-v2"
         if native.is_file() and native.with_suffix(".pt").is_file():
             settings[key] = str(prepared)
-    for key in ("MEMORYH_MAIN_CANDIDATES", "MEMORYH_FAST_LOOKUP", "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS"):
+    for key in ("MEMORYH_MAIN_CANDIDATES", "MEMORYH_ASPECT_CANDIDATES", "MEMORYH_FAST_LOOKUP", "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS"):
         if key in os.environ:
             settings[key] = os.environ[key]
     return settings
@@ -340,12 +340,17 @@ def main(prepare_only):
         paths.extend([models / "splitter" / bench.GGUF, bench.DEPS / "llama/llama-server"])
     # Frozen binaries only select protocols they supported when first built.
     knows_ggml = not prior or prior.get("ggml_protocol") == 1
+    knows_ffi = not prior or prior.get("ggml_ffi_protocol") == 1
+    if knows_ffi:
+        manifest["ggml_ffi_protocol"] = 1
     if knows_ggml:
         manifest["ggml_protocol"] = 1
 
     mps = Path(settings.get("MEMORYH_YUANBAO_MPS_DIR", ROOT / "target/yuanbao-mps"))
     if knows_ggml and (mps / "memoryh-ggml").is_file():
         paths.extend(ggml_assets(mps, "yuanbao.gguf"))
+        if knows_ffi and (mps / "libmemoryh-ggml-ffi.dylib").is_file():
+            paths.append(mps / "libmemoryh-ggml-ffi.dylib")
         manifest["reranker"] = "Yuanbao ggml-metal"
     else:
         worker = "yuanbao-mps-v2" if (mps / "yuanbao-mps-v2").is_file() else "yuanbao-mps"
@@ -358,6 +363,8 @@ def main(prepare_only):
         directory = Path(encoder)
         if knows_ggml and (directory / "memoryh-ggml").is_file():
             paths.extend(ggml_assets(directory, "qwen-embedding.gguf"))
+            if knows_ffi and (directory / "libmemoryh-ggml-ffi.dylib").is_file():
+                paths.append(directory / "libmemoryh-ggml-ffi.dylib")
         else:
             worker = "qwen-embedding-mps"
             if not prior or prior.get("embedding_protocol") == 2:

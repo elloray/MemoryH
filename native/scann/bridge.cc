@@ -5,6 +5,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "scann/scann_ops/cc/scann.h"
 #include "scann_core/config_builder.h"
@@ -33,14 +34,28 @@ extern "C" __attribute__((visibility("default"))) void* memoryh_scann_build_v2(
       tree.random_init = false;
       builder.Tree(tree);
     }
-    auto config = builder.ScoreBruteForce().BuildText(count);
+    // Keep exhaustive probes exact. On large approximate partitions, use AH for
+    // candidate generation and rerank an oversampled set with the original metric.
+    if (count >= 100000 && count > exact_threshold && dim >= 8 &&
+        probes < static_cast<uint32_t>(std::sqrt(count))) {
+      scann_core::AhOptions ah;
+      ah.dimensions_per_block = 2;
+      ah.anisotropic_quantization_threshold = 0.2;
+      scann_core::ReorderOptions reorder;
+      reorder.reordering_num_neighbors = std::min<int64_t>(count, int64_t(k) * 16);
+      reorder.quantize = scann_core::Quantization::kBfloat16;
+      builder.ScoreAh(ah).Reorder(reorder);
+    } else {
+      builder.ScoreBruteForce();
+    }
+    auto config = builder.BuildText(count);
     if (!config.ok()) {
       error_message(error, capacity, config.status().ToString());
       return nullptr;
     }
     auto index = std::make_unique<ScannInterface>();
     auto status = index->Initialize(absl::Span<const float>(rows, size_t(count) * dim),
-                                    count, *config, /*training_threads=*/1);
+                                    count, *config, count > exact_threshold ? std::max(1u, std::thread::hardware_concurrency()) : 1);
     if (!status.ok()) {
       error_message(error, capacity, status.ToString());
       return nullptr;

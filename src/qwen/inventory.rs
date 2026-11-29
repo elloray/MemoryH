@@ -357,10 +357,76 @@ pub(super) fn inventory_terms(text: &str) -> impl Iterator<Item = String> + '_ {
     inventory_words(text).map(|w| singular(&w))
 }
 
+/// Fast path for an L1 topic that is also the complete object of an explicit ownership
+/// assertion. Other predicates, compound sentences and qualified questions use extraction.
+pub(super) fn owned_topic<'a>(question: &str, body: &str, topics: &'a [String]) -> Option<&'a str> {
+    let question = question.trim().trim_end_matches('?').to_ascii_lowercase();
+    let category = question
+        .strip_prefix("how many ")
+        .or_else(|| question.strip_prefix("which "))?
+        .strip_suffix(" do i own")?;
+    if !category.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let (role, statement) = body.split_once(':')?;
+    if !role.trim().eq_ignore_ascii_case("user") {
+        return None;
+    }
+    let sentence = statement.trim().trim_end_matches('.');
+    let owned = sentence
+        .strip_prefix("I own a ")
+        .or_else(|| sentence.strip_prefix("I own an "))?;
+    let words: Vec<_> = owned.split_whitespace().collect();
+    if !(1..=4).contains(&words.len())
+        || words.iter().any(|w| {
+            !w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "and" | "or" | "with" | "for" | "of" | "no" | "not" | "without" | "like" | "in"
+                )
+        })
+    {
+        return None;
+    }
+    if words.last()?.to_ascii_lowercase() != singular(category) {
+        return None;
+    }
+    topics
+        .iter()
+        .find(|t| t.eq_ignore_ascii_case(owned))
+        .map(String::as_str)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Memory;
+
+    #[test]
+    fn cached_ownership_needs_an_exact_source_and_exact_predicate() {
+        let topics = vec!["red tent".to_owned()];
+        let owns = "How many tents do I own?";
+        assert_eq!(
+            owned_topic(owns, "user: I own a red tent.", &topics),
+            Some("red tent")
+        );
+        for b in [
+            "assistant: I own a red tent.",
+            "user: I may own a red tent.",
+            "user: I own a red tent. I sold it.",
+            "user: I own a photo of a red tent.",
+        ] {
+            assert_eq!(owned_topic(owns, b, &topics), None);
+        }
+        assert_eq!(
+            owned_topic(
+                "How many tents did I buy?",
+                "user: I own a red tent.",
+                &topics
+            ),
+            None
+        );
+    }
 
     #[test]
     fn count_vocabulary_keeps_original_forms_and_short_aliases() {

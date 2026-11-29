@@ -251,3 +251,25 @@ fn concurrent_session_writes_reopen_with_their_own_context_vectors() {
         assert!(cosine > 0.99999, "{session}: {cosine}");
     }
 }
+
+#[test]
+fn lookup_early_stop_requires_complete_whole_word_and_numeric_coverage() {
+    let query = "What is my Q5 camera?";
+    let keywords = vec!["camera".to_string()];
+    assert!(super::lookup_covered(
+        query,
+        &keywords,
+        "My Q5 camera is a Canon."
+    ));
+    assert!(!super::lookup_covered(
+        query,
+        &keywords,
+        "My Q50 camera is a Canon."
+    ));
+    assert!(!super::lookup_covered(query, &keywords, "Q5 cameraman."));
+    assert!(super::lookup_covered(
+        "What is my rangefinder camera?",
+        &[],
+        "My RANGEFINDER camera."
+    ));
+}

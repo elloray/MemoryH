@@ -4,6 +4,7 @@ use super::{QueryContext, session_date};
 use crate::retrieval::{context::entities, normalized_text, tokenize};
 use crate::{Error, Memory, Mutation, Options, Result, RevisionCursor, SharedStore, Store};
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
@@ -28,9 +29,49 @@ pub(super) fn validate_originals(batch: &[Mutation]) -> Result<()> {
     }
     Ok(())
 }
-const REBUILD: &str = "__derived__/rebuilding";
-const PROGRESS: &str = "__derived__/cursor";
-const VIEW_DIR: &str = ".memoryh-views-v1";
+const REBUILD: &str = "__derived__/catalog/rebuilding";
+const PROGRESS: &str = "__derived__/catalog/cursor";
+const VIEW_DIR: &str = ".memoryh-views-v2";
+
+fn catalog_key(key: &str) -> bool {
+    key == REBUILD
+        || key == PROGRESS
+        || key.starts_with("__derived__/entity/")
+        || key.starts_with("__derived__/timeline/")
+}
+
+/// Both derived namespaces share the append lock. Model inference runs outside it.
+pub(super) struct ViewStore {
+    pub dir: PathBuf,
+    marker: Option<String>,
+    db: Mutex<Option<Store>>,
+}
+
+impl ViewStore {
+    pub fn new(path: &Path, marker: Option<&str>) -> Arc<Self> {
+        Arc::new(Self {
+            dir: path.join(VIEW_DIR),
+            marker: marker.map(str::to_owned),
+            db: Mutex::new(None),
+        })
+    }
+    pub fn with<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+        let mut slot = self.db.lock().unwrap();
+        if slot.is_none() {
+            let db = Store::open(&self.dir, Options::default())?;
+            if let Some(marker) = &self.marker {
+                super::bind_model(&self.dir, &db, marker)?;
+            }
+            *slot = Some(db);
+        }
+        let db = slot.as_mut().unwrap();
+        let result = f(db);
+        if db.recovery_required {
+            *slot = None;
+        }
+        result
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Fact {
@@ -294,7 +335,7 @@ impl Catalog {
         let cursor = decode(&progress.memory.source)?;
         let keys: Vec<_> = db
             .visible_keys(db.revision())?
-            .filter(|(k, _)| *k != PROGRESS)
+            .filter(|(k, _)| catalog_key(k) && *k != PROGRESS)
             .map(|(k, _)| k.to_owned())
             .collect();
         let mut catalog = Self {
@@ -317,13 +358,12 @@ impl Catalog {
         Ok(catalog)
     }
 
-    fn restore(dir: &Path, source: &SharedStore) -> Result<(Store, Self)> {
-        let mut db = Store::open(dir.join(VIEW_DIR), Options::default())?;
+    fn restore(dir: &Path, source: &SharedStore, db: &mut Store) -> Result<Self> {
         let interrupted = db.get(REBUILD)?.is_some();
         let mut view = if interrupted {
             Catalog::default()
         } else {
-            Catalog::open(&mut db)?
+            Catalog::open(db)?
         };
         let end = source.journal_end()?;
         // Verify the persisted prefix on open; catch rollback, replacement and a copied older WAL.
@@ -341,6 +381,7 @@ impl Catalog {
         if interrupted || !valid {
             let mut stale: Vec<_> = db
                 .visible_keys(db.revision())?
+                .filter(|(k, _)| catalog_key(k))
                 .map(|(k, id)| Mutation::Retract {
                     key: k.into(),
                     expected_id: id.into(),
@@ -353,11 +394,11 @@ impl Catalog {
                 _ => 0,
             });
             for batch in stale.chunks(128) {
-                db.apply(batch)?;
+                db.apply_metadata(batch)?;
             }
             view = Catalog::default();
         }
-        Ok((db, view))
+        Ok(view)
     }
 
     // Scan a fixed committed WAL prefix. Repeated changes to a fragment retain
@@ -431,16 +472,16 @@ impl Catalog {
             encode(&self.cursor)?,
             String::new(),
         )?);
-        match db.apply(&changes) {
+        match db.apply_metadata(&changes) {
             Ok(_) => Ok(()),
             Err(Error::BatchTooLarge) => {
                 // A whole catch-up can exceed the WAL frame limit. Mark this
                 // exceptional multi-commit update so reopening after a crash
                 // rebuilds from the source before publishing partial state.
                 let mark = upsert(db, REBUILD, version, String::new(), String::new())?;
-                db.apply(&[mark])?;
+                db.apply_metadata(&[mark])?;
                 persist_chunks(db, &changes)?;
-                db.apply(&[Mutation::Retract {
+                db.apply_metadata(&[Mutation::Retract {
                     key: REBUILD.into(),
                     expected_id: format!("{REBUILD}@{version}"),
                 }])?;
@@ -643,7 +684,7 @@ impl Catalog {
 type Fragments = BTreeMap<String, Option<(Arc<Fact>, u64)>>;
 
 fn persist_chunks(db: &mut Store, changes: &[Mutation]) -> Result<()> {
-    match db.apply(changes) {
+    match db.apply_metadata(changes) {
         Ok(_) => Ok(()),
         Err(Error::BatchTooLarge) if changes.len() > 1 => {
             let (left, right) = changes.split_at(changes.len() / 2);
@@ -684,6 +725,7 @@ fn publish(catalog: &RwLock<Catalog>, view: &Catalog) {
 }
 
 pub(super) struct Views {
+    pub(super) db: Arc<ViewStore>,
     dir: PathBuf,
     source: SharedStore,
     catalog: Arc<RwLock<Catalog>>,
@@ -691,11 +733,16 @@ pub(super) struct Views {
     worker: Option<JoinHandle<()>>,
 }
 impl Views {
+    #[cfg(test)]
     pub fn open(dir: &Path, source: SharedStore) -> Result<Self> {
+        Self::open_shared(dir, source, ViewStore::new(dir, None))
+    }
+    pub fn open_shared(dir: &Path, source: SharedStore, db: Arc<ViewStore>) -> Result<Self> {
         let dir = dir.canonicalize()?;
         let (tx, rx) = mpsc::sync_channel(1);
         let catalog = Arc::new(RwLock::new(Catalog::default()));
         let published = catalog.clone();
+        let backing = db.clone();
         let worker_dir = dir.clone();
         let worker_source = source.clone();
         let worker = thread::Builder::new()
@@ -706,15 +753,15 @@ impl Views {
                 while rx.recv().is_ok() {
                     let result = (|| -> Result<()> {
                         if active.is_none() {
-                            active = Some(Catalog::restore(&dir, &source)?);
+                            active = Some(backing.with(|db| Catalog::restore(&dir, &source, db))?);
                         }
-                        let (db, view) = active.as_mut().unwrap();
+                        let view = active.as_mut().unwrap();
                         let end = source.journal_end()?;
                         let changed = view.cursor != end;
                         let fragments = view.catch_up(&dir, &source, end)?;
                         publish(&published, view);
                         if changed {
-                            view.persist(db, fragments)?;
+                            backing.with(|db| view.persist(db, fragments))?;
                         }
                         Ok(())
                     })();
@@ -726,6 +773,7 @@ impl Views {
                 }
             })?;
         let views = Self {
+            db,
             dir,
             source,
             catalog,

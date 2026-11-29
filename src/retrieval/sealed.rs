@@ -5,6 +5,7 @@ use crate::checkpoint::{Mapped, Mapping, Span, Writer};
 use serde::{Deserialize, Serialize};
 
 pub(super) struct PostingRun {
+    pub(super) bounds: std::sync::OnceLock<Vec<super::block_max::Bounds>>,
     pub(super) hits: Mapped<Posting>,
     pub(super) total: usize,
     pub(super) previous: Option<Arc<PostingRun>>,
@@ -36,6 +37,7 @@ impl RetrievalIndex {
         &self,
         ids: impl Iterator<Item = &'a str>,
         since: u64,
+        locations: &im::HashMap<String, crate::RecordLocation>,
         writer: &mut Writer,
     ) -> Result<Segment> {
         let docs: Vec<_> = ids
@@ -52,7 +54,9 @@ impl RetrievalIndex {
         Ok(Segment {
             docs,
             terms: dictionary,
-            blocks: self.vectors.save(since, writer)?,
+            blocks: self
+                .vectors
+                .save(since, self.dimension.unwrap_or(0), locations, writer)?,
             dimension: self.dimension,
             next_doc: self.next_doc,
             next_term: self.next_term,
@@ -89,6 +93,7 @@ impl RetrievalIndex {
             }
             let total = hits.as_slice().len() + list.frozen.as_ref().map_or(0, |run| run.total);
             list.frozen = Some(Arc::new(PostingRun {
+                bounds: Default::default(),
                 hits,
                 total,
                 previous: list.frozen.take(),
@@ -97,9 +102,10 @@ impl RetrievalIndex {
         if already_live {
             return;
         }
-        for (id, doc) in segment.docs {
-            self.context
-                .set(&doc.key, Some((doc.number, doc.anchors.clone())));
+        for (id, mut doc) in segment.docs {
+            let context = (doc.number, doc.anchors.clone());
+            let key = doc.key.clone();
+            doc.terms.sort_unstable();
             self.names.insert(doc.number, id.clone());
             self.total_terms += doc.len;
             #[cfg(feature = "qwen")]
@@ -112,6 +118,7 @@ impl RetrievalIndex {
                 }
             }
             self.documents.insert(id, Arc::new(doc));
+            self.set_context(&key, Some(context));
         }
         self.tree = None;
     }

@@ -5,6 +5,9 @@
 #include "ggml-backend.h"
 #include "gguf.h"
 #include <array>
+#include <mutex>
+#include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <numeric>
 #include <cmath>
@@ -37,6 +40,8 @@ class Inference {
     Batch batch{nullptr, llama_batch_ext_free};
     bool embedding;
     int prefix = 0;
+    int shared_rows = 1;
+    std::vector<llama_token> cached;
     bool quantized = false;
     std::array<std::array<float, 1024>, 2> decision_head{};
 
@@ -91,28 +96,43 @@ class Inference {
         require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "ggml decode failed");
     }
 
-    void set_prefix(uint32_t width) {
-        std::vector<llama_token> tokens(width);
-        read(tokens.data(), width);
+public:
+    bool q8() const { return quantized; }
+
+    void set_prefix(const llama_token *tokens, size_t width) {
+        require(!embedding && width && width < 512, "invalid rank prefix");
         auto mem = llama_get_memory(ctx.get());
-        llama_memory_clear(mem, false);
-        llama_batch_ext_clear(batch.get());
-        for (uint32_t i = 0; i < width; ++i) append(0, i, tokens[i], false);
-        decode();
-        for (int i = 1; i < max_rows; ++i) llama_memory_seq_cp(mem, 0, i, 0, width);
+        size_t keep = 0;
+        while (keep < width && keep < cached.size() && tokens[keep] == cached[keep]) ++keep;
+        if (keep == width && width == cached.size()) return;
+        require(llama_memory_seq_rm(mem, -1, keep, -1), "could not reset query prefix");
+        // Drop sequence aliases before extending sequence zero with the new query.
+        for (int seq = 1; seq < shared_rows; ++seq)
+            require(llama_memory_seq_rm(mem, seq, 0, -1), "could not release prefix alias");
+        shared_rows = 1;
+        if (keep < width) {
+            llama_batch_ext_clear(batch.get());
+            for (size_t i = keep; i < width; ++i) append(0, i, tokens[i], false);
+            decode();
+        }
+        cached.assign(tokens, tokens + width);
         prefix = width;
     }
 
-    void score(const std::vector<std::vector<llama_token>>& rows, size_t first, size_t end) {
+    void score(const llama_token *const *rows, const uint32_t *lengths, size_t first, size_t end) {
         auto mem = llama_get_memory(ctx.get());
         if (embedding) llama_memory_clear(mem, false);
-        else require(llama_memory_seq_rm(mem, -1, prefix, -1), "could not reset suffixes");
+        else {
+            require(llama_memory_seq_rm(mem, -1, prefix, -1), "could not reset suffixes");
+            for (; shared_rows < static_cast<int>(end - first); ++shared_rows)
+                llama_memory_seq_cp(mem, 0, shared_rows, 0, prefix);
+        }
         llama_batch_ext_clear(batch.get());
         std::vector<int> ends;
         for (size_t r = first; r < end; ++r) {
-            const auto& row = rows[r];
-            for (size_t i = 0; i < row.size(); ++i) {
-                bool last = i + 1 == row.size();
+            const auto *row = rows[r];
+            for (size_t i = 0; i < lengths[r]; ++i) {
+                bool last = i + 1 == lengths[r];
                 int idx = append(r - first, prefix + i, row[i], last);
                 if (last) ends.push_back(idx);
             }
@@ -137,13 +157,16 @@ class Inference {
 
 public:
     Inference(const char *path, bool is_embedding) : embedding(is_embedding) {
-        auto log = [](ggml_log_level level, const char *message, void *) {
-            if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN) std::fputs(message, stderr);
-        };
-        llama_log_set(log, nullptr);
-        ggml_log_set(log, nullptr);
-        llama_backend_init();
-        ggml_backend_load_all();
+        static std::once_flag initialized;
+        std::call_once(initialized, [] {
+            auto log = [](ggml_log_level level, const char *message, void *) {
+                if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN) std::fputs(message, stderr);
+            };
+            llama_log_set(log, nullptr);
+            ggml_log_set(log, nullptr);
+            llama_backend_init();
+            ggml_backend_load_all();
+        });
         auto metal = ggml_backend_reg_by_name("MTL");
         require(metal && ggml_backend_reg_dev_count(metal), "ggml-metal device unavailable");
         ggml_backend_dev_t devices[] = {ggml_backend_reg_dev_get(metal, 0), nullptr};
@@ -155,6 +178,15 @@ public:
         auto cp = llama_context_default_params();
         cp.n_ctx = token_budget + (embedding ? 0 : 512);
         cp.n_batch = cp.n_ubatch = token_budget;
+        if (embedding) {
+            if (const char *value = std::getenv("MEMORYH_EMBED_UBATCH")) {
+                std::string setting(value);
+                size_t end = 0;
+                int n = std::stoi(setting, &end);
+                require(end == setting.size() && n >= 32 && n <= token_budget, "invalid MEMORYH_EMBED_UBATCH");
+                cp.n_ubatch = n;
+            }
+        }
         cp.n_seq_max = max_rows;
         cp.kv_unified = true;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -165,6 +197,30 @@ public:
         batch.reset(llama_batch_ext_init(ctx.get()));
         require(bool(batch), "could not create batch");
         read_head(path);
+    }
+
+    void evaluate(const llama_token *const *rows, const uint32_t *lengths, uint32_t count) {
+        require(count && count <= max_rows, "invalid row count");
+        size_t first = 0;
+        unsigned used = 0;
+        for (uint32_t r = 0; r < count; ++r) {
+            auto n = lengths[r];
+            require(rows[r] && n && n <= (embedding ? token_budget : 512u - prefix) &&
+                    (embedding || prefix), "invalid row length or prefix");
+            if (used + n > token_budget) {
+                score(rows, lengths, first, r);
+                first = r;
+                used = 0;
+            }
+            used += n;
+        }
+        score(rows, lengths, first, count);
+    }
+
+    void drain(float *out, size_t count) {
+        require(count == pending.size(), "incorrect output buffer size");
+        std::copy(pending.begin(), pending.end(), out);
+        pending.clear();
     }
 
     void run() {
@@ -183,31 +239,56 @@ public:
             require(width && width <= (embedding ? 2048 : 512) && rows <= max_rows, "invalid frame shape");
             if (!rows) {
                 require(!embedding, "unexpected embedding prefix");
-                set_prefix(width);
+                std::vector<llama_token> ids(width);
+                read(ids.data(), width);
+                set_prefix(ids.data(), width);
                 continue;
             }
             require(embedding || (prefix && prefix + width <= 512), "invalid decision context");
             std::vector<uint32_t> lengths(rows);
             read(lengths.data(), rows);
             std::vector<std::vector<llama_token>> tokens(rows);
-            size_t first = 0;
-            uint32_t used = 0;
+            std::vector<const llama_token*> pointers;
             for (size_t r = 0; r < rows; ++r) {
-                auto n = lengths[r];
-                require(n && n <= width, "invalid sequence length");
-                if (used + n > token_budget) {
-                    score(tokens, first, r);
-                    first = r;
-                    used = 0;
-                }
-                tokens[r].resize(n);
-                read(tokens[r].data(), n);
-                used += n;
+                require(lengths[r] && lengths[r] <= width, "invalid sequence length");
+                tokens[r].resize(lengths[r]);
+                read(tokens[r].data(), lengths[r]);
+                pointers.push_back(tokens[r].data());
             }
-            score(tokens, first, rows);
+            evaluate(pointers.data(), lengths.data(), rows);
         }
     }
 };
+}
+
+namespace {
+template<class F> int checked(char *error, size_t size, F fn) noexcept {
+    try { fn(); return 0; }
+    catch (const std::exception &e) { std::snprintf(error, size, "%s", e.what()); }
+    catch (...) { std::snprintf(error, size, "unknown ggml failure"); }
+    return -1;
+}
+}
+extern "C" {
+int memoryh_ggml_open_v1(const char *path, bool embed, void **handle, bool *q8, char *error, size_t size) noexcept {
+    return checked(error, size, [&] {
+        auto model = std::make_unique<Inference>(path, embed);
+        *q8 = model->q8();
+        *handle = model.release();
+    });
+}
+int memoryh_ggml_prefix_v1(void *handle, const llama_token *ids, size_t count, char *error, size_t size) noexcept {
+    return checked(error, size, [&] { static_cast<Inference*>(handle)->set_prefix(ids, count); });
+}
+int memoryh_ggml_batch_v1(void *handle, const llama_token *const *rows, const uint32_t *lengths, uint32_t count,
+                          float *out, size_t capacity, char *error, size_t size) noexcept {
+    return checked(error, size, [&] {
+        auto *model = static_cast<Inference*>(handle);
+        model->evaluate(rows, lengths, count);
+        model->drain(out, capacity);
+    });
+}
+void memoryh_ggml_close_v1(void *handle) noexcept { delete static_cast<Inference*>(handle); }
 }
 
 int main(int argc, char **argv) {

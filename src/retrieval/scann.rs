@@ -123,6 +123,15 @@ impl ScannVectors {
             ids.push(id.clone());
             rows.extend_from_slice(v);
         }
+        Self::build_packed(library, ids, rows, dim)
+    }
+
+    pub(super) fn build_packed(
+        library: &Arc<ScannLibrary>,
+        ids: Vec<String>,
+        rows: Vec<f32>,
+        dim: usize,
+    ) -> Result<Option<Self>> {
         if ids.is_empty() {
             return Ok(None);
         }

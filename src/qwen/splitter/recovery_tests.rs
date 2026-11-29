@@ -20,12 +20,13 @@ fn select_inventory(
 }
 
 // Exercise the production chat request and JSON decoding on a loopback socket.
-fn with_model(reply: impl Fn(&Value) -> Value + Send, test: impl FnOnce(Splitter)) {
+fn with_model(reply: impl Fn(&Value) -> Value + Send + Sync, test: impl FnOnce(Splitter)) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let splitter = Splitter::new(listener.local_addr().unwrap()).unwrap();
     listener.set_nonblocking(true).unwrap();
     thread::scope(|scope| {
         let (done, stop) = mpsc::channel::<()>();
+        let reply = &reply;
         scope.spawn(move || {
             while stop.try_recv() == Err(mpsc::TryRecvError::Empty) {
                 let (mut stream, _) = match listener.accept() {
@@ -36,6 +37,7 @@ fn with_model(reply: impl Fn(&Value) -> Value + Send, test: impl FnOnce(Splitter
                     }
                     Err(e) => panic!("{e}"),
                 };
+                scope.spawn(move || {
                 stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                 let mut input = BufReader::new(&stream);
@@ -54,6 +56,7 @@ fn with_model(reply: impl Fn(&Value) -> Value + Send, test: impl FnOnce(Splitter
                 if let Err(e) = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()) {
                     assert!(matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset));
                 }
+                });
             }
         });
         test(splitter);
@@ -619,7 +622,7 @@ fn distillation_retains_valid_siblings_and_retries_truncated_windows_with_one_en
         |request| {
             assert_eq!(request["max_tokens"], 640);
             let grammar = request["grammar"].as_str().unwrap();
-            assert!(grammar.contains("id ::= \"1\""));
+            assert!(grammar.contains("id0 ::= \"1\""));
             if grammar.contains("(\",\" entry){0,3}") {
                 return completion("length", "");
             }
@@ -629,12 +632,12 @@ fn distillation_retains_valid_siblings_and_retries_truncated_windows_with_one_en
         |s| {
             assert_eq!(
                 s.distill(
-                    &[record("t1", "I drink tea.".into())],
+                    &[&[record("t1", "I drink tea.".into())]],
                     1,
                     &std::sync::atomic::AtomicBool::new(false)
                 )
-                .unwrap()
-                .len(),
+                .unwrap()[0]
+                    .len(),
                 1
             );
         },
@@ -644,19 +647,179 @@ fn distillation_retains_valid_siblings_and_retries_truncated_windows_with_one_en
             let good = json!([[1], "preference", "diet", "Drinks tea.", ["tea"], null]);
             let mut invalid = good.clone();
             invalid[5] = json!("2025-02-30");
-            let bad_source = json!([[2], "preference", "diet", "Avoids soda.", ["soda"], null]);
-            answer(json!({"memories":[invalid,good,bad_source]}))
+            let other = json!([[2], "preference", "diet", "Avoids soda.", ["soda"], null]);
+            let cross = json!([
+                [1, 2],
+                "preference",
+                "diet",
+                "Invented cross-session link.",
+                [],
+                []
+            ]);
+            answer(json!({"memories":[invalid,good,cross,other]}))
         },
         |s| {
             let entries = s
                 .distill(
-                    &[record("t1", "I drink tea.".into())],
+                    &[
+                        &[record("t1", "I drink tea.".into())],
+                        &[record("t2", "I avoid soda.".into())],
+                    ],
                     1,
                     &std::sync::atomic::AtomicBool::new(false),
                 )
                 .unwrap();
-            assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].1.domain, crate::qwen::FacetDomain::Diet);
+            assert_eq!(entries.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+            assert_eq!(entries[0][0].1.domain, crate::qwen::FacetDomain::Diet);
+            assert_eq!(entries[1][0].0, "Avoids soda.");
         },
     );
+}
+
+#[test]
+fn packed_domain_conflict_is_resolved_from_its_own_conversation() {
+    with_model(
+        |request| {
+            let blocks: Value =
+                serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            if blocks.as_array().unwrap().len() == 2 {
+                answer(
+                    json!({"memories":[[[1],"episodic","work","Drinks coffee.",["coffee"],null],
+                [[2],"episodic","travel","Visited Rome.",["Rome"],null]]}),
+                )
+            } else {
+                assert!(
+                    blocks.to_string().contains("coffee") && !blocks.to_string().contains("Rome")
+                );
+                answer(
+                    json!({"memories":[[[1],"preference","diet","Drinks coffee.",["coffee"],null]]}),
+                )
+            }
+        },
+        |splitter| {
+            let groups = splitter
+                .distill(
+                    &[
+                        &[record("d", "I drink coffee.".into())],
+                        &[record("r", "I visited Rome.".into())],
+                    ],
+                    1,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .unwrap();
+            assert_eq!(groups[0][0].1.domain, crate::qwen::FacetDomain::Diet);
+            assert_eq!(groups[1][0].1.domain, crate::qwen::FacetDomain::Travel);
+        },
+    );
+}
+
+#[test]
+fn packed_multi_turn_windows_keep_independent_empty_answers_and_citations() {
+    let requests = std::sync::atomic::AtomicUsize::new(0);
+    with_model(
+        |request| {
+            requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let input = request["messages"][1]["content"].as_str().unwrap();
+            assert!(input.contains("1 Hello.\n2 Hi!\nw1") && input.contains("3 I avoid soda."));
+            let grammar = request["grammar"].as_str().unwrap();
+            assert!(grammar.contains("block0") && grammar.contains("block1"));
+            answer(json!({"w0":[], "w1":[
+                [1,"relation","social",[],null],
+                [3,"preference","diet",["soda"],null]
+            ]}))
+        },
+        |splitter| {
+            let results = splitter
+                .distill(
+                    &[
+                        &[record("a", "Hello.".into()), record("b", "Hi!".into())],
+                        &[record("c", "I avoid soda.".into())],
+                    ],
+                    1,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .unwrap();
+            assert!(results[0].is_empty());
+            assert_eq!(results[1].len(), 1);
+            assert_eq!(results[1][0].0, "I avoid soda.");
+        },
+    );
+    assert_eq!(requests.into_inner(), 1);
+}
+
+#[test]
+fn dated_or_context_dependent_selection_is_reconstructed_from_its_own_source_turns() {
+    let requests = std::sync::atomic::AtomicUsize::new(0);
+    with_model(
+        |request| {
+            requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let raw = request["messages"][1]["content"].as_str().unwrap();
+            if raw.contains("tea") {
+                assert!(!raw.contains("Eve"));
+                return answer(json!({"w0":[[1,"preference","diet",["tea"],null]]}));
+            }
+            assert!(raw.contains("Eve") && raw.contains("March"));
+            answer(
+                json!({"memories":[[[1,2],"episodic","work","Eve started the job in 2024.",["job"],"2024-03"]]}),
+            )
+        },
+        |splitter| {
+            let a = [
+                record("a", "Eve is my sister.".into()),
+                record("b", "She started the job in March 2024.".into()),
+            ];
+            let b = [record("c", "I prefer tea.".into())];
+            let groups = splitter
+                .distill(&[&a, &b], 9, &std::sync::atomic::AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(groups[0][0].1.source_ids.len(), 2);
+            assert_eq!(groups[0][0].1.event_date.as_deref(), Some("2024-03"));
+            assert_eq!(groups[1][0].0, "I prefer tea.");
+        },
+    );
+    assert_eq!(requests.into_inner(), 2);
+}
+
+#[test]
+fn a_literal_date_does_not_mask_a_relative_date_in_the_same_statement() {
+    for text in [
+        "I left yesterday after booking on 2025-05-01.",
+        "我在2025-05-01预约，今天出发。",
+    ] {
+        assert!(needs_full_window(&[record("a", text.into())]));
+    }
+    assert!(!needs_full_window(&[record(
+        "a",
+        "I am avoiding sugar until 2025-05-03.".into()
+    )]));
+}
+
+#[test]
+fn packed_quotations_keep_a_grounded_time_limit_without_a_second_call() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    with_model(
+        |request| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let grammar = request["grammar"].as_str().unwrap();
+            assert!(grammar.contains("timed0") && grammar.contains("plain0"));
+            answer(
+                json!({"w0":[[1,"foresight","diet",["sugar"],["","2025-05-01","2025-05-03","until 2025-05-03"]]]}),
+            )
+        },
+        |splitter| {
+            let group = [
+                record("a", "user: I am avoiding sugar until 2025-05-03.".into()),
+                record("b", "user: I like tea.".into()),
+            ];
+            let results = splitter
+                .distill(&[&group], 1, &std::sync::atomic::AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(results[0][0].0, "I am avoiding sugar until 2025-05-03.");
+            assert_eq!(
+                results[0][0].1.valid_window,
+                Some(("2025-05-01".into(), "2025-05-03".into()))
+            );
+        },
+    );
+    assert_eq!(calls.into_inner(), 1);
 }

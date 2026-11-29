@@ -200,6 +200,15 @@ impl Store {
     // A group holds the store lock until its final sync. Its private index changes
     // let later requests validate against the latest accepted head in queue order.
     fn append_batch(&mut self, payload: &mut [u8], sync_now: bool) -> Result<u64> {
+        self.append_prepared(payload, sync_now, &mut [].iter_mut())
+    }
+
+    fn append_prepared(
+        &mut self,
+        payload: &mut [u8],
+        sync_now: bool,
+        prepared: &mut std::slice::IterMut<'_, Option<retrieval::PreparedText>>,
+    ) -> Result<u64> {
         self.ensure_available()?;
         let revision = self.index.next_revision()?;
         payload[..8].copy_from_slice(&revision.to_le_bytes());
@@ -222,8 +231,28 @@ impl Store {
                 return Err(error);
             }
         };
-        self.index.install(revision, location, payload, entries);
+        self.index
+            .install(revision, location, payload, entries, prepared);
         Ok(revision)
+    }
+
+    // Durable metadata shares the WAL and revision ordering without entering retrieval lanes.
+    #[cfg(feature = "qwen")]
+    fn apply_metadata(&mut self, ops: &[Mutation]) -> Result<u64> {
+        if ops.is_empty() {
+            return self.apply(ops);
+        }
+        let mut bytes = encode_batch(ops, None)?;
+        let (_, entries) = decode_batch(&bytes)?;
+        let offsets: Vec<_> = entries.into_iter().map(|e| e.span.start).collect();
+        for offset in offsets {
+            bytes[offset] = match bytes[offset] {
+                1 => 6,
+                2 => 7,
+                tag => tag,
+            };
+        }
+        self.append_batch(&mut bytes, true)
     }
 
     /// Number of successful data-file syncs since open, excluding segment creation.
@@ -239,7 +268,7 @@ impl Store {
     /// Search current records by keyword with native BM25.
     pub fn search_keywords(&self, text: &str, limit: usize) -> Result<Vec<String>> {
         self.ensure_available()?;
-        Ok(self.index.retrieval.lexical(text, limit))
+        self.index.retrieval.lexical(text, limit)
     }
 
     /// Rank the whole question followed by optional subquestions. Vectors come
@@ -408,7 +437,7 @@ impl Index {
             return Err(Error::Corrupt("nonconsecutive revision".into()));
         }
         self.validate(&entries)?;
-        self.install(revision, location, payload, entries);
+        self.install(revision, location, payload, entries, &mut [].iter_mut());
         Ok(())
     }
 
@@ -427,6 +456,9 @@ impl Index {
         let mut heads = HashMap::new();
         let mut new_ids = HashSet::new();
         let mut dimension = self.retrieval.dimension;
+        if entries.iter().any(|e| !e.embedding.is_empty()) {
+            self.retrieval.verify_vector_tail()?;
+        }
         for entry in entries {
             let key = entry.operation.key();
             if key.is_empty() {
@@ -478,8 +510,10 @@ impl Index {
         location: Location,
         payload: &[u8],
         entries: Vec<Entry<'_>>,
+        prepared: &mut std::slice::IterMut<'_, Option<retrieval::PreparedText>>,
     ) {
         for entry in entries {
+            let text = prepared.next().and_then(Option::take);
             let key = entry.operation.key();
             let id = match entry.operation {
                 Operation::Write {
@@ -491,12 +525,15 @@ impl Index {
                     if let Some(old) = supersedes {
                         Arc::make_mut(&mut self.retrieval).remove(old);
                     }
-                    Arc::make_mut(&mut self.retrieval).insert(
-                        id,
-                        key,
-                        body,
-                        normalize(embedding_values(entry.embedding)),
-                    );
+                    if entry.indexed {
+                        Arc::make_mut(&mut self.retrieval).insert_prepared(
+                            id,
+                            key,
+                            body,
+                            normalize(embedding_values(entry.embedding)),
+                            text.unwrap_or_else(|| retrieval::PreparedText::new(key, body)),
+                        );
+                    }
                     let span = entry.span;
                     let record = RecordLocation {
                         location: Location {

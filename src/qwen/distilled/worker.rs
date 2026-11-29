@@ -1,11 +1,15 @@
 use super::{DistilledMeta, Snapshot, Summary};
+#[cfg(test)]
+use crate::Options;
+#[cfg(test)]
+use crate::Store;
 use crate::qwen::{
     QwenModels, bind_model,
     evidence::turn,
-    views::{decode, encode, upsert},
+    views::{ViewStore, decode, encode, upsert},
 };
 use crate::retrieval::scann::{ScannBase, ScannLibrary};
-use crate::{Error, Mutation, Options, Record, Result, RevisionCursor, SharedStore, Store};
+use crate::{Error, Mutation, Record, Result, RevisionCursor, SharedStore};
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -191,16 +195,37 @@ const WINDOWS_PER_COMMIT: usize = 8;
 
 struct State {
     resume: Option<Pass>,
-    db: Store,
+    db: Arc<ViewStore>,
     snapshot: Snapshot,
     cursor: RevisionCursor,
 }
 
 impl State {
-    fn open(dir: &Path, source: &SharedStore, marker: &str) -> Result<Self> {
-        let side = dir.join(".memoryh-views-v2");
-        let mut db = Store::open(&side, Options::default())?;
-        bind_model(&side, &db, marker)?;
+    #[cfg(test)]
+    fn open(
+        dir: &Path,
+        source: &SharedStore,
+        marker: &str,
+        tokenizer: Option<&crate::qwen::yuanbao::CardTokenizer>,
+    ) -> Result<Self> {
+        Self::restore(
+            dir,
+            source,
+            marker,
+            tokenizer,
+            ViewStore::new(dir, Some(marker)),
+        )
+    }
+
+    fn restore(
+        dir: &Path,
+        source: &SharedStore,
+        marker: &str,
+        tokenizer: Option<&crate::qwen::yuanbao::CardTokenizer>,
+        backing: Arc<ViewStore>,
+    ) -> Result<Self> {
+        backing.with(|db| {
+        bind_model(&backing.dir, db, marker)?;
         let read_cursor = |r: Option<Record>| {
             r.map(|r| decode::<RevisionCursor>(&r.memory.source))
                 .transpose()
@@ -222,6 +247,7 @@ impl State {
             if !valid {
                 let mut stale: Vec<_> = db
                     .visible_keys(db.revision())?
+                    .filter(|(k,_)| *k == TARGET || *k == PROGRESS || k.starts_with("__derived__/summary/"))
                     .map(|(k, id)| Mutation::Retract {
                         key: k.into(),
                         expected_id: id.into(),
@@ -242,6 +268,7 @@ impl State {
             .map(|(k, _)| k.to_owned())
             .collect();
         let mut snapshot = Snapshot {
+            tokenizer: tokenizer.cloned(),
             through_revision: cursor.revision(),
             ..Default::default()
         };
@@ -264,7 +291,11 @@ impl State {
                 if meta.source_days.is_empty() {
                     missing.extend(meta.source_ids.iter().map(|(_, id)| id.clone()));
                 }
-                summaries.push(Summary { record, meta });
+                summaries.push(Summary {
+                    record,
+                    meta,
+                    row_bound: None,
+                });
             }
             let mut days = std::collections::HashMap::new();
             if !missing.is_empty() {
@@ -290,9 +321,10 @@ impl State {
         snapshot.index = db.index.retrieval.clone();
         Ok(Self {
             resume,
-            db,
+            db: backing.clone(),
             snapshot,
             cursor,
+        })
         })
     }
 
@@ -302,67 +334,64 @@ impl State {
         embeddings: &[Vec<f32>],
         end: RevisionCursor,
     ) -> Result<()> {
-        let mut changes = Vec::new();
-        let mut vectors = Vec::new();
-        let mut removed = Vec::new();
-        let mut added = Vec::new();
-        let version = self.db.revision() + 1;
-        let after = batch.last().expect("nonempty window batch").window.clone();
-        let mut embeddings = embeddings.iter();
-        for Extracted { window, items } in batch {
-            let prefix = window.prefix();
-            let count = items.len();
-            for (slot, (body, meta)) in items.into_iter().enumerate() {
-                let key = format!("{prefix}{slot}");
-                let op = upsert(&mut self.db, &key, version, encode(&meta)?, body)?;
-                if let Mutation::Replace { expected_id, .. } = &op {
-                    removed.push(expected_id.clone());
+        self.db.with(|db| {
+            let mut changes = Vec::new();
+            let mut vectors = Vec::new();
+            let mut removed = Vec::new();
+            let mut added = Vec::new();
+            let version = db.revision() + 1;
+            let after = batch.last().expect("nonempty window batch").window.clone();
+            let mut embeddings = embeddings.iter();
+            for Extracted { window, items } in batch {
+                let prefix = window.prefix();
+                let count = items.len();
+                for (slot, (body, meta)) in items.into_iter().enumerate() {
+                    let key = format!("{prefix}{slot}");
+                    let op = upsert(db, &key, version, encode(&meta)?, body)?;
+                    if let Mutation::Replace { expected_id, .. } = &op {
+                        removed.push(expected_id.clone());
+                    }
+                    added.push((key, meta));
+                    changes.push(op);
+                    vectors.push(Some(
+                        embeddings
+                            .next()
+                            .expect("one embedding per summary")
+                            .as_slice(),
+                    ));
                 }
-                added.push((key, meta));
-                changes.push(op);
-                vectors.push(Some(
-                    embeddings
-                        .next()
-                        .expect("one embedding per summary")
-                        .as_slice(),
-                ));
-            }
-            for slot in count..MAX_SUMMARIES {
-                let key = format!("{prefix}{slot}");
-                if let Some(r) = self.db.get(&key)? {
-                    removed.push(r.memory.id.clone());
-                    changes.push(Mutation::Retract {
-                        key,
-                        expected_id: r.memory.id,
-                    });
-                    vectors.push(None);
+                for slot in count..MAX_SUMMARIES {
+                    let key = format!("{prefix}{slot}");
+                    if let Some(r) = db.get(&key)? {
+                        removed.push(r.memory.id.clone());
+                        changes.push(Mutation::Retract {
+                            key,
+                            expected_id: r.memory.id,
+                        });
+                        vectors.push(None);
+                    }
                 }
             }
-        }
-        let pass = Pass {
-            cursor: end,
-            after: Some(after),
-        };
-        changes.push(upsert(
-            &mut self.db,
-            TARGET,
-            version,
-            encode(&pass)?,
-            String::new(),
-        )?);
-        vectors.push(None);
-        self.db.apply_with_embeddings(&changes, &vectors)?;
-        for id in removed {
-            self.snapshot.remove(&id);
-        }
-        for (key, meta) in added {
-            self.snapshot.insert(Summary {
-                record: self.db.get(&key)?.unwrap(),
-                meta,
-            });
-        }
-        self.snapshot.index = self.db.index.retrieval.clone();
-        Ok(())
+            let pass = Pass {
+                cursor: end,
+                after: Some(after),
+            };
+            changes.push(upsert(db, TARGET, version, encode(&pass)?, String::new())?);
+            vectors.push(None);
+            db.apply_with_embeddings(&changes, &vectors)?;
+            for id in removed {
+                self.snapshot.remove(&id);
+            }
+            for (key, meta) in added {
+                self.snapshot.insert(Summary {
+                    row_bound: None,
+                    record: db.get(&key)?.unwrap(),
+                    meta,
+                });
+            }
+            self.snapshot.index = db.index.retrieval.clone();
+            Ok(())
+        })
     }
 
     fn catch_up(&mut self, worker: &Worker<'_>) -> Result<()> {
@@ -419,22 +448,19 @@ impl State {
             self.replace(batch, &vectors, end)?;
             *worker.published.write().unwrap() = self.snapshot.clone();
         }
-        let version = self.db.revision() + 1;
-        let progress = upsert(
-            &mut self.db,
-            PROGRESS,
-            version,
-            encode(&end)?,
-            String::new(),
-        )?;
-        let mut finish = vec![progress];
-        if let Some(mark) = self.db.get(TARGET)? {
-            finish.push(Mutation::Retract {
-                key: TARGET.into(),
-                expected_id: mark.memory.id,
-            });
-        }
-        self.db.apply(&finish)?;
+        self.db.with(|db| {
+            let version = db.revision() + 1;
+            let progress = upsert(db, PROGRESS, version, encode(&end)?, String::new())?;
+            let mut finish = vec![progress];
+            if let Some(mark) = db.get(TARGET)? {
+                finish.push(Mutation::Retract {
+                    key: TARGET.into(),
+                    expected_id: mark.memory.id,
+                });
+            }
+            db.apply(&finish)?;
+            Ok(())
+        })?;
         {
             let mut queue = worker.repairs.lock().unwrap();
             if queue.revision == repair_revision {
@@ -472,40 +498,53 @@ impl Worker<'_> {
         heads: &im::HashMap<String, String>,
         end: RevisionCursor,
     ) -> Result<Option<Vec<Extracted>>> {
-        // A fast lane can start the next request immediately. Indexing the results restores
-        // window order before the batch and its contiguous resume cursor become durable.
+        // Keep durable replacement and checkpoint ownership at the original window.
+        let rows: Vec<_> = windows
+            .iter()
+            .map(|w| self.source.recalled_records(&w.source_ids(raw, heads)))
+            .collect::<Result<_>>()?;
+        type Pack<'a> = Vec<(usize, &'a [Record])>;
+        let mut queues: [Vec<Pack<'_>>; 2] = Default::default();
+        for (i, window) in rows.iter().enumerate() {
+            for chunk in window.chunks((STRIDE + OVERLAP) as usize) {
+                let packs =
+                    &mut queues[usize::from(crate::qwen::splitter::needs_full_window(chunk))];
+                let append = packs.last().is_some_and(|last| {
+                    let n = chunk.len() + last.iter().map(|(_, rows)| rows.len()).sum::<usize>();
+                    n <= 24
+                        && last.len() < 4
+                        && last
+                            .iter()
+                            .all(|(j, _)| windows[*j].session != windows[i].session)
+                });
+                if !append {
+                    packs.push(Vec::new());
+                }
+                packs.last_mut().unwrap().push((i, chunk));
+            }
+        }
+        let packs: Vec<_> = queues.into_iter().flatten().collect();
         let next = AtomicUsize::new(0);
-        let lane = || -> Result<Vec<(usize, Extracted)>> {
+        let lane = || -> Result<Vec<_>> {
             let mut collected = Vec::new();
             while !self.stop.load(Ordering::Acquire) {
                 let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(window) = windows.get(i) else { break };
-                let ids = window.source_ids(raw, heads);
-                let rows = self.source.recalled_records(&ids)?;
-                let mut items = Vec::new();
-                for chunk in rows.chunks((STRIDE + OVERLAP) as usize) {
-                    let drafts = self
-                        .models
-                        .splitter
-                        .distill(chunk, end.revision(), self.stop);
-                    if self.stop.load(Ordering::Acquire) {
-                        return Ok(collected);
-                    }
-                    items.extend(drafts?);
+                let Some(pack) = packs.get(i) else { break };
+                let blocks: Vec<_> = pack.iter().map(|(_, rows)| *rows).collect();
+                let result = self
+                    .models
+                    .splitter
+                    .distill(&blocks, end.revision(), self.stop);
+                if self.stop.load(Ordering::Acquire) {
+                    break;
                 }
-                items.truncate(MAX_SUMMARIES);
-                collected.push((
-                    i,
-                    Extracted {
-                        window: window.clone(),
-                        items,
-                    },
-                ));
+                let items = result?;
+                collected.push((i, items));
             }
             Ok(collected)
         };
         let mut results = thread::scope(|scope| -> Result<_> {
-            let lanes = self.models.splitter.router.lanes().min(windows.len());
+            let lanes = self.models.splitter.router.lanes().min(packs.len());
             let others: Vec<_> = (1..lanes).map(|_| scope.spawn(lane)).collect();
             let mut results = lane()?;
             for other in others {
@@ -513,19 +552,36 @@ impl Worker<'_> {
             }
             Ok(results)
         })?;
-        if results.len() != windows.len() {
+        if results.len() != packs.len() {
             return Ok(None);
         }
         results.sort_unstable_by_key(|(i, _)| *i);
-        Ok(Some(results.into_iter().map(|(_, item)| item).collect()))
+        let mut batch: Vec<_> = windows
+            .iter()
+            .cloned()
+            .map(|window| Extracted {
+                window,
+                items: Vec::new(),
+            })
+            .collect();
+        for (i, groups) in results {
+            for ((window, _), items) in packs[i].iter().zip(groups) {
+                batch[*window].items.extend(items);
+                batch[*window].items.truncate(MAX_SUMMARIES);
+            }
+        }
+        Ok(Some(batch))
     }
 }
 
 // A burst of single-turn commits belongs to the same conversation window.
 // Flush short/quiet sessions too. Bound the wait when writes are continuous.
-fn coalesce(rx: &mpsc::Receiver<()>) -> bool {
+fn coalesce(rx: &mpsc::Receiver<()>, flush: &AtomicBool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
+        if flush.swap(false, Ordering::AcqRel) {
+            return true;
+        }
         let wait = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(1));
@@ -544,6 +600,7 @@ pub(in crate::qwen) struct Distiller {
     published: Arc<RwLock<Snapshot>>,
     stop: Arc<AtomicBool>,
     repairs: Arc<Mutex<Repairs>>,
+    flush: Arc<AtomicBool>,
     signal: Option<mpsc::SyncSender<()>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -552,6 +609,7 @@ impl Distiller {
     pub(in crate::qwen) fn open(
         dir: &Path,
         source: SharedStore,
+        backing: Arc<ViewStore>,
         models: QwenModels,
         library: Arc<ScannLibrary>,
     ) -> Result<Self> {
@@ -562,6 +620,8 @@ impl Distiller {
         let (state, stopping) = (published.clone(), stop.clone());
         let repairs = Arc::new(Mutex::new(Repairs::default()));
         let pending = repairs.clone();
+        let flush = Arc::new(AtomicBool::new(false));
+        let urgent = flush.clone();
         let worker = thread::Builder::new()
             .name("memoryh-distill".into())
             .spawn(move || {
@@ -593,7 +653,13 @@ impl Distiller {
                     retry = false;
                     let result = (|| {
                         if active.is_none() {
-                            let mut loaded = State::open(&dir, &source, models.encoder.marker())?;
+                            let mut loaded = State::restore(
+                                &dir,
+                                &source,
+                                models.encoder.marker(),
+                                models.card_tokenizer.as_ref(),
+                                backing.clone(),
+                            )?;
                             *state.write().unwrap() = loaded.snapshot.clone();
                             loaded.snapshot.base =
                                 Arc::new(ScannBase::build(&library, &loaded.snapshot.index)?);
@@ -601,7 +667,11 @@ impl Distiller {
                             active = Some(loaded);
                         }
                         let state = active.as_mut().unwrap();
-                        if state.cursor != source.journal_end()? && !coalesce(&rx) {
+                        let immediate = urgent.swap(false, Ordering::AcqRel);
+                        if !immediate
+                            && state.cursor != source.journal_end()?
+                            && !coalesce(&rx, &urgent)
+                        {
                             return Ok(());
                         }
                         state.catch_up(&worker)
@@ -617,19 +687,23 @@ impl Distiller {
             published,
             stop,
             repairs,
+            flush,
             signal: Some(tx),
             worker: Some(worker),
         };
-        this.notify();
+        this.notify(true);
         Ok(this)
     }
 
-    pub(in crate::qwen) fn notify(&self) {
+    pub(in crate::qwen) fn notify(&self, immediate: bool) {
+        if immediate {
+            self.flush.store(true, Ordering::Release);
+        }
         let _ = self.signal.as_ref().unwrap().try_send(());
     }
     pub(in crate::qwen) fn repair(&self, revision: u64, keys: &[String]) {
         if !keys.is_empty() && self.repairs.lock().unwrap().request(revision, keys) {
-            self.notify();
+            self.notify(true);
         }
     }
 
@@ -670,17 +744,15 @@ mod tests {
             store
         };
         let source = raw(dir.path(), "I play the oboe.");
-        let mut state = State::open(dir.path(), &source, crate::qwen::MODEL_MARKER).unwrap();
+        let mut state = State::open(dir.path(), &source, crate::qwen::MODEL_MARKER, None).unwrap();
         let end = source.journal_end().unwrap();
-        let target = upsert(
-            &mut state.db,
-            TARGET,
-            1,
-            encode(&end).unwrap(),
-            String::new(),
-        )
-        .unwrap();
-        state.db.apply(&[target]).unwrap();
+        state
+            .db
+            .with(|db| {
+                let target = upsert(db, TARGET, 1, encode(&end)?, String::new())?;
+                db.apply(&[target])
+            })
+            .unwrap();
         let meta = DistilledMeta {
             domain: crate::qwen::FacetDomain::Other,
             kind: super::super::DistilledKind::Preference,
@@ -709,19 +781,25 @@ mod tests {
             )
             .unwrap();
         drop(state);
-        let reopened = State::open(dir.path(), &source, crate::qwen::MODEL_MARKER).unwrap();
+        let reopened = State::open(dir.path(), &source, crate::qwen::MODEL_MARKER, None).unwrap();
         let pass = reopened.resume.as_ref().unwrap();
         assert!(pass.covers(&Window::of("D1:0").0, 1));
         assert!(pass.covers(&Window::of("D1:20").0, 1));
         assert_eq!(
-            reopened.db.revision(),
+            reopened.db.with(|db| Ok(db.revision())).unwrap(),
             2,
             "two windows share one commit after the initial checkpoint"
         );
         assert!(!pass.covers(&Window::of("D1:0").0, 2));
         assert!(!pass.covers(&Window::of("D2:0").0, 1));
         assert_eq!(reopened.cursor.revision(), 0);
-        let id = reopened.snapshot.index.lexical("oboe", 1).pop().unwrap();
+        let id = reopened
+            .snapshot
+            .index
+            .lexical("oboe", 1)
+            .unwrap()
+            .pop()
+            .unwrap();
         assert_eq!(
             reopened.snapshot.index.embedding_of(&id).unwrap().len(),
             crate::qwen::encoder::DIMENSION
@@ -738,9 +816,17 @@ mod tests {
             other.path().join(".memoryh-views-v2"),
         )
         .unwrap();
-        let restored = State::open(other.path(), &unrelated, crate::qwen::MODEL_MARKER).unwrap();
+        let restored =
+            State::open(other.path(), &unrelated, crate::qwen::MODEL_MARKER, None).unwrap();
         assert!(restored.snapshot.entries.is_empty());
-        assert!(restored.snapshot.index.lexical("oboe", 1).is_empty());
+        assert!(
+            restored
+                .snapshot
+                .index
+                .lexical("oboe", 1)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

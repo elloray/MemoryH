@@ -13,8 +13,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Index, RecordLocation, Result, Version, log, retrieval::sealed};
 
-const MAGIC: &[u8; 8] = b"MHIDX002";
+const MAGIC: &[u8; 8] = b"MHIDX003";
+const LEGACY: &[u8; 8] = b"MHIDX002";
 const FOOTER: usize = 20;
+const CHECK_BYTES: usize = 64 * 1024;
+
+struct Integrity {
+    end: usize,
+    blocks: Vec<(u32, std::sync::OnceLock<bool>)>,
+}
+
+impl Integrity {
+    fn verify(&self, map: &Mmap, start: usize, end: usize) -> Result<()> {
+        if start == end {
+            return Ok(());
+        }
+        for i in start / CHECK_BYTES..end.div_ceil(CHECK_BYTES) {
+            let (crc, verified) = &self.blocks[i];
+            if !verified.get_or_init(|| {
+                crc32fast::hash(&map[i * CHECK_BYTES..self.end.min((i + 1) * CHECK_BYTES)]) == *crc
+            }) {
+                return Err(Error::Corrupt("checkpoint block checksum mismatch".into()));
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Copy, Clone, Serialize, Deserialize)]
 pub(crate) struct Span {
@@ -23,12 +47,16 @@ pub(crate) struct Span {
 }
 
 pub(crate) struct Mapping {
+    pub(crate) wal_backed: bool,
+    pub(crate) wal: WalMapping,
     file: Arc<Mmap>,
     data_end: usize,
+    integrity: Option<Arc<Integrity>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Mapped<T> {
+    integrity: Option<Arc<Integrity>>,
     mapping: Arc<Mmap>,
     start: usize,
     end: usize,
@@ -36,19 +64,26 @@ pub(crate) struct Mapped<T> {
 }
 
 impl<T: Pod> Mapped<T> {
+    pub(crate) fn verify(&self) -> Result<()> {
+        if let Some(i) = &self.integrity {
+            i.verify(&self.mapping, self.start, self.end)?;
+        }
+        Ok(())
+    }
     pub(crate) fn as_slice(&self) -> &[T] {
         bytemuck::cast_slice(&self.mapping[self.start..self.end])
     }
 }
 
 impl Mapping {
-    fn open(file: &File, data_end: usize) -> Result<Self> {
-        // The lock holder publishes by rename and never mutates this inode.
-        let map = unsafe { memmap2::MmapOptions::new().len(data_end.max(1)).map(file)? };
-        Ok(Self {
+    fn new(map: Mmap, data_end: usize, dir: &Path, through_segment: u64, wal_backed: bool) -> Self {
+        Self {
+            integrity: None,
             file: Arc::new(map),
             data_end,
-        })
+            wal: WalMapping::new(dir, through_segment),
+            wal_backed,
+        }
     }
 
     pub(crate) fn array<T: Pod>(&self, span: Span) -> Result<Mapped<T>> {
@@ -62,6 +97,7 @@ impl Mapping {
         bytemuck::try_cast_slice::<_, T>(&self.file[start..end])
             .map_err(|_| Error::Corrupt("invalid checkpoint array layout".into()))?;
         Ok(Mapped {
+            integrity: self.integrity.clone(),
             mapping: self.file.clone(),
             start,
             end,
@@ -70,17 +106,69 @@ impl Mapping {
     }
 }
 
+pub(crate) struct WalMapping {
+    dir: PathBuf,
+    through_segment: u64,
+    segments: std::cell::RefCell<std::collections::HashMap<u64, Arc<Mmap>>>,
+}
+impl WalMapping {
+    fn new(dir: &Path, through_segment: u64) -> Self {
+        Self {
+            dir: dir.into(),
+            through_segment,
+            segments: Default::default(),
+        }
+    }
+    pub(crate) fn vector(
+        &self,
+        segment: u64,
+        offset: u64,
+        dim: usize,
+    ) -> Result<(Arc<Mmap>, usize)> {
+        let invalid = || Error::Corrupt("invalid WAL vector reference".into());
+        if segment == 0 || segment > self.through_segment {
+            return Err(invalid());
+        }
+        let mut segments = self.segments.borrow_mut();
+        let map = match segments.entry(segment) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let wal = File::open(log::segment_path(&self.dir, segment))?;
+                // Only sealed WAL segments are referenced. Publication and reads share the directory lock.
+                e.insert(Arc::new(unsafe { Mmap::map(&wal)? }))
+            }
+        };
+        let start = usize::try_from(offset).map_err(|_| invalid())?;
+        if start < 4 || start.checked_add(dim * 4).is_none_or(|end| end > map.len()) {
+            return Err(invalid());
+        }
+        Ok((map.clone(), start))
+    }
+}
+
 pub(crate) struct Writer<'a> {
+    pub(crate) wal: WalMapping,
     output: BufWriter<&'a mut File>,
     hash: crc32fast::Hasher,
+    checks: Vec<u32>,
     position: u64,
 }
 
 impl Writer<'_> {
     fn bytes(&mut self, data: &[u8]) -> Result<()> {
         self.output.write_all(data)?;
-        self.hash.update(data);
-        self.position += data.len() as u64;
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            let n = remaining
+                .len()
+                .min(CHECK_BYTES - self.position as usize % CHECK_BYTES);
+            self.hash.update(&remaining[..n]);
+            self.position += n as u64;
+            remaining = &remaining[n..];
+            if (self.position as usize).is_multiple_of(CHECK_BYTES) {
+                self.checks.push(std::mem::take(&mut self.hash).finalize());
+            }
+        }
         Ok(())
     }
 
@@ -166,25 +254,70 @@ fn read_checkpoint(
     let file = unsafe { Mmap::map(&descriptor)? };
     let invalid = || Error::Corrupt("invalid segment checkpoint".into());
     let end = file.len().checked_sub(FOOTER).ok_or_else(invalid)?;
-    if &file[end + 12..] != MAGIC {
+    let wal_backed = &file[end + 12..] == MAGIC;
+    if !wal_backed && &file[end + 12..] != LEGACY {
         return Err(invalid());
     }
     let data_end = u64::from_le_bytes(file[end..end + 8].try_into().unwrap());
     let checksum = u32::from_le_bytes(file[end + 8..end + 12].try_into().unwrap());
-    if data_end > end as u64 || crc32fast::hash(&file[..end + 8]) != checksum {
+    let data_end = usize::try_from(data_end).map_err(|_| invalid())?;
+    if data_end > end {
         return Err(invalid());
     }
+    let crc_start = if wal_backed { data_end } else { 0 };
+    if crc32fast::hash(&file[crc_start..end + 8]) != checksum {
+        return Err(invalid());
+    }
+    let (meta_end, integrity) = if wal_backed {
+        let n = data_end.div_ceil(CHECK_BYTES);
+        let meta_end = end
+            .checked_sub(8 + n * 4)
+            .filter(|&m| m >= data_end)
+            .ok_or_else(invalid)?;
+        let stamp = u64::from_le_bytes(file[end - 8..end].try_into().unwrap());
+        let blocks = file[meta_end..end - 8]
+            .chunks_exact(4)
+            .map(|bytes| {
+                (
+                    u32::from_le_bytes(bytes.try_into().unwrap()),
+                    Default::default(),
+                )
+            })
+            .collect();
+        let integrity = Arc::new(Integrity {
+            end: data_end,
+            blocks,
+        });
+        // A changed timestamp requests eager recovery. It is only a hint: every
+        // mapped posting still verifies its own blocks on first access.
+        if descriptor
+            .metadata()?
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            != Some(std::time::Duration::from_secs(stamp))
+        {
+            integrity.verify(&file, 0, data_end)?;
+        }
+        (meta_end, Some(integrity))
+    } else {
+        (end, None)
+    };
     let meta: Metadata = bincode::DefaultOptions::new()
-        .with_limit((end - data_end as usize) as u64)
-        .deserialize(&file[data_end as usize..end])
+        .with_limit((meta_end - data_end) as u64)
+        .deserialize(&file[data_end..meta_end])
         .map_err(|_| invalid())?;
     if meta.source != *src || meta.previous != previous || meta.through.0 <= previous.0 {
         return Err(invalid());
     }
-    // CRC verification touched every page. Use a fresh, demand-paged view
-    // for the lifetime of the index instead of retaining that resident scan.
-    drop(file);
-    let mapping = Mapping::open(&descriptor, data_end as usize)?;
+    let mut mapping = Mapping::new(
+        file,
+        data_end,
+        path.parent().unwrap(),
+        src.segment,
+        wal_backed,
+    );
+    mapping.integrity = integrity;
     Ok((meta.edits, meta.through, meta.retrieval.load(&mapping)?))
 }
 
@@ -260,13 +393,16 @@ impl Index {
             .rand_bytes(0)
             .tempfile_in(dir)?;
         let mut writer = Writer {
+            wal: WalMapping::new(dir, segment),
             output: BufWriter::new(tmp.as_file_mut()),
             hash: Default::default(),
+            checks: Vec::new(),
             position: 0,
         };
         let retrieval = self.retrieval.save_segment(
             delta.edits.iter().filter_map(|e| e.id.as_deref()),
             delta.first_generation,
+            &self.by_id,
             &mut writer,
         )?;
         let start = writer.position;
@@ -280,18 +416,36 @@ impl Index {
         let metadata = bincode::DefaultOptions::new()
             .serialize(&meta)
             .map_err(|e| Error::Corrupt(e.to_string()))?;
-        writer.bytes(&metadata)?;
-        writer.bytes(&start.to_le_bytes())?;
-        writer
-            .output
-            .write_all(&std::mem::take(&mut writer.hash).finalize().to_le_bytes())?;
+        if !start.is_multiple_of(CHECK_BYTES as u64) {
+            writer
+                .checks
+                .push(std::mem::take(&mut writer.hash).finalize());
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut crc = crc32fast::Hasher::new();
+        for data in [
+            &metadata[..],
+            bytemuck::cast_slice(&writer.checks),
+            &stamp.to_le_bytes(),
+            &start.to_le_bytes(),
+        ] {
+            writer.output.write_all(data)?;
+            crc.update(data);
+        }
+        writer.output.write_all(&crc.finalize().to_le_bytes())?;
         writer.output.write_all(MAGIC)?;
         writer.output.flush()?;
         drop(writer);
+        tmp.as_file()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(stamp))?;
         tmp.as_file().sync_all()?;
         // The writer already owns the decoded directory. Install its mapped
         // arrays without decoding a second copy of all the document metadata.
-        let mapping = Mapping::open(tmp.as_file(), start as usize)?;
+        let map = unsafe { Mmap::map(tmp.as_file())? };
+        let mapping = Mapping::new(map, start as usize, dir, segment, true);
         let loaded = meta.retrieval.load(&mapping)?;
         tmp.persist(path_for(dir, segment)).map_err(|e| e.error)?;
         log::sync_directory(dir)?;
@@ -364,7 +518,7 @@ mod tests {
         store
             .apply(&[Mutation::Put(memory(137, "tail".into()))])
             .unwrap();
-        assert_eq!(earlier.lexical("term3", 200).len(), 19);
+        assert_eq!(earlier.lexical("term3", 200).unwrap().len(), 19);
         let expected = rank(&mut store);
         let verify = |store: &mut Store| {
             assert_eq!(store.revision(), 3);
@@ -427,6 +581,38 @@ mod tests {
     }
 
     #[test]
+    fn changed_posting_with_preserved_timestamp_is_rejected_on_first_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Options {
+            segment_bytes: 64,
+            ..Default::default()
+        };
+        let mut store = Store::open(dir.path(), opts.clone()).unwrap();
+        for i in 0..2 {
+            store
+                .apply(&[Mutation::Put(Memory {
+                    id: i.to_string(),
+                    key: i.to_string(),
+                    body: "term ".repeat(50),
+                    source: String::new(),
+                })])
+                .unwrap();
+        }
+        drop(store);
+        let path = path_for(dir.path(), 1);
+        let mut f = File::options().read(true).write(true).open(&path).unwrap();
+        let stamp = f.metadata().unwrap().modified().unwrap();
+        f.write_all(&[123]).unwrap();
+        f.set_modified(stamp).unwrap();
+        drop(f);
+        let reopened = Store::open(dir.path(), opts).unwrap();
+        assert!(matches!(
+            reopened.search_keywords("term", 1),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    #[test]
     fn valid_replacement_wal_invalidates_later_checkpoints_from_the_old_history() {
         let current = tempfile::tempdir().unwrap();
         let replacement = tempfile::tempdir().unwrap();
@@ -457,9 +643,22 @@ mod tests {
         let mut reopened = Store::open(current.path(), options).unwrap();
         assert_eq!(reopened.revision(), 3);
         assert_eq!(reopened.get("first").unwrap().unwrap().memory.body, "ocean");
-        assert_eq!(reopened.index.retrieval.lexical("ocean", 1), ["first"]);
-        assert!(reopened.index.retrieval.lexical("ember", 1).is_empty());
-        assert_eq!(reopened.index.retrieval.lexical("next", 1), ["second"]);
+        assert_eq!(
+            reopened.index.retrieval.lexical("ocean", 1).unwrap(),
+            ["first"]
+        );
+        assert!(
+            reopened
+                .index
+                .retrieval
+                .lexical("ember", 1)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reopened.index.retrieval.lexical("next", 1).unwrap(),
+            ["second"]
+        );
         assert_ne!(fs::read(second).unwrap(), old_index);
     }
 
@@ -516,7 +715,7 @@ mod tests {
             let _wal = log::Log::open(&directory, opts.segment_bytes, &mut index).unwrap();
             let elapsed = now.elapsed();
             assert_eq!(index.revision, rows.div_ceil(256) as u64);
-            let hits = index.retrieval.lexical("project837", 10);
+            let hits = index.retrieval.lexical("project837", 10).unwrap();
             let rss = std::process::Command::new("ps")
                 .args(["-o", "rss=", "-p", &std::process::id().to_string()])
                 .output()

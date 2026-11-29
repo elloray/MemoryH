@@ -239,6 +239,11 @@ impl HopSearch<'_> {
         let old: std::collections::HashSet<_> =
             original.iter().map(|r| r.memory.id.as_str()).collect();
         // Admit complete groups. An original already scored in hop one costs no new pair.
+        let budget = if self.store.models.yuanbao {
+            self.store.models.main_limit.min(24)
+        } else {
+            48
+        };
         let mut selected = Vec::new();
         let mut seen = old.clone();
         for id in &expansion.priority {
@@ -250,7 +255,7 @@ impl HopSearch<'_> {
                 .iter()
                 .filter(|id| !seen.contains(id.as_str()))
                 .count();
-            if selected.len() + cost > 32 {
+            if selected.len() + cost > budget * 2 / 3 {
                 continue;
             }
             for member in group {
@@ -276,16 +281,16 @@ impl HopSearch<'_> {
             }
         }
         out.records = self.read.records(&selected, &expansion)?;
-        let capacity = 48 - out.records.len();
+        let capacity = budget - out.records.len();
         for chunk in raw_ids.chunks(capacity.max(1)) {
-            if out.records.len() == 48 {
+            if out.records.len() == budget {
                 break;
             }
             out.records.extend(
                 self.read
                     .records(chunk, &expansion)?
                     .into_iter()
-                    .take(48 - out.records.len()),
+                    .take(budget - out.records.len()),
             );
         }
         for (id, children) in expansion.groups {
@@ -321,11 +326,11 @@ impl HopSearch<'_> {
         for q in &questions {
             pairs.extend(delta.iter().map(|d| (q.as_str(), d.as_str())));
         }
-        let mut scores = self.store.models.reranker.lock().unwrap().score_timed(
-            &pairs,
-            &mut out.scoring,
-            &mut out.pairs,
-        )?;
+        let mut scores =
+            self.store
+                .models
+                .reranker
+                .score_timed(&pairs, &mut out.scoring, &mut out.pairs)?;
         let aspect_scores = scores.split_off(delta.len());
         out.direct = scores;
         let per_query = delta.len();

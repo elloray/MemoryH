@@ -1,4 +1,5 @@
 //! Framed transport for the native Metal embedding and reranking workers.
+mod native;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -15,13 +16,22 @@ pub(super) struct Mps {
 }
 
 pub(super) struct Worker {
-    child: Child,
-    input: ChildStdin,
-    output: ChildStdout,
+    backend: Backend,
     legacy_prefix: Option<Vec<u32>>,
     pub(super) grouped: bool,
     ragged: bool,
     q8: bool,
+}
+
+enum Backend {
+    Native(native::Native),
+    Pipe(Pipe),
+}
+
+struct Pipe {
+    input: ChildStdin,
+    output: ChildStdout,
+    child: Child,
 }
 
 impl Mps {
@@ -85,6 +95,22 @@ impl Mps {
 
 impl Worker {
     fn open(dir: &Path, embedding: bool) -> Result<Self> {
+        let library = dir.join("libmemoryh-ggml-ffi.dylib");
+        if library.try_exists()? {
+            let model = dir.join(if embedding {
+                "qwen-embedding.gguf"
+            } else {
+                "yuanbao.gguf"
+            });
+            let native = native::Native::open(&library, &model, embedding)?;
+            return Ok(Self {
+                q8: native.q8,
+                backend: Backend::Native(native),
+                grouped: true,
+                ragged: true,
+                legacy_prefix: None,
+            });
+        }
         let ggml = dir.join("memoryh-ggml").is_file();
         let name = if ggml {
             "memoryh-ggml"
@@ -118,17 +144,20 @@ impl Worker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let mut worker = Self {
+        let mut pipe = Pipe {
             input: child.stdin.take().unwrap(),
             output: child.stdout.take().unwrap(),
             child,
+        };
+        let mut hello = [0; 4];
+        pipe.output.read_exact(&mut hello)?;
+        let mut worker = Self {
+            backend: Backend::Pipe(pipe),
             legacy_prefix: None,
             grouped: false,
             ragged: ggml,
             q8: false,
         };
-        let mut hello = [0; 4];
-        worker.output.read_exact(&mut hello)?;
         if ggml {
             worker.q8 = embedding && &hello == b"GGEQ";
             if !worker.q8 && hello != *(if embedding { b"GGE1" } else { b"GGR1" }) {
@@ -151,6 +180,10 @@ impl Worker {
     }
 
     pub(super) fn prefix(&mut self, ids: &[u32]) -> Result<()> {
+        let pipe = match &mut self.backend {
+            Backend::Native(n) => return n.prefix(ids),
+            Backend::Pipe(p) => p,
+        };
         if let Some(legacy) = &mut self.legacy_prefix {
             legacy.clear();
             legacy.extend_from_slice(ids);
@@ -159,12 +192,16 @@ impl Worker {
             frame.extend_from_slice(&0_u32.to_le_bytes());
             frame.extend_from_slice(&(ids.len() as u32).to_le_bytes());
             frame.extend(ids.iter().flat_map(|id| id.to_le_bytes()));
-            self.input.write_all(&frame)?;
+            pipe.input.write_all(&frame)?;
         }
         Ok(())
     }
 
     pub(super) fn send(&mut self, tails: &[Vec<u32>]) -> Result<()> {
+        let pipe = match &mut self.backend {
+            Backend::Native(n) => return n.send(tails),
+            Backend::Pipe(p) => p,
+        };
         let width = tails.iter().map(Vec::len).max().unwrap();
         let mut request =
             Vec::with_capacity(8 + 4 * tails.iter().map(|row| 1 + row.len()).sum::<usize>());
@@ -194,8 +231,8 @@ impl Worker {
                 request.extend(tail.iter().flat_map(|id| id.to_le_bytes()));
             }
         }
-        self.input.write_all(&request)?;
-        self.input.flush()?;
+        pipe.input.write_all(&request)?;
+        pipe.input.flush()?;
         Ok(())
     }
 
@@ -204,16 +241,24 @@ impl Worker {
     }
 
     pub(super) fn receive_group(&mut self, count: usize) -> Result<Vec<f32>> {
+        let pipe = match &mut self.backend {
+            Backend::Native(n) => return n.drain(count),
+            Backend::Pipe(p) => p,
+        };
         if self.grouped {
-            self.input.write_all(&[0; 8])?;
-            self.input.flush()?;
+            pipe.input.write_all(&[0; 8])?;
+            pipe.input.flush()?;
         }
         self.receive_values(count)
     }
 
     pub(super) fn receive_values(&mut self, count: usize) -> Result<Vec<f32>> {
+        let pipe = match &mut self.backend {
+            Backend::Native(n) => return n.drain(count),
+            Backend::Pipe(p) => p,
+        };
         let mut bytes = vec![0; count * 4];
-        self.output.read_exact(&mut bytes)?;
+        pipe.output.read_exact(&mut bytes)?;
         Ok(bytes
             .chunks_exact(4)
             .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
@@ -221,7 +266,7 @@ impl Worker {
     }
 }
 
-impl Drop for Worker {
+impl Drop for Pipe {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -303,16 +348,23 @@ exec cat >/dev/null
             logits
         };
         let reference = score(&mut mps);
-        let first_pid = mps.worker.as_ref().unwrap().child.id();
+        let pid = |m: &Mps| match &m.worker.as_ref().unwrap().backend {
+            Backend::Pipe(p) => p.child.id(),
+            _ => panic!("requires a pipe worker"),
+        };
+        let first_pid = pid(&mps);
         let err = mps.run(|worker| {
             worker.prefix(&[70])?;
             worker.send(&[vec![80]])?;
-            worker.child.kill()?;
-            worker.child.wait()?;
+            let Backend::Pipe(p) = &mut worker.backend else {
+                unreachable!()
+            };
+            p.child.kill()?;
+            p.child.wait()?;
             worker.send(&[vec![2]])
         });
         assert!(err.is_err());
-        assert_ne!(mps.worker.as_ref().unwrap().child.id(), first_pid);
+        assert_ne!(pid(&mps), first_pid);
         assert_eq!(score(&mut mps), reference);
     }
 }

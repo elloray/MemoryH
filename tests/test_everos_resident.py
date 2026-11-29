@@ -172,7 +172,9 @@ class ResidentRunTest(unittest.TestCase):
                             names = {"memoryh-ggml"} if ggml else {"yuanbao-mps-v2", "yuanbao-mps-sdpa"}
                             if parent == str(proc.pid) and Path(exe).name in names:
                                 pids.append(pid)
-                        self.assertEqual(len(pids), 2 if ggml else 1)
+                        in_process = ggml and (Path(ggml) / "libmemoryh-ggml-ffi.dylib").is_file()
+                        expected = (0 if in_process else 2) if ggml else 1
+                        self.assertEqual(len(pids), expected)
                         return sorted(pids)
 
                     def search(question="What is my notebook token?"):

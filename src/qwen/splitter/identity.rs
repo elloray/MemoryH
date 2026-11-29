@@ -1,5 +1,6 @@
 use super::{CompletionError, InventoryFact, LlmRole, Splitter};
 use crate::Result;
+use rayon::prelude::*;
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
@@ -70,58 +71,12 @@ impl Splitter {
                 }
             });
         }
-        for batch in ambiguous.chunks(4) {
-            if Instant::now() >= deadline {
-                break;
-            }
-            // Each question can select only a shortlisted earlier source or zero.
-            // Shared candidates appear once in the prompt for the whole batch.
-            let mut evidence = BTreeMap::new();
-            let mut properties = BTreeMap::new();
-            for (i, candidates) in batch {
-                let mut permitted = vec![0];
-                permitted.extend(candidates.iter().map(|j| j + 1));
-                properties.insert(
-                    (i + 1).to_string(),
-                    json!({"type":"integer","enum":permitted}),
-                );
-                for &j in std::iter::once(i).chain(candidates) {
-                    evidence.entry(j + 1).or_insert_with(|| {
-                        let f = &pending[j].1;
-                        json!([
-                            f.label,
-                            f.quote.chars().take(110).collect::<String>(),
-                            f.session,
-                            f.event_day.map(|d| d.to_string())
-                        ])
-                    });
-                }
-            }
-            let input = json!({"question":query, "items":evidence,
-                "compare":batch.iter().map(|(i, js)| json!([i+1, js.iter().map(|j|j+1).collect::<Vec<_>>()])).collect::<Vec<_>>()});
-            let schema = json!({"type":"object","properties":properties,
-                "required":properties.keys().collect::<Vec<_>>(),"additionalProperties":false});
-            let result = match self.complete(LlmRole::Inventory,
-                "For each comparison, return the ID of an earlier item only if both describe the very same instance. Otherwise return 0. Use the label, quotation, session and occurrence date. Separate distinct items and different occurrences of a recurring event.",
-                &input.to_string(), schema, 96, Some((deadline, self.chunk_timeout)),
-            ) {
-                Ok(output) => output,
-                Err(CompletionError::Timeout | CompletionError::Truncated) => continue,
-                Err(CompletionError::Failed(error)) => return Err(error),
-            };
-            for (i, candidates) in batch {
-                let selected = result[(i + 1).to_string()]
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| super::split_error("invalid batched identity match"))?;
-                decisions[*i] = if selected == 0 {
-                    Decision::New
-                } else if candidates.contains(&(selected - 1)) {
-                    Decision::Same(selected - 1)
-                } else {
-                    return Err(super::split_error("identity outside shortlist"));
-                };
-            }
+        let updates = ambiguous
+            .par_chunks(4)
+            .map(|batch| self.compare_batch(query, pending, batch, deadline))
+            .collect::<Result<Vec<_>>>()?;
+        for (i, decision) in updates.into_iter().flatten() {
+            decisions[i] = decision;
         }
         let mut days: Vec<_> = pending.iter().map(|(_, f)| f.event_day).collect();
         let mut roots: Vec<Option<usize>> = Vec::with_capacity(pending.len());
@@ -158,5 +113,67 @@ impl Splitter {
             identities.push(identity);
         }
         Ok(identities)
+    }
+    fn compare_batch(
+        &self,
+        query: &str,
+        pending: &[(usize, InventoryFact)],
+        batch: &[(usize, Vec<usize>)],
+        deadline: Instant,
+    ) -> Result<Vec<(usize, Decision)>> {
+        if Instant::now() >= deadline {
+            return Ok(Vec::new());
+        }
+        // Each question can select only a shortlisted earlier source or zero.
+        // Shared candidates appear once in the prompt for the whole batch.
+        let mut evidence = BTreeMap::new();
+        let mut properties = BTreeMap::new();
+        for (i, candidates) in batch {
+            let mut permitted = vec![0];
+            permitted.extend(candidates.iter().map(|j| j + 1));
+            properties.insert(
+                (i + 1).to_string(),
+                json!({"type":"integer","enum":permitted}),
+            );
+            for &j in std::iter::once(i).chain(candidates) {
+                evidence.entry(j + 1).or_insert_with(|| {
+                    let f = &pending[j].1;
+                    json!([
+                        f.label,
+                        f.quote.chars().take(110).collect::<String>(),
+                        f.session,
+                        f.event_day.map(|d| d.to_string())
+                    ])
+                });
+            }
+        }
+        let input = json!({"question":query, "items":evidence,
+                "compare":batch.iter().map(|(i, js)| json!([i+1, js.iter().map(|j|j+1).collect::<Vec<_>>()])).collect::<Vec<_>>()});
+        let schema = json!({"type":"object","properties":properties,
+                "required":properties.keys().collect::<Vec<_>>(),"additionalProperties":false});
+        let result = match self.complete(LlmRole::Inventory,
+                "For each comparison, return the ID of an earlier item only if both describe the very same instance. Otherwise return 0. Use the label, quotation, session and occurrence date. Separate distinct items and different occurrences of a recurring event.",
+                &input.to_string(), schema, 96, Some((deadline, self.chunk_timeout)),
+            ) {
+                Ok(output) => output,
+                Err(CompletionError::Timeout | CompletionError::Truncated) => return Ok(Vec::new()),
+                Err(CompletionError::Failed(error)) => return Err(error),
+            };
+        let mut updates = Vec::with_capacity(batch.len());
+        for (i, candidates) in batch {
+            let selected = result[(i + 1).to_string()]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| super::split_error("invalid batched identity match"))?;
+            let decision = if selected == 0 {
+                Decision::New
+            } else if candidates.contains(&(selected - 1)) {
+                Decision::Same(selected - 1)
+            } else {
+                return Err(super::split_error("identity outside shortlist"));
+            };
+            updates.push((*i, decision));
+        }
+        Ok(updates)
     }
 }

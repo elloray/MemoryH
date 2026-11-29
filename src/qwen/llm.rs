@@ -174,11 +174,6 @@ impl ModelRouter {
     pub fn adapter(&self, role: LlmRole) -> &dyn LlmAdapter {
         self.roles.get(&role).unwrap_or(&self.default).as_ref()
     }
-    pub(super) fn all_foreground_local(&self) -> bool {
-        [LlmRole::Plan, LlmRole::FollowUp, LlmRole::Inventory]
-            .into_iter()
-            .all(|r| self.adapter(r).resource_kind() == ResourceKind::LocalGpu)
-    }
     pub(super) fn lanes(&self) -> usize {
         if self.adapter(LlmRole::Distill).resource_kind() == ResourceKind::LocalGpu {
             2

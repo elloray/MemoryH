@@ -26,7 +26,7 @@ fn grounding_checks_every_quote_version_date_and_window() {
             memory: memory("D1:1", "id1", "2024-02-28", "明天换新的软木垫。"),
         },
     ];
-    let lines = lines(&rows);
+    let lines = lines(&rows, rows.len());
     let good = json!({"kind":"foresight","body":"2 月 29 日给长笛换软木垫。","event_date":"2024-02",
         "valid_from":"2024-02-29","valid_until":"2024-02-29","limit_quote":"明天","topics":["长笛维修"],
         "sources":[1,2]});
@@ -92,6 +92,7 @@ fn pinned_heads_fuse_dirty_summaries_and_retain_only_eligible_children() {
     };
     let mut side = Snapshot::default();
     side.insert(Summary {
+        row_bound: None,
         record: Record {
             memory: memory(
                 "__derived__/summary/x",
@@ -318,6 +319,7 @@ fn native_followup_recalls_target_summary_and_scores_only_the_new_records() {
         models.encoder.embed(&[&summary.body]).unwrap().pop(),
     );
     side.insert(Summary {
+        row_bound: None,
         record: Record {
             memory: summary,
             revision: 1,
@@ -375,12 +377,22 @@ fn long_utf8_turns_expose_only_exact_numbered_excerpts() {
         supersedes: None,
     };
     let rows = [row];
-    let excerpts = lines(&rows);
-    assert_eq!(excerpts.len(), 2);
-    assert!(excerpts.iter().all(|line| line.turn == 0
-        && body.contains(line.text)
-        && !line.text.contains("保留在中间")));
-    let draft = json!({"kind":"episodic","body":"有两段记录。","event_date":"","valid_from":"","valid_until":"","limit_quote":"","topics":[],"sources":[1,2]});
+    let excerpts = lines(&rows, rows.len());
+    assert_eq!(excerpts.len(), 1);
+    let line = &excerpts[0];
+    assert!(
+        [line.text, line.tail.unwrap()]
+            .iter()
+            .all(|t| body.contains(t) && !t.contains("保留在中间"))
+    );
+    let fake = json!({"kind":"foresight","body":"有两段记录。","event_date":"","valid_from":"2024-02-28","valid_until":"2024-03-01","limit_quote":"前后","topics":[],"sources":[1]});
+    assert!(
+        serde_json::from_value::<Draft>(fake)
+            .unwrap()
+            .ground(&excerpts, 1)
+            .is_none()
+    );
+    let draft = json!({"kind":"episodic","body":"有两段记录。","event_date":"","valid_from":"","valid_until":"","limit_quote":"","topics":[],"sources":[1]});
     let (_, meta) = serde_json::from_value::<Draft>(draft)
         .unwrap()
         .ground(&excerpts, 1)
@@ -423,6 +435,7 @@ fn fifty_session_rollup_slices_by_head_and_date_and_projects_distinct_habits() {
         }
         Arc::make_mut(&mut side.index).insert(&atom, &atom, text, Some(vector));
         side.insert(Summary {
+            row_bound: None,
             record: Record {
                 revision: 1,
                 supersedes: None,
@@ -471,7 +484,7 @@ fn fifty_session_rollup_slices_by_head_and_date_and_projects_distinct_habits() {
         let seeds: Vec<_> = (0..count).map(|i| format!("s{i}")).collect();
         let mut exp = side.expand(&seeds, &raw, &heads, cursor.revision(), &context);
         let cards = side
-            .rollups(&view, &mut exp, q, intent, |body| Ok(body.len() < 360))
+            .rollups(&view, &mut exp, q, intent, |body, _| Ok(body.len() < 360))
             .unwrap();
         (exp, cards)
     };
@@ -572,6 +585,25 @@ fn native_rollup_survives_retraction_and_excludes_future_sessions_before_redisti
         4,
     )
     .unwrap();
+    let long = format!(
+        "assistant: 开场 {} MiddleOnly {} 尾部真名",
+        "early first ".repeat(1500),
+        "later next ".repeat(1500)
+    );
+    let dense = models.encoder.index_body(&long).unwrap();
+    assert!(
+        dense.starts_with("assistant: 开场")
+            && dense.ends_with("尾部真名")
+            && !dense.contains("MiddleOnly")
+    );
+    let user = long.replacen("assistant:", "user:", 1);
+    let indexed_user = models.encoder.index_body(&user).unwrap();
+    assert!(
+        indexed_user.starts_with("user: 开场")
+            && indexed_user.ends_with("尾部真名")
+            && !indexed_user.contains("MiddleOnly")
+    );
+    assert!(indexed_user.len() > dense.len());
     let dir = tempfile::tempdir().unwrap();
     let store = QwenStore::open(dir.path(), Options::default(), models).unwrap();
     let meals = [
@@ -655,7 +687,8 @@ fn native_rollup_survives_retraction_and_excludes_future_sessions_before_redisti
         tokenizer
             .fits(
                 &delivered[0].memory.body,
-                tokenizer.budget(&cutoff.query(query)).unwrap()
+                tokenizer.budget(&cutoff.query(query)).unwrap(),
+                None
             )
             .unwrap()
     );
@@ -683,6 +716,26 @@ fn native_rollup_survives_retraction_and_excludes_future_sessions_before_redisti
         side.snapshot().through_revision,
         1,
         "verifies immediate read-time invalidation"
+    );
+    let original = memory("Long:1", "long-assistant", "2025-05-01", &long);
+    store.apply(&[Mutation::Put(original.clone())]).unwrap();
+    assert_eq!(
+        store
+            .store
+            .recalled_records(std::slice::from_ref(&original.id))
+            .unwrap()[0]
+            .memory
+            .body,
+        long
+    );
+    assert_eq!(
+        store
+            .store
+            .retrieval_snapshot()
+            .unwrap()
+            .lexical("MiddleOnly", 1)
+            .unwrap(),
+        [original.id]
     );
     eprintln!(
         "45-session real distillation: before={} after={} hybrid_cards={} rollup_ms={:.3} strict_rollup_ms={:.3}",
