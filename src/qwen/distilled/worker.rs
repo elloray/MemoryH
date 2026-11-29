@@ -1,4 +1,5 @@
 use super::{DistilledMeta, Snapshot, Summary};
+use crate::qwen::splitter::atoms::WindowAtoms;
 use crate::qwen::{QwenModels, bind_model, evidence::turn};
 use crate::retrieval::scann::{ScannBase, ScannLibrary};
 use crate::{Error, Memory, Mutation, Options, Record, Result, RevisionCursor, SharedStore, Store};
@@ -16,6 +17,7 @@ use std::{
 };
 
 const PREFIX: &str = "__derived__/";
+const INVENTORY_PREFIX: &str = "__derived__/inventory/";
 const PROGRESS: &str = "__derived__/cursor";
 const TARGET: &str = "__derived__/target";
 const STRIDE: u64 = 20;
@@ -216,6 +218,8 @@ struct Pass {
     #[serde(flatten)]
     cursor: RevisionCursor,
     after: Option<Window>,
+    #[serde(default)]
+    inventory: bool,
 }
 impl Pass {
     fn covers(&self, window: &Window, revision: u64) -> bool {
@@ -226,6 +230,7 @@ impl Pass {
 struct Extracted {
     window: Window,
     items: Vec<(String, DistilledMeta)>,
+    atoms: WindowAtoms,
 }
 
 const WINDOWS_PER_COMMIT: usize = 16;
@@ -247,11 +252,11 @@ impl State {
         let side = dir.join(".memoryh-views-v2");
         let mut db = Store::open(&side, Options::default())?;
         bind_model(&side, &db, marker)?;
-        let read_cursor = |r: Option<Record>| {
-            r.map(|r| decode::<RevisionCursor>(&r.memory.source))
-                .transpose()
-        };
-        let mut cursor = read_cursor(db.get(PROGRESS)?)?.unwrap_or_default();
+        let progress = db
+            .get(PROGRESS)?
+            .map(|r| decode::<Pass>(&r.memory.source))
+            .transpose()?;
+        let mut cursor = progress.as_ref().map(|p| p.cursor).unwrap_or_default();
         let mut resume = db
             .get(TARGET)?
             .map(|r| decode::<Pass>(&r.memory.source))
@@ -282,9 +287,17 @@ impl State {
                 break;
             }
         }
+        let valid_through = resume.as_ref().map_or(cursor, |p| p.cursor).revision();
+        // Replay legacy summary-only cursors once. Only passes that wrote atoms can skip windows.
+        if !progress.is_some_and(|p| p.inventory) {
+            cursor = RevisionCursor::default();
+        }
+        resume = resume.filter(|p| p.inventory);
         let keys: Vec<_> = db
             .visible_keys(db.revision())?
-            .filter(|(k, _)| k.starts_with("__derived__/summary/"))
+            .filter(|(k, _)| {
+                k.starts_with("__derived__/summary/") || k.starts_with(INVENTORY_PREFIX)
+            })
             .map(|(k, _)| k.to_owned())
             .collect();
         let mut snapshot = Snapshot {
@@ -297,12 +310,19 @@ impl State {
             let mut missing = BTreeSet::new();
             for key in batch {
                 let record = db.get(key)?.unwrap();
+                if key.starts_with(INVENTORY_PREFIX) {
+                    let atoms: WindowAtoms = decode(&record.memory.source)?;
+                    snapshot
+                        .atoms
+                        .extend(atoms.into_iter().map(|(id, rows)| (id, Arc::new(rows))));
+                    continue;
+                }
                 let mut meta: DistilledMeta = decode(&record.memory.source)?;
                 if meta.domain == super::FacetDomain::Other {
                     meta.domain = super::FacetDomain::from_topics(&meta.topics);
                 }
                 if !meta.valid()
-                    || meta.through_revision > target.unwrap_or(cursor).revision()
+                    || meta.through_revision > valid_through
                     || record.memory.body.trim().is_empty()
                     || record.memory.body.chars().count() > 240
                 {
@@ -360,8 +380,37 @@ impl State {
         let version = self.db.revision() + 1;
         let after = batch.last().expect("nonempty window batch").window.clone();
         let mut embeddings = embeddings.iter();
-        for Extracted { window, items } in batch {
+        let mut removed_atoms = Vec::new();
+        let mut added_atoms = Vec::new();
+        for Extracted {
+            window,
+            items,
+            atoms,
+        } in batch
+        {
             let prefix = window.prefix();
+            let key = prefix.replacen("__derived__/summary/", INVENTORY_PREFIX, 1);
+            let previous = self.db.get(&key)?;
+            if let Some(old) = &previous {
+                removed_atoms.extend(decode::<WindowAtoms>(&old.memory.source)?.into_keys());
+            }
+            if !atoms.is_empty() {
+                changes.push(upsert(
+                    &mut self.db,
+                    &key,
+                    version,
+                    encode(&atoms)?,
+                    String::new(),
+                )?);
+                vectors.push(None);
+                added_atoms.extend(atoms);
+            } else if let Some(old) = previous {
+                changes.push(Mutation::Retract {
+                    key,
+                    expected_id: old.memory.id,
+                });
+                vectors.push(None);
+            }
             let count = items.len();
             for (slot, (body, meta)) in items.into_iter().enumerate() {
                 let key = format!("{prefix}{slot}");
@@ -393,6 +442,7 @@ impl State {
         let pass = Pass {
             cursor: end,
             after: Some(after),
+            inventory: true,
         };
         changes.push(upsert(
             &mut self.db,
@@ -402,7 +452,15 @@ impl State {
             String::new(),
         )?);
         vectors.push(None);
-        self.db.apply_with_embeddings(&changes, &vectors)?;
+        self.db.apply_derived(&changes, Some(&vectors))?;
+        for id in removed_atoms {
+            self.snapshot.atoms.remove(&id);
+        }
+        self.snapshot.atoms.extend(
+            added_atoms
+                .into_iter()
+                .map(|(id, rows)| (id, Arc::new(rows))),
+        );
         for id in removed {
             self.snapshot.remove(&id);
         }
@@ -456,7 +514,8 @@ impl State {
             if windows.is_empty() {
                 break;
             }
-            let Some(batch) = worker.extract_batch(&windows, &raw, &heads, end)? else {
+            let Some(batch) = worker.extract_batch(&windows, &raw, &heads, end, &self.snapshot)?
+            else {
                 return Ok(());
             };
             let texts: Vec<_> = batch
@@ -481,7 +540,11 @@ impl State {
             &mut self.db,
             PROGRESS,
             version,
-            encode(&end)?,
+            encode(&Pass {
+                cursor: end,
+                after: None,
+                inventory: true,
+            })?,
             String::new(),
         )?;
         let mut finish = vec![progress];
@@ -491,7 +554,7 @@ impl State {
                 expected_id: mark.memory.id,
             });
         }
-        self.db.apply_metadata(&finish)?;
+        self.db.apply_derived(&finish, None)?;
         {
             let mut queue = worker.repairs.lock().unwrap();
             if queue.revision == repair_revision {
@@ -528,6 +591,7 @@ impl Worker<'_> {
         raw: &crate::RetrievalIndex,
         heads: &im::HashMap<String, String>,
         end: RevisionCursor,
+        previous: &Snapshot,
     ) -> Result<Option<Vec<Extracted>>> {
         // Keep durable replacement and checkpoint ownership at the original window.
         let rows: Vec<_> = windows
@@ -578,7 +642,25 @@ impl Worker<'_> {
                     break;
                 }
                 let items = result?;
-                collected.push((i, items));
+                let mut groups = Vec::new();
+                for ((w, rows), summaries) in pack.iter().zip(items) {
+                    // Overlap supplies context to summaries. A raw item belongs to exactly one core.
+                    let mut atoms = WindowAtoms::new();
+                    let mut fresh = Vec::new();
+                    for r in rows
+                        .iter()
+                        .filter(|r| Window::of(&r.memory.key).0 == windows[*w])
+                    {
+                        if let Some(items) = previous.atoms.get(&r.memory.id) {
+                            atoms.insert(r.memory.id.clone(), items.as_ref().clone());
+                        } else if r.revision > previous.through_revision {
+                            fresh.push(r);
+                        }
+                    }
+                    atoms.extend(self.models.splitter.distill_atoms(&fresh, self.stop)?);
+                    groups.push((summaries, atoms));
+                }
+                collected.push((i, groups));
             }
             Ok(collected)
         };
@@ -601,10 +683,12 @@ impl Worker<'_> {
             .map(|window| Extracted {
                 window,
                 items: Vec::new(),
+                atoms: WindowAtoms::new(),
             })
             .collect();
         for (i, groups) in results {
-            for ((window, _), items) in packs[i].iter().zip(groups) {
+            for ((window, _), (items, atoms)) in packs[i].iter().zip(groups) {
+                batch[*window].atoms.extend(atoms);
                 batch[*window].items.extend(items);
                 batch[*window].items.truncate(MAX_SUMMARIES);
             }
@@ -793,6 +877,7 @@ mod tests {
         .unwrap();
         state.db.apply(&[target]).unwrap();
         let meta = DistilledMeta {
+            entities: vec![],
             domain: crate::qwen::FacetDomain::Other,
             kind: super::super::DistilledKind::Preference,
             event_date: None,
@@ -802,15 +887,18 @@ mod tests {
             source_ids: vec![("D1:0".into(), "id0".into())],
             through_revision: 1,
         };
+        let atoms = decode::<WindowAtoms>(r#"{"id0":[{"name":"oboe","subject":"user","quote":"I play the oboe.","state":"owned","topics":["instrument"],"day":""}]}"#).unwrap();
         let vector = vec![1.0; crate::qwen::encoder::DIMENSION];
         state
             .replace(
                 vec![
                     Extracted {
+                        atoms,
                         window: Window::of("D1:0").0,
                         items: vec![("The user plays the oboe.".into(), meta)],
                     },
                     Extracted {
+                        atoms: WindowAtoms::new(),
                         window: Window::of("D1:20").0,
                         items: vec![],
                     },
@@ -832,6 +920,7 @@ mod tests {
         assert!(!pass.covers(&Window::of("D1:0").0, 2));
         assert!(!pass.covers(&Window::of("D2:0").0, 1));
         assert_eq!(reopened.cursor.revision(), 0);
+        assert_eq!(reopened.snapshot.atoms["id0"].len(), 1);
         let id = reopened
             .snapshot
             .index
@@ -858,6 +947,7 @@ mod tests {
         let restored =
             State::open(other.path(), &unrelated, crate::qwen::MODEL_MARKER, None).unwrap();
         assert!(restored.snapshot.entries.is_empty());
+        assert!(restored.snapshot.atoms.is_empty());
         assert!(
             restored
                 .snapshot
@@ -866,6 +956,38 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn legacy_progress_requires_inventory_backfill_before_claiming_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Store::open(dir.path(), Options::default())
+            .unwrap()
+            .into_shared();
+        source
+            .apply(&[Mutation::Put(Memory {
+                key: "turn".into(),
+                id: "v1".into(),
+                source: String::new(),
+                body: "I own a desk.".into(),
+            })])
+            .unwrap();
+        let end = source.journal_end().unwrap();
+        let mut state = State::open(dir.path(), &source, crate::qwen::MODEL_MARKER, None).unwrap();
+        let old = upsert(
+            &mut state.db,
+            PROGRESS,
+            1,
+            encode(&end).unwrap(),
+            String::new(),
+        )
+        .unwrap();
+        state.db.apply_derived(&[old], None).unwrap();
+        drop(state);
+        let state = State::open(dir.path(), &source, crate::qwen::MODEL_MARKER, None).unwrap();
+        assert_eq!(state.cursor, RevisionCursor::default());
+        assert_eq!(state.snapshot.through_revision, 0);
+        assert!(state.resume.is_none());
     }
 
     #[test]

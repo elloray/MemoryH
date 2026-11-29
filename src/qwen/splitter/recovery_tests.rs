@@ -16,7 +16,7 @@ fn select_inventory(
     options: InventoryOptions,
 ) -> InventorySelection {
     let window = options.select(order, k, |_| true);
-    crate::qwen::select_inventory(splitter, asked, context, records, order, window)
+    crate::qwen::select_inventory(splitter, asked, context, records, order, window, None)
 }
 
 // Exercise the production chat request and JSON decoding on a loopback socket.
@@ -121,7 +121,7 @@ fn truncation_drops_only_the_affected_chunk_and_scope_is_checked_during_extracti
             }
         },
         |splitter| {
-            let plan = splitter.plan("How many?").unwrap();
+            let plan = splitter.plan("How many?", None).unwrap();
             assert_eq!(plan.intent, QueryIntent::Inventory);
             assert_eq!(plan.keywords, ["lamp", "furniture"]);
             let body = ["lamp", "length", "json", "stool and rack", "shelf"]
@@ -905,4 +905,145 @@ fn misattributed_inventory_mentions_are_rechecked_against_individual_originals()
         },
     );
     assert_eq!(calls.into_inner(), 3);
+}
+
+#[test]
+fn truncated_single_sentence_atom_generation_retries_with_one_row() {
+    with_model(
+        |r| {
+            let root = r["grammar"].as_str().unwrap().lines().next().unwrap();
+            if root.contains(r#"("," atom)*"#) {
+                return completion("length", "");
+            }
+            assert!(root.contains("(atom)?"));
+            answer(
+                json!({"atoms":[{"source":0,"subject":"user","state":"owned","name":"desk","topics":["furniture"],"day":""}]}),
+            )
+        },
+        |splitter| {
+            let r = record("turn", "user: I own a desk.".into());
+            let atoms = splitter.distill_atoms(&[&r], &Default::default()).unwrap();
+            assert_eq!(atoms["turn"].len(), 1);
+        },
+    );
+}
+
+#[test]
+fn caught_up_inventory_checks_quotes_and_extracts_only_the_new_revision() {
+    use crate::qwen::distilled::Snapshot;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let calls = AtomicUsize::new(0);
+    let existing = record("camera", "I own a Canon camera and a red chair.".into());
+    let empty = record("empty", "No acquisitions.".into());
+    let mut new = record("new", "I own a Leica camera.".into());
+    new.revision = 2;
+    let records = [existing, empty, new];
+    let selector = serde_json::from_value::<Vec<atoms::Filter>>(json!([{
+        "subject":"user","topics":["camera"],"states":["owned"],"from":"","until":""
+    }]))
+    .unwrap();
+    with_model(
+        |r| {
+            if r["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("List EVERYTHING")
+            {
+                let atom = |source, name, topic| json!({"source":source,"subject":"user","state":"owned","name":name,"topics":[topic],"day":""});
+                return answer(json!({"atoms":[
+                    atom(0,"Canon camera","camera"),atom(0,"red chair","furniture"),
+                    atom(1,"Canon camera","camera"),atom(0,"Leica camera","camera")
+                ]}));
+            }
+            calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(r["messages"][0]["content"], FACT_INSTRUCTION);
+            let p = input(r);
+            assert_eq!(p["passages"].as_array().unwrap().len(), 1);
+            assert_eq!(p["passages"][0]["text"], "I own a Leica camera.");
+            let grammar = r["grammar"].as_str().unwrap();
+            assert!(grammar.contains(r#"status ::= "\"confirmed\"" | "\"excluded\"""#));
+            answer(json!({"facts":[[0,["Leica camera"],"confirmed",""],[0,["own"],"excluded",""]]}))
+        },
+        |splitter| {
+            let mut side = Snapshot::default();
+            side.through_revision = 1;
+            let atoms = splitter
+                .distill_atoms(&[&records[0], &records[1]], &AtomicBool::default())
+                .unwrap();
+            assert_eq!(atoms.len(), 1);
+            assert_eq!(atoms["camera"].len(), 2);
+            side.atoms
+                .extend(atoms.into_iter().map(|(id, v)| (id, Arc::new(v))));
+            for len in [2, 3] {
+                let mut order: Vec<_> = (0..len).rev().collect();
+                let window = InventoryOptions {
+                    window: 40,
+                    budget: Duration::from_secs(2),
+                }
+                .select(&order, 5, |_| true);
+                let result = crate::qwen::select_inventory(
+                    &splitter,
+                    "Which cameras do I own?",
+                    &QueryContext::default(),
+                    &records[..len],
+                    &mut order,
+                    window,
+                    Some((&side, &selector)),
+                );
+                assert_eq!(result.cached_records, 2);
+                assert_eq!(result.online_records, len - 2);
+                assert_eq!(
+                    result.facts["camera"].iter().collect::<Vec<_>>(),
+                    ["Canon camera"]
+                );
+                assert!(result.facts["empty"].is_empty());
+                if len == 3 {
+                    assert_eq!(
+                        result.facts["new"].iter().collect::<Vec<_>>(),
+                        ["Leica camera"]
+                    );
+                }
+                assert_eq!(calls.load(Ordering::Relaxed), len - 2);
+            }
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the local Qwen3.5-2B llama-server at MEMORYH_SPLITTER_ADDR"]
+fn local_model_indexes_a_camera_ownership_premise_for_both_inventory_questions() {
+    let splitter = Splitter::from_env().unwrap();
+    let camera = record("D12:0","user: I'm trying to learn more about photography and I recently acquired a 1960s-era Canon rangefinder camera at a thrift store. Can you tell me more about the history of Canon cameras and how to properly maintain this vintage model?".into());
+    let advice = record(
+        "D12:1",
+        "assistant: You could also try a Nikon Z6 on your next trip.".into(),
+    );
+    let atoms = splitter
+        .distill_atoms(
+            &[&camera, &advice],
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    for q in ["What is my rangefinder camera?", "Which cameras do I own?"] {
+        let plan = splitter
+            .plan(q, Some(crate::qwen::session_date("2022-09-01").unwrap()))
+            .unwrap();
+        let labels: Vec<_> = atoms["D12:0"]
+            .iter()
+            .filter_map(|a| a.fact(&camera, &QueryContext::default(), &plan.inventory))
+            .map(|f| f.label)
+            .collect();
+        assert!(
+            labels.iter().any(|n| n.contains("Canon")),
+            "{q}: {labels:?}; atoms={atoms:?}; filters={:?}",
+            plan.inventory
+        );
+        assert!(atoms.get("D12:1").into_iter().flatten().all(|a| {
+            a.fact(&advice, &QueryContext::default(), &plan.inventory)
+                .is_none()
+        }));
+    }
 }

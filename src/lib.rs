@@ -247,13 +247,17 @@ impl Store {
         Ok(revision)
     }
 
-    // Durable metadata shares the WAL and revision ordering without entering retrieval lanes.
+    // Summary vectors and unindexed sidecar metadata share one atomic WAL frame.
     #[cfg(feature = "qwen")]
-    fn apply_metadata(&mut self, ops: &[Mutation]) -> Result<u64> {
+    fn apply_derived(
+        &mut self,
+        ops: &[Mutation],
+        embeddings: Option<&[Option<&[f32]>]>,
+    ) -> Result<u64> {
         if ops.is_empty() {
             return self.apply(ops);
         }
-        let mut bytes = encode_batch(ops, None)?;
+        let mut bytes = encode_batch(ops, embeddings)?;
         let (_, entries) = decode_batch(&bytes)?;
         let offsets: Vec<_> = entries.into_iter().map(|e| e.span.start).collect();
         for offset in offsets {

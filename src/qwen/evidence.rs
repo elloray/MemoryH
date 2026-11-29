@@ -219,7 +219,7 @@ pub(super) fn diversify(order: &mut [usize], records: &[Record], relevance: &[f3
 }
 
 /// Reserve the strongest evidence for each independently scored aspect. The whole-query
-/// winner leads, then remaining slots follow the direct relevance ranking.
+/// winner leads, then remaining slots follow the strongest whole or aspect score.
 pub(super) fn evidence_order(
     whole: &[f32],
     aspects: &[Vec<f32>],
@@ -249,12 +249,99 @@ pub(super) fn evidence_order(
                 winner = i;
             }
         }
-        if seen.insert(winner) {
+        if scores[winner] > 0. && seen.insert(winner) {
             order.push(winner);
         }
     }
+    if !aspects.is_empty() {
+        let scores = super::effective_scores(whole, aspects);
+        direct.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+    }
     order.extend(direct.into_iter().filter(|i| !seen.contains(i)));
     order
+}
+
+/// Restore omitted positive aspect winners after diversity and provenance selection.
+pub(super) fn reserve_aspects(
+    order: &mut [usize],
+    aspects: &[Vec<f32>],
+    k: usize,
+    pinned: &[usize],
+    ids: &[String],
+    groups: &HashMap<String, Vec<String>>,
+) {
+    let end = order.len().min(k);
+    if end == order.len() || aspects.is_empty() {
+        return;
+    }
+    // Carry a removed summary's score to its first delivered source, or a removed
+    // source's score to its delivered summary. All indices here survived as-of selection.
+    let mut projections = Vec::new();
+    if !groups.is_empty() {
+        let indices: HashMap<_, _> = ids.iter().enumerate().map(|(i, id)| (id, i)).collect();
+        let positions: HashMap<_, _> = order.iter().enumerate().map(|(pos, &i)| (i, pos)).collect();
+        for (summary, children) in groups {
+            let Some(&parent) = indices.get(summary) else {
+                continue;
+            };
+            let members = children.iter().filter_map(|id| indices.get(id).copied());
+            if positions.contains_key(&parent) {
+                projections.extend(
+                    members
+                        .filter(|i| !positions.contains_key(i))
+                        .map(|i| (i, parent)),
+                );
+            } else if let Some(child) = members
+                .filter(|i| positions.contains_key(i))
+                .min_by_key(|i| positions[i])
+            {
+                projections.push((parent, child));
+            }
+        }
+        projections.sort_by_key(|&(_, to)| positions[&to]);
+    }
+    let mut reserved = Vec::new();
+    for scores in aspects {
+        let mut score = 0.;
+        let mut winner = None;
+        for &i in order.iter() {
+            if let Some(&s) = scores.get(i)
+                && s > score
+            {
+                winner = Some(i);
+                score = s;
+            }
+        }
+        for &(from, to) in &projections {
+            if let Some(&s) = scores.get(from)
+                && s > score
+            {
+                score = s;
+                winner = Some(to);
+            }
+        }
+        if let Some(i) = winner
+            && !reserved.contains(&i)
+            && reserved.len() < end
+        {
+            reserved.push(i);
+        }
+    }
+    for &i in pinned {
+        if reserved.len() < end && order[..end].contains(&i) && !reserved.contains(&i) {
+            reserved.push(i);
+        }
+    }
+    for &winner in &reserved {
+        if let Some(offset) = order[end..].iter().position(|i| *i == winner) {
+            let slot = order[..end]
+                .iter()
+                .rposition(|i| !reserved.contains(i))
+                .unwrap();
+            order[end..=end + offset].rotate_right(1);
+            order.swap(slot, end);
+        }
+    }
 }
 
 /// Preserve a channel winner corroborated near the top of the other channel.

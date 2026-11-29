@@ -101,6 +101,7 @@ fn pinned_heads_fuse_dirty_summaries_and_retain_only_eligible_children() {
         .apply(&[Mutation::Put(a.clone()), Mutation::Put(b.clone())])
         .unwrap();
     let meta = DistilledMeta {
+        entities: vec![],
         domain: crate::qwen::FacetDomain::Other,
         kind: DistilledKind::Foresight,
         event_date: Some("2024-03-01".into()),
@@ -316,6 +317,7 @@ fn native_followup_recalls_target_summary_and_scores_only_the_new_records() {
         .unwrap();
     let (raw, heads, cursor) = store.store.retrieval_with_heads().unwrap();
     let meta = DistilledMeta {
+        entities: vec![],
         domain: crate::qwen::FacetDomain::Other,
         kind: DistilledKind::Relation,
         source_days: [&name, &destination]
@@ -464,6 +466,7 @@ fn fifty_session_rollup_slices_by_head_and_date_and_projects_distinct_habits() {
                 memory: memory(&atom, &atom, "", text),
             },
             meta: DistilledMeta {
+                entities: vec![],
                 kind: DistilledKind::Preference,
                 domain: FacetDomain::Diet,
                 event_date: None,
@@ -771,4 +774,113 @@ fn native_rollup_survives_retraction_and_excludes_future_sessions_before_redisti
         before.rollup_time.as_secs_f64() * 1000.,
         after.rollup_time.as_secs_f64() * 1000.
     );
+}
+
+#[test]
+fn named_entity_and_event_cards_use_live_dated_originals_across_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path(), Options::default())
+        .unwrap()
+        .into_shared();
+    let mut side = Snapshot::default();
+    let mut rows = Vec::new();
+    for (i, (date, text, kind)) in [
+        ("2025-01-05", "Mia joined Atlas.", DistilledKind::Episodic),
+        (
+            "2025-02-08",
+            "Mia moved to Suzhou.",
+            DistilledKind::Relation,
+        ),
+        (
+            "2025-02-12",
+            "Mia is assigned to Atlas until March.",
+            DistilledKind::Foresight,
+        ),
+        (
+            "2025-03-12",
+            "Mia transferred to Dublin.",
+            DistilledKind::Episodic,
+        ),
+        ("2025-01-12", "Mia resigned.", DistilledKind::Episodic),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let key = format!("D{i}:0");
+        let id = format!("v{i}");
+        let raw = Record {
+            memory: memory(&key, &id, date, text),
+            revision: 1,
+            supersedes: None,
+        };
+        let mut draft = json!({"kind":kind,"domain":"work","body":text,"topics":["work"],"sources":[1],"event_date":date});
+        if *kind == DistilledKind::Foresight {
+            draft["valid_from"] = json!("2025-02-01");
+            draft["valid_until"] = json!("2025-03-01");
+            draft["limit_quote"] = json!("until March");
+        }
+        let (body, meta) = serde_json::from_value::<Draft>(draft)
+            .unwrap()
+            .ground(&lines(std::slice::from_ref(&raw), 1), 1)
+            .unwrap();
+        assert!(meta.entities.iter().any(|n| n == "Mia"));
+        let atom = format!("s{i}");
+        side.insert(Summary {
+            row_bound: None,
+            record: Record {
+                memory: memory(&atom, &atom, "", &body),
+                revision: 1,
+                supersedes: None,
+            },
+            meta,
+        });
+        rows.push(Mutation::Put(raw.memory));
+    }
+    db.apply(&rows).unwrap();
+    db.apply(&[Mutation::Retract {
+        key: "D4:0".into(),
+        expected_id: "v4".into(),
+    }])
+    .unwrap();
+    let (raw, heads, cursor) = db.retrieval_with_heads().unwrap();
+    for (question, kind) in [
+        ("Summarize Mia's history", "entity"),
+        ("Summarize Mia's work history", "entity"),
+        ("总结过去一年的工作变化", "event_timeline"),
+    ] {
+        for (date, n) in [("2025-02-20", 3), ("2025-03-10", 2)] {
+            let context = QueryContext {
+                question_date: session_date(date),
+                ..Default::default()
+            };
+            let view = AsOf {
+                raw: &raw,
+                heads: &heads,
+                revision: cursor.revision(),
+                context: &context,
+            };
+            let mut exp = Expansion::default();
+            let cards = side
+                .rollups(&view, &mut exp, question, QueryIntent::Lookup, |_, _| {
+                    Ok(true)
+                })
+                .unwrap();
+            assert_eq!(cards.len(), 1);
+            let (id, card) = cards
+                .iter()
+                .find(|(id, _)| {
+                    serde_json::from_str::<serde_json::Value>(&exp.summaries[*id].memory.source)
+                        .unwrap()["card_type"]
+                        == kind
+                })
+                .unwrap();
+            assert_eq!(card.sources.len(), n);
+            assert!(!card.sources.iter().any(|s| s == "v3" || s == "v4"));
+            assert!(card.members.iter().any(|m| exp.groups.contains_key(m)));
+            let meta: serde_json::Value =
+                serde_json::from_str(&exp.summaries[id].memory.source).unwrap();
+            assert_eq!(meta["line_sources"][0], json!(["v0"]));
+            assert_eq!(meta["line_sources"][n - 1], json!(["v1"]));
+        }
+    }
 }

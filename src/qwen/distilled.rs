@@ -34,6 +34,9 @@ pub struct DistilledMeta {
     pub event_date: Option<String>,
     pub valid_window: Option<(String, String)>,
     pub topics: Vec<String>,
+    /// Core names present in both the summary and a cited original excerpt.
+    #[serde(default)]
+    pub entities: Vec<String>,
     /// Immutable (turn key, version ID) pairs in the generating window.
     pub source_ids: Vec<(String, String)>,
     /// Gregorian Julian day per source, in source_ids order. Legacy rows are hydrated on open.
@@ -266,6 +269,10 @@ impl Draft {
                 },
                 event_date,
                 valid_window,
+                entities: crate::retrieval::context::entities(body)
+                    .into_iter()
+                    .filter(|name| cited.iter().any(|q| q.contains(name.as_str())))
+                    .collect(),
                 topics: self.topics,
                 source_ids: sources,
                 source_days,
@@ -286,12 +293,15 @@ struct Summary {
 pub(super) struct Snapshot {
     tokenizer: Option<super::yuanbao::CardTokenizer>,
     pub through_revision: u64,
+    pub atoms: im::HashMap<String, Arc<Vec<super::splitter::atoms::Atom>>>,
     index: Arc<RetrievalIndex>,
     base: Arc<ScannBase>,
     entries: im::HashMap<String, Arc<Summary>>,
     calendar: Calendar,
     by_domain: im::HashMap<FacetDomain, im::OrdSet<String>>,
     by_topic: im::HashMap<String, im::OrdSet<String>>,
+    by_entity: im::HashMap<String, im::OrdSet<String>>,
+    by_event_domain: im::HashMap<FacetDomain, im::OrdSet<String>>,
 }
 
 // Cover an inclusive interval with disjoint nodes of a binary day tree. A point

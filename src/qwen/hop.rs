@@ -1,4 +1,4 @@
-//! At most one evidence-conditioned search, against the original read snapshot.
+//! Evidence-conditioned searches share the original read snapshot.
 use super::*;
 use crate::retrieval::RecallPool;
 
@@ -22,7 +22,7 @@ pub(super) fn snippet(text: &str) -> String {
 pub(super) fn snippets<'a>(
     order: &[usize],
     records: &[Record],
-    document: impl Fn(usize) -> &'a str,
+    document: impl Fn(usize) -> std::borrow::Cow<'a, str>,
     proof: &[String],
     context: &QueryContext,
 ) -> Vec<String> {
@@ -50,7 +50,7 @@ pub(super) fn snippets<'a>(
         .map(|i| {
             let header = context.header(&records[i]);
             let text = document(i);
-            let body = text.strip_prefix(&header).unwrap_or(text);
+            let body = text.strip_prefix(&header).unwrap_or(&text);
             let mut text = snippet(body);
             if let Some(date) = context.date_of(&records[i]) {
                 text.push_str(&format!("\n[Session date: {date}]"));
@@ -214,16 +214,19 @@ impl HopSearch<'_> {
         ) = self
             .read
             .recall(&qs, self.intent, distilled::Stage::FollowUp)?;
-        let old: std::collections::HashSet<_> =
-            original.iter().map(|r| r.memory.id.as_str()).collect();
-        // Admit complete groups. An original already scored in hop one costs no new pair.
+        let old: HashMap<_, _> = original
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.memory.id.as_str(), i))
+            .collect();
+        // A previously recalled original can answer a new follow-up. Reuse its whole-question score.
         let budget = if self.store.models.yuanbao {
-            self.store.models.main_limit.min(24)
+            self.store.models.main_budget.initial.min(24)
         } else {
             48
         };
         let mut selected = Vec::new();
-        let mut seen = old.clone();
+        let mut seen = std::collections::HashSet::<&str>::new();
         for id in &expansion.priority {
             let mut group = vec![id];
             if let Some(children) = expansion.groups.get(id) {
@@ -272,7 +275,7 @@ impl HopSearch<'_> {
             );
         }
         for (id, children) in expansion.groups {
-            if old.contains(id.as_str()) || out.records.iter().any(|r| r.memory.id == id) {
+            if old.contains_key(id.as_str()) || out.records.iter().any(|r| r.memory.id == id) {
                 out.groups.insert(id, children);
             }
         }
@@ -294,42 +297,57 @@ impl HopSearch<'_> {
                 format!("[Session context: {}]\n{text}", names.join(", "))
             }
         };
-        let delta: Vec<_> = out.records.iter().map(decorate).collect();
+        let docs: Vec<_> = out.records.iter().map(decorate).collect();
+        let mut new = Vec::new();
+        let mut destinations = Vec::new();
+        for (i, record) in out.records.iter().enumerate() {
+            destinations.push(
+                old.get(record.memory.id.as_str())
+                    .copied()
+                    .unwrap_or_else(|| {
+                        new.push(i);
+                        original.len() + new.len() - 1
+                    }),
+            );
+        }
         let questions: Vec<_> = out
             .queries
             .iter()
             .map(|q| self.read.context.query(q))
             .collect();
-        let mut pairs: Vec<_> = (0..delta.len()).map(|i| (asked, i)).collect();
+        let mut pairs: Vec<_> = new.iter().map(|&i| (asked, i)).collect();
         for q in &questions {
-            pairs.extend((0..delta.len()).map(|i| (q.as_str(), i)));
+            pairs.extend((0..docs.len()).map(|i| (q.as_str(), i)));
         }
         let mut scores = self.store.models.reranker.score_timed(
             &pairs,
-            |i| delta[i].as_str(),
+            |i| docs[i].as_str(),
             None,
             &mut out.scoring,
             &mut out.pairs,
         )?;
-        let aspect_scores = scores.split_off(delta.len());
+        let aspect_scores = scores.split_off(new.len());
         out.direct = scores;
-        let per_query = delta.len();
-        for (i, _) in questions.iter().enumerate() {
-            let scores = &aspect_scores[i * per_query..(i + 1) * per_query];
-            let mut aligned = vec![f32::NEG_INFINITY; original.len()];
-            aligned.extend_from_slice(&scores[..delta.len()]);
+        for scores in aspect_scores.chunks(docs.len().max(1)) {
+            let mut aligned = vec![f32::NEG_INFINITY; original.len() + new.len()];
+            for (&i, &s) in destinations.iter().zip(scores) {
+                aligned[i] = s;
+            }
             out.aspects.push(aligned);
         }
+        out.records
+            .retain(|r| !old.contains_key(r.memory.id.as_str()));
         Ok(out)
     }
 }
 
 /// Pin the original bridge and the best positively supported distinct target.
-pub(super) fn pin(order: &mut [usize], anchor: usize, aspects: &[Vec<f32>]) -> Option<usize> {
+pub(super) fn pin(order: &mut [usize], chain: &[usize], aspects: &[Vec<f32>]) -> Option<usize> {
+    let anchor = *chain.last()?;
     let target = order
         .iter()
         .copied()
-        .filter(|&i| i != anchor)
+        .filter(|i| !chain.contains(i))
         .map(|i| {
             (
                 i,
@@ -339,7 +357,7 @@ pub(super) fn pin(order: &mut [usize], anchor: usize, aspects: &[Vec<f32>]) -> O
                     .fold(f32::NEG_INFINITY, f32::max),
             )
         })
-        .filter(|(_, s)| *s >= 0.)
+        .filter(|(_, s)| *s > 0.)
         .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
         .map(|(i, _)| i)?;
     for (pos, id) in [anchor, target].into_iter().enumerate() {

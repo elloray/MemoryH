@@ -25,7 +25,7 @@ fn supported_aspect_beats_positive_distractors_and_pins_second_hop() {
         2,
     );
     assert_eq!(&order[..2], &[0, 1]);
-    assert_eq!(hop::pin(&mut order, 2, &aspects), Some(1));
+    assert_eq!(hop::pin(&mut order, &[2], &aspects), Some(1));
     assert_eq!(&order[..2], &[2, 1]);
 }
 
@@ -37,7 +37,7 @@ fn followup_uses_live_card_sources_even_when_the_first_ranker_separates_them() {
         hop::snippets(
             &[0, 1, 2, 3, 4, 5],
             &records,
-            |i| docs[i].as_str(),
+            |i| docs[i].as_str().into(),
             &["gone".into(), "4".into(), "0".into(), "5".into()],
             &QueryContext::default()
         ),
@@ -250,4 +250,20 @@ fn lookup_early_stop_requires_complete_whole_word_and_numeric_coverage() {
         &["rangefinder".into(), "camera".into()],
         "My RANGEFINDER camera."
     ));
+}
+
+#[test]
+fn final_aspect_quota_recovers_projected_evidence_even_with_a_competing_bridge() {
+    let ids: Vec<String> = (0..7).map(|i| i.to_string()).collect();
+    let groups = HashMap::from([(ids[6].clone(), vec![ids[4].clone()])]);
+    let scores = vec![
+        vec![7., 6., 5., -1., -1., -1., -1.],
+        vec![-1., -1., -1., -1., -1., -1., 1.5],
+        vec![0.; 7],
+    ];
+    let mut order = vec![0, 1, 2, 3, 4, 5];
+    evidence::reserve_aspects(&mut order, &scores, 3, &[], &ids, &groups);
+    assert_eq!(&order[..3], &[0, 1, 4]);
+    evidence::reserve_aspects(&mut order, &scores, 2, &[0, 1], &ids, &groups);
+    assert_eq!(&order[..2], &[0, 4]);
 }

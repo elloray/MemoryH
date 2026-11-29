@@ -6,6 +6,30 @@ use std::{
     time::Instant,
 };
 
+pub(in crate::qwen) fn exact_labels(pending: &[(usize, InventoryFact)]) -> Vec<String> {
+    let mut labels = HashMap::new();
+    let mut used = HashSet::new();
+    pending
+        .iter()
+        .map(|(_, f)| {
+            labels
+                .entry((&f.folded_label, f.event_day, &f.undated_source))
+                .or_insert_with(|| unique_label(&f.label, &mut used))
+                .clone()
+        })
+        .collect()
+}
+
+fn unique_label(original: &str, used: &mut HashSet<String>) -> String {
+    let mut label = original.to_owned();
+    let mut suffix = 2;
+    while !used.insert(label.clone()) {
+        label = format!("{original} #{suffix}");
+        suffix += 1;
+    }
+    label
+}
+
 impl Splitter {
     pub(in crate::qwen) fn identify_cluster(
         &self,
@@ -119,14 +143,7 @@ impl Splitter {
             let label = if root != i {
                 labels[root].clone()
             } else {
-                let original = &representatives[i].label;
-                let mut label = original.clone();
-                let mut suffix = 2;
-                while !used.insert(label.clone()) {
-                    label = format!("{original} #{suffix}");
-                    suffix += 1;
-                }
-                label
+                unique_label(&representatives[i].label, &mut used)
             };
             labels.push(label);
         }

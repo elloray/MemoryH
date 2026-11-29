@@ -2,6 +2,8 @@ mod distillation;
 #[cfg(test)]
 use distillation::needs_full_window;
 mod identity;
+pub(super) use identity::exact_labels;
+pub(super) mod atoms;
 use super::evidence::{Date, session_date};
 use super::llm::{
     CompletionError, HttpAdapter, LlmRole, ModelRouter, ResourceKind, SchemaSpec, StructuredRequest,
@@ -26,9 +28,10 @@ const INSTRUCTION: &str = concat!(
     "并列问题也拆开。",
     "单个事实，或只有一种收录条件的清点题，subquestions 必须是空数组。清点题若明确并列两种动作或状态，分别检索各自的证据。不要生成背景知识、同义追问或后续任务。",
     "subquestions 为零或二至四条，不补充事实。keywords 写二至四个同语言的核心实体、简称或同义词。英文名词用单数，补充说话者可能使用的另一种动作或身份表达，不写 count 等问题类型，不猜答案。",
+    "inventory_filters 用于清点。每组写 topics（对象的英文单数类别和同义词，如 camera、furniture；任何类别才用 *），states（拥有 owned、购买 purchased、已做 completed、未办 pending、打算 planned），subject（本人 user、指定人名或不限 *）。time_quote 逐字抄录问题正文中的时间范围，from/until 为其 ISO 起止日。问题正文没有时间限制时这三项全填空串，提问日期仅供换算。不同收录条件分别一组。其他意图返回空数组。",
 );
 macro_rules! inventory_protocol {
-    () => { r#"Answer the inventory question by extracting concrete names that literally appear in the supplied sentences. Sources start at zero. Output {"facts":[[source,["name","another name"],"confirmed","event_day"]]} in compact JSON. Example: "I bought an oak dining table and a reading chair yesterday." for purchased furniture yields {"facts":[[0,["oak dining table","reading chair"],"confirmed",""]]}. A specific identified model answers a 'what' question. For errands still to do, include items that remain outstanding and exclude items already collected. For a single-day activity copy its occurrence day verbatim; for possessions always use "". If no sentence matches, return {"facts":[]}. Never invent names or dates."# };
+    () => { r#"Answer the inventory question by extracting concrete names that literally appear in the supplied sentences. Sources start at zero. Output {"facts":[[source,["name","another name"],"confirmed","event_day"]]} in compact JSON. Example: "I bought an oak dining table and a reading chair yesterday." for purchased furniture yields {"facts":[[0,["oak dining table","reading chair"],"confirmed",""]]}. A specific identified model answers a 'what' question. For errands still to do, include items that remain outstanding and exclude items already collected. For a single-day activity copy its occurrence day verbatim; for possessions always use "". Use "excluded" for a named item that fails the question's inclusion conditions. If no sentence matches, return {"facts":[]}. Never invent names or dates."# };
 }
 const FACT_INSTRUCTION: &str = inventory_protocol!();
 const SHORT_FACT_INSTRUCTION: &str = concat!(
@@ -43,11 +46,13 @@ pub(super) struct InventoryFact {
     session: String,
     event_day: Option<Date>,
     folded_label: String,
+    undated_source: Option<String>,
 }
 
 impl InventoryFact {
     pub(super) fn new(label: &str, quote: &str, session: &str, event_day: Option<Date>) -> Self {
         Self {
+            undated_source: None,
             folded_label: {
                 let normalized = crate::retrieval::normalized_text(label).to_lowercase();
                 let name = normalized
@@ -101,6 +106,7 @@ pub(super) struct Plan {
     pub intent: QueryIntent,
     pub variants: Vec<String>,
     pub keywords: Vec<String>,
+    pub inventory: Vec<atoms::Filter>,
 }
 
 #[derive(Clone)]
@@ -126,14 +132,21 @@ impl Splitter {
             chunk_timeout: Duration::from_secs(12),
         }
     }
-    pub(super) fn plan(&self, query: &str) -> Result<Plan> {
+    pub(super) fn plan(&self, query: &str, date: Option<Date>) -> Result<Plan> {
         let schema = json!({"type":"object","properties":{
-            "bridge_needed":{"type":"boolean"},
+            "bridge_needed":{"type":"boolean"},"inventory_filters":atoms::filter_schema(),
             "intent":{"type":"string","enum":["lookup","recommendation","inventory"]},
             "subquestions":{"type":"array","items":{"type":"string"},"maxItems":4},
             "keywords":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4}
-        },"required":["intent","subquestions","keywords","bridge_needed"],"additionalProperties":false});
-        let output = self.complete(LlmRole::Plan, INSTRUCTION, query, schema, 512, None)?;
+        },"required":["intent","subquestions","keywords","bridge_needed","inventory_filters"],"additionalProperties":false});
+        let dated;
+        let input = if let Some(day) = date {
+            dated = format!("Question date: {day}\n{query}");
+            &dated
+        } else {
+            query
+        };
+        let output = self.complete(LlmRole::Plan, INSTRUCTION, input, schema, 512, None)?;
         parse(query, &output)
     }
 
@@ -284,7 +297,8 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
             .join(" | ");
         let grammar = format!(
             r#"root ::= "{{\"facts\":[" (fact ("," fact)*)? "]}}"
-fact ::= "[" source ",[" name ("," name)* "],\"confirmed\"," day "]"
+fact ::= "[" source ",[" name ("," name)* "]," status "," day "]"
+status ::= "\"confirmed\"" | "\"excluded\""
 source ::= {indices}
 name ::= "\"" char+ "\""
 day ::= "\"" char{{0,32}} "\""
@@ -663,6 +677,7 @@ fn parse(query: &str, decoded: &Value) -> Result<Plan> {
         }
     }
     Ok(Plan {
+        inventory: atoms::filters(query, &decoded["inventory_filters"]),
         bridge_needed: decoded["bridge_needed"].as_bool().unwrap_or(false),
         intent,
         variants,

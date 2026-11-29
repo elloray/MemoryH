@@ -108,6 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cases.insert(
                 q.id.clone(),
                 json!({"scored_pairs":p.scored_pairs, "inventory_ms":p.inventory_time.as_secs_f64()*1000.,
+                    "inventory_cached_records":p.inventory_cached_records,"inventory_online_records":p.inventory_online_records,
                     "inventory_skipped_chunks":p.inventory_skipped_chunks, "inventory_fallback":p.inventory_fallback,
                     "inventory_budget_exhausted":p.inventory_budget_exhausted, "intent":format!("{:?}",p.intent), "facts":p.inventory_facts, "variants":p.variants, "pool":pool, "top5":top5,"top":top,"samples":[]}),
             );
