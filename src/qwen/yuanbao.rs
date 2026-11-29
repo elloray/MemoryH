@@ -21,6 +21,7 @@ enum Backend {
 }
 
 pub(super) struct Yuanbao {
+    pinned_bpe: bool,
     tokenizer: Arc<Tokenizer>,
     backend: Backend,
     suffix: Vec<u32>,
@@ -32,6 +33,8 @@ pub(super) struct Yuanbao {
 
 #[derive(Clone)]
 pub(super) struct CardTokenizer {
+    pinned_bpe: bool,
+    fixed_prefix_tokens: usize,
     tokenizer: Arc<Tokenizer>,
     instruction: String,
     suffix: usize,
@@ -55,26 +58,83 @@ impl CardTokenizer {
         Ok(len)
     }
 
-    pub(super) fn budget(&self, question: &str) -> Result<usize> {
-        let prefix = self.length(prefix_text(&self.instruction, question))?;
-        Ok((CONTEXT - self.suffix - prefix).min(320))
+    /// Every timeline row starts its text after "] " and ends at EOF or a newline
+    /// before "-". These are pre-tokenizer boundaries in the pinned vocabulary.
+    /// Account for both endings since appending a newline can re-tokenize punctuation.
+    pub(super) fn row_bound(&self, body: &str) -> Option<usize> {
+        if !self.pinned_bpe {
+            return None;
+        }
+        let mut input = format!(" {body}");
+        let mut upper = 0;
+        for _ in 0..2 {
+            let enc = self.tokenizer.encode(input.as_str(), false).ok()?;
+            if !enc.get_overflowing().is_empty() {
+                return None;
+            }
+            upper = upper.max(enc.len());
+            input.push('\n');
+        }
+        Some(upper)
     }
 
-    pub(super) fn fits(&self, body: &str, budget: usize) -> Result<bool> {
+    /// ASCII bytes upper-bound the variable prefix's token count in the pinned BPE.
+    /// A short card can fit even when the question is too long to guarantee 320 tokens.
+    pub(super) fn guaranteed_budget(&self, question: &str) -> usize {
+        if !self.pinned_bpe || !question.is_ascii() {
+            return 0;
+        }
+        (CONTEXT - self.suffix)
+            .saturating_sub(self.fixed_prefix_tokens)
+            .saturating_sub(question.len() + "<Query>: \n\n<Document".len())
+            .min(320)
+    }
+
+    pub(super) fn budget(&self, question: &str) -> Result<usize> {
+        let available = CONTEXT - self.suffix;
+        let remaining = if self.pinned_bpe {
+            // The fixed instruction ends with two newlines, before the literal
+            // "<Query>". This is a stable split even for a non-ASCII instruction.
+            let available = available.saturating_sub(self.fixed_prefix_tokens);
+            if self.guaranteed_budget(question) == 320 {
+                return Ok(320);
+            }
+            available.saturating_sub(self.length(query_prefix(question))?)
+        } else {
+            available.saturating_sub(self.length(prefix_text(&self.instruction, question))?)
+        };
+        Ok(remaining.min(320))
+    }
+
+    pub(super) fn fits(&self, body: &str, budget: usize, bound: Option<usize>) -> Result<bool> {
+        if self.pinned_bpe
+            && bound
+                .or_else(|| body.is_ascii().then_some(body.len()))
+                .is_some_and(|n| n + 3 <= budget)
+        {
+            return Ok(true);
+        }
         Ok(self.length(format!(">: {body}"))? <= budget)
     }
 }
 
 impl Yuanbao {
-    pub(super) fn card_tokenizer(&self) -> CardTokenizer {
-        CardTokenizer {
+    pub(super) fn card_tokenizer(&self) -> Result<CardTokenizer> {
+        let fixed_prefix_tokens = self
+            .tokenizer
+            .encode(fixed_prefix(&self.instruction), false)
+            .map_err(inference_error)?
+            .len();
+        Ok(CardTokenizer {
+            pinned_bpe: self.pinned_bpe,
+            fixed_prefix_tokens,
             tokenizer: self.tokenizer.clone(),
             instruction: self.instruction.clone(),
             suffix: self.suffix.len(),
             lengths: Arc::new(std::sync::Mutex::new(LruCache::new(
                 NonZeroUsize::new(256).unwrap(),
             ))),
-        }
+        })
     }
 
     pub(super) fn load(
@@ -103,8 +163,10 @@ impl Yuanbao {
         if instruction.trim().is_empty() {
             return Err(inference_error("empty Yuanbao task instruction"));
         }
-        let mut tokenizer =
-            Tokenizer::from_file(dir.join("tokenizer.json")).map_err(inference_error)?;
+        let data = std::fs::read(dir.join("tokenizer.json"))?;
+        // Fingerprint the pinned Yuanbao tokenizer's vocabulary, normalizer and pre-tokenizer.
+        let pinned_bpe = crc32fast::hash(&data) == 0x199a_b2d3;
+        let mut tokenizer = Tokenizer::from_bytes(data).map_err(inference_error)?;
         tokenizer.with_padding(None);
         tokenizer.with_truncation(None).map_err(inference_error)?;
         let suffix = tokenizer
@@ -138,6 +200,7 @@ impl Yuanbao {
             },
         };
         Ok(Self {
+            pinned_bpe,
             tokenizer: Arc::new(tokenizer),
             backend,
             suffix,
@@ -297,8 +360,18 @@ impl Yuanbao {
     }
 }
 
+fn fixed_prefix(instruction: &str) -> String {
+    format!("{PREFIX}<Instruct>: {instruction}\n\n")
+}
+
+fn query_prefix(query: &str) -> String {
+    format!("<Query>: {query}\n\n<Document")
+}
+
 fn prefix_text(instruction: &str, query: &str) -> String {
-    format!("{PREFIX}<Instruct>: {instruction}\n\n<Query>: {query}\n\n<Document")
+    let mut text = fixed_prefix(instruction);
+    text.push_str(&query_prefix(query));
+    text
 }
 
 fn encode_prefix(tokenizer: &Tokenizer, instruction: &str, query: &str) -> Result<Encoding> {

@@ -1,11 +1,8 @@
 use super::{DistilledMeta, Snapshot, Summary};
-use crate::qwen::{
-    QwenModels, bind_model,
-    evidence::turn,
-    views::{decode, encode, upsert},
-};
+use crate::qwen::{QwenModels, bind_model, evidence::turn};
 use crate::retrieval::scann::{ScannBase, ScannLibrary};
-use crate::{Error, Mutation, Options, Record, Result, RevisionCursor, SharedStore, Store};
+use crate::{Error, Memory, Mutation, Options, Record, Result, RevisionCursor, SharedStore, Store};
+use serde::Serialize;
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -18,11 +15,55 @@ use std::{
     time::{Duration, Instant},
 };
 
+const PREFIX: &str = "__derived__/";
 const PROGRESS: &str = "__derived__/cursor";
 const TARGET: &str = "__derived__/target";
 const STRIDE: u64 = 20;
 const OVERLAP: u64 = 4;
 pub(super) const MAX_SUMMARIES: usize = 8;
+
+pub(in crate::qwen) fn validate_originals(batch: &[Mutation]) -> Result<()> {
+    for mutation in batch {
+        let key = match mutation {
+            Mutation::Put(m) | Mutation::Replace { memory: m, .. } => &m.key,
+            Mutation::Retract { key, .. } => key,
+        };
+        if key.starts_with(PREFIX) {
+            return Err(Error::Conflict(format!("reserved derived-view key {key}")));
+        }
+    }
+    Ok(())
+}
+
+fn encode<T: Serialize>(v: &T) -> Result<String> {
+    serde_json::to_string(v).map_err(|e| Error::Corrupt(e.to_string()))
+}
+
+fn decode<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
+    serde_json::from_str(s).map_err(|e| Error::Corrupt(e.to_string()))
+}
+
+fn upsert(
+    db: &mut Store,
+    key: &str,
+    version: u64,
+    source: String,
+    body: String,
+) -> Result<Mutation> {
+    let memory = Memory {
+        key: key.into(),
+        id: format!("{key}@{version}"),
+        source,
+        body,
+    };
+    Ok(match db.get(key)? {
+        Some(r) => Mutation::Replace {
+            expected_id: r.memory.id,
+            memory,
+        },
+        None => Mutation::Put(memory),
+    })
+}
 
 #[derive(Default)]
 pub(in crate::qwen) struct Activity {
@@ -197,7 +238,12 @@ struct State {
 }
 
 impl State {
-    fn open(dir: &Path, source: &SharedStore, marker: &str) -> Result<Self> {
+    fn open(
+        dir: &Path,
+        source: &SharedStore,
+        marker: &str,
+        tokenizer: Option<&crate::qwen::yuanbao::CardTokenizer>,
+    ) -> Result<Self> {
         let side = dir.join(".memoryh-views-v2");
         let mut db = Store::open(&side, Options::default())?;
         bind_model(&side, &db, marker)?;
@@ -242,6 +288,7 @@ impl State {
             .map(|(k, _)| k.to_owned())
             .collect();
         let mut snapshot = Snapshot {
+            tokenizer: tokenizer.cloned(),
             through_revision: cursor.revision(),
             ..Default::default()
         };
@@ -264,7 +311,11 @@ impl State {
                 if meta.source_days.is_empty() {
                     missing.extend(meta.source_ids.iter().map(|(_, id)| id.clone()));
                 }
-                summaries.push(Summary { record, meta });
+                summaries.push(Summary {
+                    record,
+                    meta,
+                    row_bound: None,
+                });
             }
             let mut days = std::collections::HashMap::new();
             if !missing.is_empty() {
@@ -357,6 +408,7 @@ impl State {
         }
         for (key, meta) in added {
             self.snapshot.insert(Summary {
+                row_bound: None,
                 record: self.db.get(&key)?.unwrap(),
                 meta,
             });
@@ -472,40 +524,49 @@ impl Worker<'_> {
         heads: &im::HashMap<String, String>,
         end: RevisionCursor,
     ) -> Result<Option<Vec<Extracted>>> {
-        // A fast lane can start the next request immediately. Indexing the results restores
-        // window order before the batch and its contiguous resume cursor become durable.
+        // Keep durable replacement and checkpoint ownership at the original window.
+        let rows: Vec<_> = windows
+            .iter()
+            .map(|w| self.source.recalled_records(&w.source_ids(raw, heads)))
+            .collect::<Result<_>>()?;
+        let mut packs: Vec<Vec<(usize, &[Record])>> = Vec::new();
+        for (i, window) in rows.iter().enumerate() {
+            for chunk in window.chunks((STRIDE + OVERLAP) as usize) {
+                let append = packs.last().is_some_and(|last| {
+                    let n = chunk.len() + last.iter().map(|(_, rows)| rows.len()).sum::<usize>();
+                    n <= 24
+                        && last.len() < 4
+                        && last
+                            .iter()
+                            .all(|(j, _)| windows[*j].session != windows[i].session)
+                });
+                if !append {
+                    packs.push(Vec::new());
+                }
+                packs.last_mut().unwrap().push((i, chunk));
+            }
+        }
         let next = AtomicUsize::new(0);
-        let lane = || -> Result<Vec<(usize, Extracted)>> {
+        let lane = || -> Result<Vec<_>> {
             let mut collected = Vec::new();
             while !self.stop.load(Ordering::Acquire) {
                 let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(window) = windows.get(i) else { break };
-                let ids = window.source_ids(raw, heads);
-                let rows = self.source.recalled_records(&ids)?;
-                let mut items = Vec::new();
-                for chunk in rows.chunks((STRIDE + OVERLAP) as usize) {
-                    let drafts = self
-                        .models
-                        .splitter
-                        .distill(chunk, end.revision(), self.stop);
-                    if self.stop.load(Ordering::Acquire) {
-                        return Ok(collected);
-                    }
-                    items.extend(drafts?);
+                let Some(pack) = packs.get(i) else { break };
+                let blocks: Vec<_> = pack.iter().map(|(_, rows)| *rows).collect();
+                let result = self
+                    .models
+                    .splitter
+                    .distill(&blocks, end.revision(), self.stop);
+                if self.stop.load(Ordering::Acquire) {
+                    break;
                 }
-                items.truncate(MAX_SUMMARIES);
-                collected.push((
-                    i,
-                    Extracted {
-                        window: window.clone(),
-                        items,
-                    },
-                ));
+                let items = result?;
+                collected.push((i, items));
             }
             Ok(collected)
         };
         let mut results = thread::scope(|scope| -> Result<_> {
-            let lanes = self.models.splitter.router.lanes().min(windows.len());
+            let lanes = self.models.splitter.router.lanes().min(packs.len());
             let others: Vec<_> = (1..lanes).map(|_| scope.spawn(lane)).collect();
             let mut results = lane()?;
             for other in others {
@@ -513,19 +574,36 @@ impl Worker<'_> {
             }
             Ok(results)
         })?;
-        if results.len() != windows.len() {
+        if results.len() != packs.len() {
             return Ok(None);
         }
         results.sort_unstable_by_key(|(i, _)| *i);
-        Ok(Some(results.into_iter().map(|(_, item)| item).collect()))
+        let mut batch: Vec<_> = windows
+            .iter()
+            .cloned()
+            .map(|window| Extracted {
+                window,
+                items: Vec::new(),
+            })
+            .collect();
+        for (i, groups) in results {
+            for ((window, _), items) in packs[i].iter().zip(groups) {
+                batch[*window].items.extend(items);
+                batch[*window].items.truncate(MAX_SUMMARIES);
+            }
+        }
+        Ok(Some(batch))
     }
 }
 
 // A burst of single-turn commits belongs to the same conversation window.
 // Flush short/quiet sessions too. Bound the wait when writes are continuous.
-fn coalesce(rx: &mpsc::Receiver<()>) -> bool {
+fn coalesce(rx: &mpsc::Receiver<()>, flush: &AtomicBool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
+        if flush.swap(false, Ordering::AcqRel) {
+            return true;
+        }
         let wait = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(1));
@@ -544,6 +622,7 @@ pub(in crate::qwen) struct Distiller {
     published: Arc<RwLock<Snapshot>>,
     stop: Arc<AtomicBool>,
     repairs: Arc<Mutex<Repairs>>,
+    flush: Arc<AtomicBool>,
     signal: Option<mpsc::SyncSender<()>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -562,6 +641,8 @@ impl Distiller {
         let (state, stopping) = (published.clone(), stop.clone());
         let repairs = Arc::new(Mutex::new(Repairs::default()));
         let pending = repairs.clone();
+        let flush = Arc::new(AtomicBool::new(false));
+        let urgent = flush.clone();
         let worker = thread::Builder::new()
             .name("memoryh-distill".into())
             .spawn(move || {
@@ -593,7 +674,12 @@ impl Distiller {
                     retry = false;
                     let result = (|| {
                         if active.is_none() {
-                            let mut loaded = State::open(&dir, &source, models.encoder.marker())?;
+                            let mut loaded = State::open(
+                                &dir,
+                                &source,
+                                models.encoder.marker(),
+                                models.card_tokenizer.as_ref(),
+                            )?;
                             *state.write().unwrap() = loaded.snapshot.clone();
                             loaded.snapshot.base =
                                 Arc::new(ScannBase::build(&library, &loaded.snapshot.index)?);
@@ -601,7 +687,11 @@ impl Distiller {
                             active = Some(loaded);
                         }
                         let state = active.as_mut().unwrap();
-                        if state.cursor != source.journal_end()? && !coalesce(&rx) {
+                        let immediate = urgent.swap(false, Ordering::AcqRel);
+                        if !immediate
+                            && state.cursor != source.journal_end()?
+                            && !coalesce(&rx, &urgent)
+                        {
                             return Ok(());
                         }
                         state.catch_up(&worker)
@@ -617,19 +707,23 @@ impl Distiller {
             published,
             stop,
             repairs,
+            flush,
             signal: Some(tx),
             worker: Some(worker),
         };
-        this.notify();
+        this.notify(true);
         Ok(this)
     }
 
-    pub(in crate::qwen) fn notify(&self) {
+    pub(in crate::qwen) fn notify(&self, immediate: bool) {
+        if immediate {
+            self.flush.store(true, Ordering::Release);
+        }
         let _ = self.signal.as_ref().unwrap().try_send(());
     }
     pub(in crate::qwen) fn repair(&self, revision: u64, keys: &[String]) {
         if !keys.is_empty() && self.repairs.lock().unwrap().request(revision, keys) {
-            self.notify();
+            self.notify(true);
         }
     }
 
@@ -670,7 +764,7 @@ mod tests {
             store
         };
         let source = raw(dir.path(), "I play the oboe.");
-        let mut state = State::open(dir.path(), &source, crate::qwen::MODEL_MARKER).unwrap();
+        let mut state = State::open(dir.path(), &source, crate::qwen::MODEL_MARKER, None).unwrap();
         let end = source.journal_end().unwrap();
         let target = upsert(
             &mut state.db,
@@ -709,7 +803,7 @@ mod tests {
             )
             .unwrap();
         drop(state);
-        let reopened = State::open(dir.path(), &source, crate::qwen::MODEL_MARKER).unwrap();
+        let reopened = State::open(dir.path(), &source, crate::qwen::MODEL_MARKER, None).unwrap();
         let pass = reopened.resume.as_ref().unwrap();
         assert!(pass.covers(&Window::of("D1:0").0, 1));
         assert!(pass.covers(&Window::of("D1:20").0, 1));
@@ -738,7 +832,8 @@ mod tests {
             other.path().join(".memoryh-views-v2"),
         )
         .unwrap();
-        let restored = State::open(other.path(), &unrelated, crate::qwen::MODEL_MARKER).unwrap();
+        let restored =
+            State::open(other.path(), &unrelated, crate::qwen::MODEL_MARKER, None).unwrap();
         assert!(restored.snapshot.entries.is_empty());
         assert!(restored.snapshot.index.lexical("oboe", 1).is_empty());
     }

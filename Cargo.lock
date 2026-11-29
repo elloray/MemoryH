@@ -849,6 +849,7 @@ dependencies = [
  "time",
  "tokenizers",
  "unicode-normalization",
+ "unicode-segmentation",
  "ureq",
  "url",
 ]

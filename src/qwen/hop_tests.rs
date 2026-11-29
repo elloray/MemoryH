@@ -28,20 +28,6 @@ fn supported_aspect_beats_positive_distractors_and_pins_second_hop() {
     assert_eq!(hop::pin(&mut order, 2, &aspects), Some(1));
     assert_eq!(&order[..2], &[2, 1]);
 }
-#[test]
-fn complete_provenance_keeps_its_dependency_order_and_respects_a_new_target() {
-    let view = views::ViewHits {
-        proof: ["0", "1", "2"].map(str::to_owned).into(),
-        ..Default::default()
-    };
-    let records: Vec<_> = (0..4).map(r).collect();
-    let mut order = [2, 1, 3, 0];
-    view.promote(&mut order, &records, 3, Some((2, 1)));
-    assert_eq!(order, [0, 1, 2, 3]);
-    let mut order = [0, 3, 2, 1];
-    view.promote(&mut order, &records, 3, Some((0, 3)));
-    assert_eq!(&order[..3], &[0, 3, 1]);
-}
 
 #[test]
 fn followup_uses_live_card_sources_even_when_the_first_ranker_separates_them() {
@@ -149,19 +135,6 @@ fn local_model_searches_when_only_the_intermediate_person_is_known() {
 }
 
 #[test]
-fn entity_proof_needs_a_scored_terminal_source_to_skip_followup() {
-    let view = views::ViewHits {
-        proof: ["anchor", "target"].map(String::from).to_vec(),
-        ..Default::default()
-    };
-    let ids = ["anchor", "noise", "target"].map(String::from);
-    assert!(view.supported_chain(&ids, &[-2., 4., 1.]));
-    assert!(!view.supported_chain(&ids, &[4., 4., f32::NEG_INFINITY]));
-    assert!(!view.supported_chain(&ids, &[4., 4., -1.]));
-    assert!(!view.supported_chain(&ids[..2], &[4., 4.]));
-}
-
-#[test]
 fn disjoint_sessions_proceed_while_an_overlapping_writer_waits() {
     use std::sync::mpsc;
     let writers = SessionWriters::default();
@@ -250,4 +223,31 @@ fn concurrent_session_writes_reopen_with_their_own_context_vectors() {
         let cosine: f32 = actual.iter().zip(&expected[0]).map(|(a, b)| a * b).sum();
         assert!(cosine > 0.99999, "{session}: {cosine}");
     }
+}
+
+#[test]
+fn lookup_early_stop_requires_complete_whole_word_and_numeric_coverage() {
+    let query = "What is my Q5 camera?";
+    let keywords = vec!["camera".to_string()];
+    assert!(super::lookup_covered(
+        query,
+        &keywords,
+        "My Q5 camera is a Canon."
+    ));
+    assert!(!super::lookup_covered(
+        query,
+        &keywords,
+        "My Q50 camera is a Canon."
+    ));
+    assert!(!super::lookup_covered(query, &keywords, "Q5 cameraman."));
+    assert!(!super::lookup_covered(
+        "What is my rangefinder camera?",
+        &[],
+        "My RANGEFINDER camera."
+    ));
+    assert!(super::lookup_covered(
+        "What is my rangefinder camera?",
+        &["rangefinder".into(), "camera".into()],
+        "My RANGEFINDER camera."
+    ));
 }

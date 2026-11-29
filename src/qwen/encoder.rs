@@ -142,6 +142,38 @@ impl Qwen3Embedding {
         })
     }
 
+    /// Clip only the dense representation of long assistant responses. Token offsets refer to
+    /// the immutable original, including overflow beyond the encoder's 2048-token context.
+    pub(super) fn index_body<'a>(&self, body: &'a str) -> Result<std::borrow::Cow<'a, str>> {
+        if body.len() <= 384
+            || !body
+                .trim_start()
+                .get(..10)
+                .is_some_and(|s| s.eq_ignore_ascii_case("assistant:"))
+        {
+            return Ok(body.into());
+        }
+        let enc = self
+            .tokenizer
+            .encode(body, false)
+            .map_err(inference_error)?;
+        if enc.len() <= 384 {
+            return Ok(body.into());
+        }
+        let head = enc.get_offsets()[255].1;
+        let tail = std::iter::once(&enc)
+            .chain(enc.get_overflowing())
+            .rev()
+            .flat_map(|part| part.get_offsets().iter().rev())
+            .nth(127)
+            .unwrap()
+            .0;
+        if tail <= head {
+            return Ok(body.into());
+        }
+        Ok(format!("{}\n…\n{}", &body[..head], &body[tail..]).into())
+    }
+
     pub(super) fn marker(&self) -> &'static str {
         match &self.backend {
             Backend::Cpu(_) => super::MODEL_MARKER,

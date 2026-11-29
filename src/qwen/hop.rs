@@ -2,29 +2,6 @@
 use super::*;
 use crate::retrieval::RecallPool;
 
-pub(super) fn structural_hint(q: &str) -> bool {
-    let lower = q.to_lowercase();
-    [
-        "the person who",
-        "the colleague who",
-        " who introduced",
-        "who recommended",
-        "my sister",
-        "my brother",
-        "before i moved",
-        "after i moved",
-        "的同事",
-        "介绍我",
-        "推荐给我",
-        "我姐",
-        "我哥",
-        "搬进",
-        "搬家之前",
-    ]
-    .iter()
-    .any(|s| lower.contains(s))
-}
-
 // Keep both the original and its closing/adjacent evidence within the 2B context.
 pub(super) fn snippet(text: &str) -> String {
     if text.len() <= 1024 {
@@ -235,7 +212,7 @@ impl HopSearch<'_> {
             expansion,
         ) = self
             .read
-            .recall(&qs, None, self.intent, distilled::Stage::FollowUp)?;
+            .recall(&qs, self.intent, distilled::Stage::FollowUp)?;
         let old: std::collections::HashSet<_> =
             original.iter().map(|r| r.memory.id.as_str()).collect();
         // Admit complete groups. An original already scored in hop one costs no new pair.

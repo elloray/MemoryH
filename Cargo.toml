@@ -10,7 +10,7 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 bge = ["inference"]
-qwen = ["inference", "dep:rayon", "dep:ureq", "dep:serde_json", "dep:libloading", "dep:time", "dep:url", "dep:httpdate"]
+qwen = ["inference", "dep:rayon", "dep:ureq", "dep:serde_json", "dep:libloading", "dep:time", "dep:unicode-segmentation", "dep:url", "dep:httpdate"]
 inference = ["dep:ort", "dep:tokenizers"]
 python = ["dep:pyo3"]
 
@@ -19,6 +19,7 @@ crc32fast = "1.5"
 lru = "0.16"
 thiserror = "2"
 unicode-normalization = "0.1"
+unicode-segmentation = { version = "1.13", optional = true }
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["api-24", "load-dynamic"], optional = true }
 tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"], optional = true }
 pyo3 = { version = "0.27", features = ["abi3-py312"], optional = true }
@@ -61,6 +62,14 @@ required-features = ["qwen"]
 
 [[example]]
 name = "scann_benchmark"
+required-features = ["qwen"]
+
+[[example]]
+name = "longmemeval_qwen"
+required-features = ["qwen"]
+
+[[example]]
+name = "longmemeval_v2"
 required-features = ["qwen"]
 
 [[example]]
