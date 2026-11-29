@@ -1,0 +1,310 @@
+//! Session-local context for encoded turns and weighted lexical evidence.
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use super::{SEGMENTER, normalized_text, tokenize};
+
+const MAX_DISTANCE: u64 = 16;
+const WINDOW: usize = 8;
+const LIMIT: usize = 12;
+
+pub(crate) fn turn(key: &str) -> Option<(&str, u64, usize)> {
+    if key.starts_with("__derived__/") {
+        return None;
+    }
+    [":", "_c"].into_iter().find_map(|separator| {
+        let (session, number) = key.rsplit_once(separator)?;
+        if session.is_empty() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let width = if number.starts_with('0') {
+            number.len()
+        } else {
+            0
+        };
+        Some((
+            &key[..session.len() + separator.len()],
+            number.parse().ok()?,
+            width,
+        ))
+    })
+}
+
+pub(crate) fn entities(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut add = |s: &str| {
+        let s = s.trim();
+        if found.len() < LIMIT
+            && (2..=64).contains(&s.chars().count())
+            && !found.iter().any(|name| name == s)
+        {
+            found.push(s.to_owned());
+        }
+    };
+    for (open, close) in [('《', '》'), ('“', '”'), ('「', '」'), ('"', '"')] {
+        let mut rest = text;
+        while let Some((_, tail)) = rest.split_once(open) {
+            let Some((name, tail)) = tail.split_once(close) else {
+                break;
+            };
+            add(name);
+            rest = tail;
+        }
+    }
+    let mut phrase = Vec::new();
+    let separator = |c: char| !c.is_ascii_alphanumeric() && c != '-';
+    for part in text.split_inclusive(separator) {
+        let word = part.trim_end_matches(separator);
+        let named = word.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+            && !matches!(
+                word,
+                "I" | "I'm"
+                    | "He"
+                    | "She"
+                    | "They"
+                    | "It"
+                    | "My"
+                    | "We"
+                    | "The"
+                    | "What"
+                    | "Where"
+                    | "Who"
+                    | "Which"
+                    | "When"
+                    | "How"
+                    | "Is"
+                    | "User"
+                    | "Assistant"
+                    | "His"
+                    | "Her"
+                    | "This"
+                    | "That"
+            );
+        if !word.is_empty() && !named && !phrase.is_empty() {
+            add(&phrase.join(" "));
+            phrase.clear();
+        }
+        if named {
+            phrase.push(word);
+        }
+        let punctuation = part.ends_with(|c| separator(c) && c != ' ' && c != '\t');
+        if (punctuation || phrase.len() == 4) && !phrase.is_empty() {
+            add(&phrase.join(" "));
+            phrase.clear();
+        }
+        if word.bytes().any(|c| c.is_ascii_digit()) && word.bytes().any(|c| c.is_ascii_alphabetic())
+        {
+            add(word);
+        }
+    }
+    if !phrase.is_empty() {
+        add(&phrase.join(" "));
+    }
+    if !text.is_ascii() {
+        chinese_names(text, &mut add);
+        let mut counts = std::collections::BTreeMap::new();
+        for token in SEGMENTER.tag(text, true) {
+            if matches!(token.tag, "nr" | "nrfg" | "nrt" | "ns" | "nt" | "nz") {
+                add(token.word);
+            } else if token.tag == "n" && !token.word.is_ascii() {
+                *counts.entry(token.word).or_insert(0) += 1;
+            }
+        }
+        for (term, count) in counts {
+            if count >= 2 {
+                add(term);
+            }
+        }
+    }
+    found
+}
+
+fn chinese_names(text: &str, mut add: impl FnMut(&str)) {
+    // Preserve named Chinese titles and explicit short names even when Jieba
+    // tags the title as a common noun or splits a name after 叫.
+    for title in ["医生", "老师", "教授", "主任"] {
+        for (at, _) in text.match_indices(title) {
+            if let Some(c) = text[..at].chars().next_back().filter(|c| is_surname(*c)) {
+                add(&format!("{c}{title}"));
+            }
+        }
+    }
+    for verb in [
+        "推荐", "介绍", "住在", "搬到", "搬去", "任职", "又名", "也叫", "去了",
+    ] {
+        for (at, _) in text.match_indices(verb) {
+            let subject = text[..at]
+                .rsplit(|c: char| !('\u{4e00}'..='\u{9fff}').contains(&c))
+                .next()
+                .unwrap_or("");
+            if (2..=3).contains(&subject.chars().count())
+                && subject.chars().next().is_some_and(is_surname)
+            {
+                add(subject);
+            }
+        }
+    }
+    for verb in ["名叫", "叫", "别名是", "我姐是", "我哥是"] {
+        for (_, tail) in text
+            .match_indices(verb)
+            .map(|(i, s)| (i, &text[i + s.len()..]))
+        {
+            let word: String = tail
+                .chars()
+                .take_while(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+                .take(3)
+                .collect();
+            if (2..=3).contains(&word.chars().count())
+                && word.chars().next().is_some_and(is_surname)
+            {
+                add(&word);
+            }
+        }
+    }
+}
+fn is_surname(c: char) -> bool {
+    "赵钱孙李周吴郑王冯陈张刘林许朱徐何黄郭罗梁宋谢唐杨马".contains(c)
+}
+
+#[derive(Clone)]
+struct Turn {
+    number: u64,
+    names: Vec<String>,
+}
+type Session = im::OrdMap<(u64, String), Arc<Turn>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct SessionAnchors(im::HashMap<String, Session>);
+
+impl SessionAnchors {
+    #[cfg(feature = "qwen")]
+    pub(crate) fn envelope<'a>(
+        &mut self,
+        m: &'a crate::Mutation,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        use crate::Mutation;
+        let m = match m {
+            Mutation::Put(m) | Mutation::Replace { memory: m, .. } => m,
+            Mutation::Retract { key, .. } => {
+                self.set(key, None);
+                return None;
+            }
+        };
+        if turn(&m.key).is_none() {
+            return Some((&m.body).into());
+        }
+        let names = self.context(&m.key);
+        let date = crate::qwen::session_date(&m.source);
+        self.set(&m.key, Some((0, entities(&m.body))));
+        let mut header = Vec::new();
+        if let Some(date) = date {
+            header.push(format!("Date: {date}"));
+        }
+        if !names.is_empty() {
+            header.push(format!("Session context: {}", names.join(", ")));
+        }
+        if header.is_empty() {
+            return Some((&m.body).into());
+        }
+        Some(format!("[{}]\n{}", header.join(" | "), m.body).into())
+    }
+
+    #[cfg(feature = "qwen")]
+    pub(crate) fn context(&self, key: &str) -> Vec<String> {
+        let Some((session, n, _)) = turn(key) else {
+            return Vec::new();
+        };
+        self.0
+            .get(session)
+            .map_or_else(Vec::new, |rows| preceding(rows, n))
+    }
+
+    pub(crate) fn set(&mut self, key: &str, entry: Option<(u64, Vec<String>)>) {
+        let Some((session, n, _)) = turn(key) else {
+            return;
+        };
+        let rows = self.0.entry(session.to_owned()).or_default();
+        let pos = (n, key.to_owned());
+        match entry {
+            Some((number, names)) => {
+                rows.insert(pos, Arc::new(Turn { number, names }));
+            }
+            None => {
+                rows.remove(&pos);
+            }
+        }
+        if rows.is_empty() {
+            self.0.remove(session);
+        }
+    }
+
+    fn affected(&self, session: &str, n: u64) -> Vec<(u64, BTreeSet<String>)> {
+        self.0
+            .get(session)
+            .into_iter()
+            .flat_map(|rows| {
+                rows.range((n, String::new())..)
+                    .take_while(move |((seq, _), _)| seq.saturating_sub(n) <= MAX_DISTANCE)
+                    .map(|((seq, _), row)| {
+                        let text = normalized_text(&preceding(rows, *seq).join(" ")).into_owned();
+                        (
+                            row.number,
+                            tokenize(&text).into_iter().map(str::to_owned).collect(),
+                        )
+                    })
+            })
+            .collect()
+    }
+}
+
+fn preceding(rows: &Session, n: u64) -> Vec<String> {
+    let mut result = Vec::new();
+    for (_, row) in rows
+        .range((n.saturating_sub(MAX_DISTANCE), String::new())..(n, String::new()))
+        .rev()
+        .filter(|(_, row)| !row.names.is_empty())
+        .take(WINDOW)
+    {
+        for name in &row.names {
+            if !result.contains(name) {
+                result.push(name.clone());
+            }
+            if result.len() == LIMIT {
+                return result;
+            }
+        }
+    }
+    result
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ContextIndex {
+    pub(crate) sessions: SessionAnchors,
+    pub(crate) postings: im::HashMap<String, im::OrdSet<u64>>,
+}
+
+impl ContextIndex {
+    pub(crate) fn set(&mut self, key: &str, entry: Option<(u64, Vec<String>)>) {
+        let Some((session, n, _)) = turn(key) else {
+            return;
+        };
+        // Only a short forward range can change when an anchor is corrected,
+        // withdrawn, or inserted out of chronological order.
+        for (doc, terms) in self.sessions.affected(session, n) {
+            for term in terms {
+                if let Some(list) = self.postings.get_mut(&term) {
+                    list.remove(&doc);
+                    if list.is_empty() {
+                        self.postings.remove(&term);
+                    }
+                }
+            }
+        }
+        self.sessions.set(key, entry);
+        for (doc, terms) in self.sessions.affected(session, n) {
+            for term in terms {
+                self.postings.entry(term).or_default().insert(doc);
+            }
+        }
+    }
+}

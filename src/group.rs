@@ -24,6 +24,8 @@ struct Shared {
 }
 
 struct Committed {
+    #[cfg(feature = "qwen")]
+    revision: u64,
     heads: im::HashMap<String, String>,
     #[cfg(feature = "qwen")]
     retrieval: Arc<crate::RetrievalIndex>,
@@ -33,6 +35,8 @@ struct Committed {
 impl Committed {
     fn from_store(store: &Store) -> Option<Self> {
         (!store.recovery_required).then(|| Self {
+            #[cfg(feature = "qwen")]
+            revision: store.revision(),
             heads: store.index.heads.clone(),
             #[cfg(feature = "qwen")]
             retrieval: store.index.retrieval.clone(),
@@ -197,10 +201,25 @@ impl SharedStore {
     #[cfg(feature = "qwen")]
     pub(crate) fn retrieval_with_heads(
         &self,
-    ) -> Result<(Arc<crate::RetrievalIndex>, im::HashMap<String, String>)> {
+    ) -> Result<(Arc<crate::RetrievalIndex>, im::HashMap<String, String>, u64)> {
         let guard = self.inner.committed.read().unwrap();
         let snapshot = guard.as_ref().ok_or(Error::RecoveryRequired)?;
-        Ok((snapshot.retrieval.clone(), snapshot.heads.clone()))
+        Ok((
+            snapshot.retrieval.clone(),
+            snapshot.heads.clone(),
+            snapshot.revision,
+        ))
+    }
+
+    #[cfg(feature = "qwen")]
+    pub(crate) fn journal_end(&self) -> Result<crate::RevisionCursor> {
+        self.read(|s| {
+            Ok(crate::RevisionCursor {
+                position: s.log.end(),
+                revision: s.revision(),
+                hash: s.index.history_hash,
+            })
+        })
     }
 
     pub(crate) fn recalled_records(&self, ids: &[String]) -> Result<Vec<Record>> {

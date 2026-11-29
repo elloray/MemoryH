@@ -1,5 +1,5 @@
 //! Pointwise Yuanbao decision scoring with its trained chat template.
-mod mps;
+use super::mps;
 
 use std::{collections::HashMap, path::Path};
 
@@ -156,6 +156,12 @@ impl Yuanbao {
                 }
                 Backend::Mps(mps) => mps.run(|worker| {
                     worker.prefix(prefix)?;
+                    if worker.grouped {
+                        for (_, tails) in batches {
+                            worker.send(&tails)?;
+                        }
+                        return scatter(&mut scores, &indices, &worker.receive(indices.len())?);
+                    }
                     let mut pending: Option<&[usize]> = None;
                     for (batch, tails) in batches {
                         worker.send(&tails)?;
@@ -183,7 +189,7 @@ fn encode_prefix(tokenizer: &Tokenizer, instruction: &str, query: &str) -> Resul
         .map_err(inference_error)
 }
 
-fn scatter(scores: &mut [f32], indices: &[usize], logits: &[f32]) -> Result<()> {
+pub(super) fn scatter(scores: &mut [f32], indices: &[usize], logits: &[f32]) -> Result<()> {
     if logits.len() != indices.len() * 2 || logits.iter().any(|v| !v.is_finite()) {
         return Err(inference_error(
             "expected finite [no, yes] logits per candidate",

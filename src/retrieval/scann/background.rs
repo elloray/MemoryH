@@ -144,9 +144,10 @@ pub(crate) struct VectorIndex {
 impl VectorIndex {
     pub(crate) fn open(store: SharedStore, library: Arc<ScannLibrary>) -> Result<Self> {
         let snapshot = store.retrieval_snapshot()?;
-        let base = Arc::new(RwLock::new(Arc::new(ScannBase::build(
-            &library, &snapshot,
-        )?)));
+        // A reopened checkpoint already serves exact queries from mapped vectors.
+        // Train the partitioned base outside the directory-open critical path.
+        let needs_build = snapshot.vector_ids.len() > library.options.exact_threshold as usize;
+        let base = Arc::new(RwLock::new(Arc::new(ScannBase::default())));
         let published = Arc::clone(&base);
         let lib = Arc::clone(&library);
         let (tx, rx) = mpsc::sync_channel(1);
@@ -162,6 +163,9 @@ impl VectorIndex {
                 }
             }
         })?;
+        if needs_build {
+            let _ = tx.try_send(());
+        }
         Ok(Self {
             library,
             base,
@@ -313,7 +317,15 @@ mod tests {
             )
             .unwrap();
         let manager = VectorIndex::open(store.clone(), lib.clone()).unwrap();
-        let initial = manager.current();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let initial = loop {
+            let base = manager.current();
+            if base.main.is_some() {
+                break base;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
         let before = store.retrieval_snapshot().unwrap();
         let ids = |base: &ScannBase, data: &RetrievalIndex| {
             let pool = data.candidates(&[query()], &lib, base, None).unwrap();
