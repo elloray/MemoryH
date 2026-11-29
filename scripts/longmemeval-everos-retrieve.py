@@ -90,7 +90,7 @@ def new_run_settings():
             native = prepared / f"{worker}-v2"
         if native.is_file() and native.with_suffix(".pt").is_file():
             settings[key] = str(prepared)
-    for key in ("MEMORYH_MAIN_CANDIDATES", "MEMORYH_ASPECT_CANDIDATES", "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS"):
+    for key in ("MEMORYH_MAIN_CANDIDATES", "MEMORYH_ASPECT_CANDIDATES", "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS", "MEMORYH_MAX_HOPS"):
         if key in os.environ:
             settings[key] = os.environ[key]
     return settings
@@ -144,7 +144,7 @@ def start_worker(binary, initial_store, address, settings, log, *, recall_limits
         MEMORYH_SCANN_LIB=str(scann_library()),
     )
     for key in ("MEMORYH_ENCODER_MPS_DIR", "MEMORYH_MAIN_CANDIDATES",
-                "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS"):
+                "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS", "MEMORYH_MAX_HOPS"):
         if key not in settings:
             env.pop(key, None)
     env["MEMORYH_YUANBAO_MPS_DIR"] = settings.get("MEMORYH_YUANBAO_MPS_DIR", str(ROOT / "target/yuanbao-mps"))

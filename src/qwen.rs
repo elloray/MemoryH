@@ -167,7 +167,8 @@ pub struct QwenModels {
     aspect_limit: usize,
     yuanbao: bool,
     card_tokenizer: Option<yuanbao::CardTokenizer>,
-    main_limit: usize,
+    main_budget: MainBudget,
+    max_hops: usize,
     confidence: f32,
     inventory: InventoryOptions,
 }
@@ -181,6 +182,15 @@ impl QwenModels {
     /// Override the local Qwen3.5-2B endpoint for this set of models.
     pub fn with_splitter(mut self, address: std::net::SocketAddr) -> Result<Self> {
         self.splitter = splitter::Splitter::new(address)?;
+        Ok(self)
+    }
+
+    /// Total recall rounds including the initial search.
+    pub fn with_max_hops(mut self, max_hops: usize) -> Result<Self> {
+        if max_hops == 0 {
+            return Err(inference_error("max_hops must be positive"));
+        }
+        self.max_hops = max_hops;
         Ok(self)
     }
 
@@ -235,6 +245,7 @@ impl QwenModels {
     }
     pub fn with_rerank_adapter(mut self, adapter: impl RerankAdapter + 'static) -> Result<Self> {
         self.yuanbao = adapter.is_yuanbao();
+        self.main_budget = MainBudget::load(adapter.resource_kind())?;
         self.aspect_limit = positive_setting(
             "MEMORYH_ASPECT_CANDIDATES",
             if self.yuanbao { 16 } else { 40 },
@@ -300,6 +311,9 @@ impl QwenModels {
                 },
             )
         };
+        let resource = ranking
+            .as_ref()
+            .map_or(llm::ResourceKind::LocalGpu, |a| a.resource_kind());
         let (reranker, yuanbao, card_tokenizer) = if let Some(adapter) = ranking {
             let yuanbao = adapter.is_yuanbao();
             let card = if yuanbao {
@@ -343,7 +357,8 @@ impl QwenModels {
                 "MEMORYH_ASPECT_CANDIDATES",
                 if yuanbao { 16 } else { 40 },
             )?,
-            main_limit: positive_setting("MEMORYH_MAIN_CANDIDATES", 24)?,
+            main_budget: MainBudget::load(resource)?,
+            max_hops: positive_setting("MEMORYH_MAX_HOPS", 2)?,
             confidence: match std::env::var("MEMORYH_DIRECT_THRESHOLD") {
                 Ok(s) => s
                     .parse::<f32>()
@@ -376,7 +391,7 @@ pub struct SearchProfile {
     pub evidence_mode: EvidenceMode,
     /// Last fully processed source revision in the pinned v2 sidecar.
     pub distilled_through_revision: u64,
-    /// Eligible rewritten candidates and their immutable original IDs across both hops.
+    /// Eligible rewritten candidates and their immutable original IDs across all hops.
     pub summary_sources: BTreeMap<String, Vec<String>>,
     pub records: Vec<Record>,
     pub variants: Vec<String>,
@@ -396,6 +411,7 @@ pub struct SearchProfile {
     pub follow_up_time: Duration,
     pub hop2_queries: Vec<String>,
     pub hop2_new_candidates: usize,
+    pub follow_up_hops: usize,
     pub hop2_pairs: usize,
     pub hop2_error: Option<String>,
     /// Per variant, in the same order as variants, before candidate deduplication.
@@ -403,11 +419,13 @@ pub struct SearchProfile {
     pub intent: QueryIntent,
     /// Evidence identities extracted for inventory selection, keyed by candidate ID.
     pub inventory_facts: BTreeMap<String, BTreeSet<String>>,
+    pub inventory_cached_records: usize,
+    pub inventory_online_records: usize,
     pub inventory_skipped_chunks: usize,
     pub inventory_skipped_matches: usize,
     pub inventory_budget_exhausted: bool,
     pub inventory_time: Duration,
-    /// Set when the optional inventory stage returned the original reranker order.
+    /// Reason the inventory stage could not verify some or all selected originals.
     pub inventory_fallback: Option<String>,
     pub split: Duration,
     pub encode: Duration,
@@ -652,7 +670,7 @@ impl QwenStore {
                     let now = Instant::now();
                     self.models
                         .splitter
-                        .plan(question)
+                        .plan(question, context.question_date)
                         .map(|plan| (plan, now.elapsed()))
                 });
                 let direct = encode_whole();
@@ -788,9 +806,19 @@ impl QwenStore {
         let candidate_count = records.len();
         let start = Instant::now();
         let turns = records.iter().map(|r| (r.memory.key.as_str(), r)).collect();
+        // Independently phrased questions need an attributable winner: a turn cannot
+        // claim its neighbour's answer. Neighbours still enter recall as separate originals.
+        let independent =
+            plan.intent == QueryIntent::Lookup && !plan.bridge_needed && rerank_queries > 1;
         let adjacent: Vec<_> = records
             .iter()
-            .map(|r| evidence::neighbors(r, plan.bridge_needed, &turns))
+            .map(|r| {
+                if independent {
+                    Vec::new()
+                } else {
+                    evidence::neighbors(r, plan.bridge_needed, &turns)
+                }
+            })
             .collect();
         let passages = vec![std::cell::OnceCell::<String>::new(); records.len()];
         let document = |i: usize| -> &str {
@@ -808,7 +836,7 @@ impl QwenStore {
         };
         let questions: Vec<_> = variants.iter().map(|q| context.query(q)).collect();
         let limit = if self.models.yuanbao {
-            self.models.main_limit
+            self.models.main_budget.initial
         } else {
             candidate_count
         };
@@ -852,8 +880,6 @@ impl QwenStore {
         }
         let gate_time = gate_start.elapsed();
         let mut direct = vec![f32::NEG_INFINITY; candidate_count];
-        let mut pairs = Vec::new();
-        let mut indices = Vec::new();
         let ranker = &self.models.reranker;
         let yuanbao = self.models.yuanbao;
         let document_keys = yuanbao.then(|| {
@@ -879,19 +905,30 @@ impl QwenStore {
         } else {
             (admitted, Vec::new())
         };
-        for (stage, wave) in [first, tail.as_slice()].into_iter().enumerate() {
+        let ceiling = if yuanbao {
+            self.models.main_budget.ceiling
+        } else {
+            limit
+        };
+        let extra = &coarse[admitted.len()..coarse.len().min(ceiling)];
+        for (stage, wave) in [first, tail.as_slice(), extra].into_iter().enumerate() {
             if wave.is_empty() {
                 continue;
             }
-            pairs.clear();
-            let start = indices.len();
-            for &i in wave {
-                if !direct[i].is_finite() {
-                    indices.push(i);
-                    pairs.push((questions[0].as_str(), i));
-                }
+            if stage == 2
+                && enough_positive_originals(
+                    &direct,
+                    &scopes,
+                    &aspect_scores,
+                    &pool.ids,
+                    &expansion.summaries,
+                    k,
+                )
+            {
+                break;
             }
-            if !adaptive {
+            let mut pairs: Vec<_> = wave.iter().map(|&i| (questions[0].as_str(), i)).collect();
+            if stage == 0 {
                 add_aspect_pairs(&mut pairs, &scopes, &questions[1..]);
             }
             first_pass_rerank_calls += usize::from(!pairs.is_empty());
@@ -904,14 +941,24 @@ impl QwenStore {
                 &mut model_scoring,
                 &mut scored_pairs,
             )?;
-            let scored = &indices[start..];
-            direct_pairs += scored.len();
-            aspect_scores = scores.split_off(scored.len());
-            for (&i, score) in scored.iter().zip(scores) {
+            direct_pairs += wave.len();
+            if stage == 0 {
+                aspect_scores = scores.split_off(wave.len());
+            }
+            for (&i, score) in wave.iter().zip(scores) {
                 direct[i] = score;
             }
             if stage == 0
                 && !tail.is_empty()
+                && (extra.is_empty()
+                    || enough_positive_originals(
+                        &direct,
+                        &scopes,
+                        &aspect_scores,
+                        &pool.ids,
+                        &expansion.summaries,
+                        k,
+                    ))
                 && wave
                     .iter()
                     .filter(|&&i| !expansion.summaries.contains_key(&pool.ids[i]))
@@ -953,15 +1000,16 @@ impl QwenStore {
             let relevant = |i: usize| {
                 !yuanbao || direct[i] >= 0. || aspects.iter().any(|scores| scores[i] >= 0.)
             };
-            let originals_and_atoms: Vec<_> = order
+            let originals: Vec<_> = order
                 .iter()
                 .copied()
-                .filter(|&i| !rollups.contains_key(&pool.ids[i]))
+                .filter(|&i| {
+                    !groups.contains_key(&pool.ids[i]) && !rollups.contains_key(&pool.ids[i])
+                })
                 .collect();
-            let window = self
-                .models
-                .inventory
-                .select(&originals_and_atoms, k, relevant);
+            let window = self.models.inventory.select(&originals, k, |i| {
+                relevant(i) || side.atoms.contains_key(&records[i].memory.id)
+            });
             select_inventory(
                 &self.models.splitter,
                 &asked,
@@ -969,6 +1017,7 @@ impl QwenStore {
                 &records,
                 &mut order,
                 window,
+                Some((&side, &plan.inventory)),
             )
         } else {
             InventorySelection::default()
@@ -984,8 +1033,10 @@ impl QwenStore {
         let mut hop2_pairs = 0;
         let mut hop_retrieval = Duration::ZERO;
         let mut hop2_error = None;
-        let mut pinned = None;
-        if yuanbao
+        let mut chain = Vec::new();
+        let mut follow_up_hops = 0;
+        if self.models.max_hops > 1
+            && yuanbao
             && let Some(&anchor) = order.first()
             && hop::needed(
                 plan.intent,
@@ -1016,61 +1067,106 @@ impl QwenStore {
                     clues.push(source.clone());
                 }
             }
-            let snippets = hop::snippets(&order, &records, document, &clues, context);
-            let since = Instant::now();
-            let follow = self.models.splitter.follow_up(question, &snippets);
-            follow_up_time = since.elapsed();
-            let result = follow.and_then(|f| {
-                f.map(|f| {
-                    hop::HopSearch {
-                        store: self,
-                        read: &read,
-                        intent: plan.intent,
+            let mut snippets =
+                hop::snippets(&order, &records, |i| document(i).into(), &clues, context);
+            let mut visited = BTreeSet::new();
+            chain.push(anchor);
+            for _ in 1..self.models.max_hops {
+                let since = Instant::now();
+                let follow = self.models.splitter.follow_up(question, &snippets);
+                follow_up_time += since.elapsed();
+                let follow = match follow {
+                    Ok(Some(f))
+                        if visited.insert(
+                            crate::retrieval::normalized_text(f.anchor.trim()).to_lowercase(),
+                        ) =>
+                    {
+                        f
                     }
-                    .run(&asked, f, &records)
-                })
-                .transpose()
-            });
-            match result {
-                Ok(Some(next)) => {
-                    groups.extend(next.groups);
-                    hop2_queries = next.queries;
-                    hop2_new_candidates = next.records.len();
-                    hop2_pairs = next.pairs;
-                    direct_pairs += next.direct.len();
-                    scored_pairs += next.pairs;
-                    model_scoring += next.scoring;
-                    hop_retrieval = next.encode + next.recall;
-                    encode += next.encode;
-                    recall += next.recall;
-                    pool.vector_time += next.vector;
-                    variants.extend(hop2_queries.iter().cloned());
-                    pool.lanes.extend(next.lanes);
-                    pool.ids
-                        .extend(next.records.iter().map(|r| r.memory.id.clone()));
-                    records.extend(next.records);
-                    direct.extend(next.direct);
-                    for a in &mut aspects {
-                        a.resize(records.len(), f32::NEG_INFINITY);
+                    Ok(_) => break,
+                    Err(e) => {
+                        hop2_error = Some(e.to_string());
+                        break;
                     }
-                    let start_aspect = aspects.len();
-                    aspects.extend(next.aspects);
-                    order.extend(candidate_count..records.len());
-                    order = evidence::evidence_order(&direct, &aspects, order);
-                    let relevance = effective_scores(&direct, &aspects);
-                    evidence::diversify(&mut order, &records, &relevance, k);
-                    evidence::retain_channel_winners(
-                        &mut order,
-                        &pool.ids,
-                        &pool.lanes[0],
-                        &relevance,
-                        k,
-                    );
-                    pinned = hop::pin(&mut order, anchor, &aspects[start_aspect..])
-                        .map(|target| (anchor, target));
+                };
+                let result = hop::HopSearch {
+                    store: self,
+                    read: &read,
+                    intent: plan.intent,
                 }
-                Err(e) => hop2_error = Some(e.to_string()),
-                Ok(None) => {}
+                .run(&asked, follow, &records);
+                match result {
+                    Ok(next) => {
+                        follow_up_hops += 1;
+                        let previous_count = records.len();
+                        groups.extend(next.groups);
+                        variants.extend(next.queries.iter().cloned());
+                        hop2_queries.extend(next.queries);
+                        hop2_new_candidates += next.records.len();
+                        hop2_pairs += next.pairs;
+                        direct_pairs += next.direct.len();
+                        scored_pairs += next.pairs;
+                        model_scoring += next.scoring;
+                        hop_retrieval += next.encode + next.recall;
+                        encode += next.encode;
+                        recall += next.recall;
+                        pool.vector_time += next.vector;
+                        pool.lanes.extend(next.lanes);
+                        pool.ids
+                            .extend(next.records.iter().map(|r| r.memory.id.clone()));
+                        records.extend(next.records);
+                        direct.extend(next.direct);
+                        for a in &mut aspects {
+                            a.resize(records.len(), f32::NEG_INFINITY);
+                        }
+                        let start_aspect = aspects.len();
+                        aspects.extend(next.aspects);
+                        // A strong initial probe may have omitted old candidates that this hop scored.
+                        let present: BTreeSet<_> = order.iter().copied().collect();
+                        order.extend((0..previous_count).filter(|i| {
+                            !present.contains(i)
+                                && aspects[start_aspect..].iter().any(|a| a[*i].is_finite())
+                        }));
+                        order.extend(previous_count..records.len());
+                        order = evidence::evidence_order(&direct, &aspects, order);
+                        let relevance = effective_scores(&direct, &aspects);
+                        evidence::diversify(&mut order, &records, &relevance, k);
+                        evidence::retain_channel_winners(
+                            &mut order,
+                            &pool.ids,
+                            &pool.lanes[0],
+                            &relevance,
+                            k,
+                        );
+                        let Some(target) = hop::pin(&mut order, &chain, &aspects[start_aspect..])
+                        else {
+                            break;
+                        };
+                        chain.push(target);
+                        if follow_up_hops + 1 < self.models.max_hops {
+                            let mut frontier: Vec<_> = chain.iter().rev().copied().collect();
+                            frontier.extend(order.iter().copied());
+                            snippets = hop::snippets(
+                                &frontier,
+                                &records,
+                                |i| {
+                                    let r = &records[i];
+                                    if groups.contains_key(&r.memory.id) {
+                                        evidence::summary_document(r).into()
+                                    } else {
+                                        context.document(r).into()
+                                    }
+                                },
+                                &[],
+                                context,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        hop2_error = Some(e.to_string());
+                        break;
+                    }
+                }
             }
         }
         let mut bridge_read = Duration::ZERO;
@@ -1085,11 +1181,16 @@ impl QwenStore {
                 pool.ids.extend(extra);
             }
         }
-        if let Some((anchor, target)) = pinned {
-            for (pos, id) in [anchor, target].into_iter().enumerate() {
+        if chain.len() > 1 {
+            // Preserve both endpoints on small Top-K requests, then the intervening sources.
+            let last = chain.pop().unwrap();
+            chain.insert(1, last);
+            for (pos, &id) in chain.iter().enumerate() {
                 let at = order.iter().position(|i| *i == id).unwrap();
                 order[pos..=at].rotate_right(1);
             }
+        } else {
+            chain.clear();
         }
         let mut relevance = effective_scores(&direct, &aspects);
         relevance.resize(records.len(), f32::NEG_INFINITY);
@@ -1118,6 +1219,16 @@ impl QwenStore {
         for (id, card) in rollups {
             groups.insert(id, card.sources);
         }
+
+        let first_aspect = usize::from(plan.intent == QueryIntent::Recommendation);
+        evidence::reserve_aspects(
+            &mut order,
+            &aspects[first_aspect..rerank_queries - 1],
+            k,
+            &chain,
+            &pool.ids,
+            &groups,
+        );
 
         let ranked_ids = order
             .iter()
@@ -1149,11 +1260,14 @@ impl QwenStore {
             follow_up_time,
             hop2_queries,
             hop2_new_candidates,
+            follow_up_hops,
             hop2_pairs,
             hop2_error,
             recall_lanes: pool.lanes,
             intent: plan.intent,
             inventory_facts: inventory.facts,
+            inventory_cached_records: inventory.cached_records,
+            inventory_online_records: inventory.online_records,
             inventory_skipped_chunks: inventory.skipped_chunks,
             inventory_skipped_matches: inventory.skipped_matches,
             inventory_budget_exhausted: inventory.budget_exhausted,
@@ -1211,6 +1325,8 @@ impl InventoryOptions {
 
 #[derive(Default)]
 struct InventorySelection {
+    cached_records: usize,
+    online_records: usize,
     facts: BTreeMap<String, BTreeSet<String>>,
     skipped_chunks: usize,
     skipped_matches: usize,
@@ -1225,6 +1341,7 @@ fn select_inventory(
     records: &[Record],
     order: &mut Vec<usize>,
     window: InventoryWindow,
+    cache: Option<(&distilled::Snapshot, &[splitter::atoms::Filter])>,
 ) -> InventorySelection {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut result = InventorySelection::default();
@@ -1232,9 +1349,33 @@ fn select_inventory(
         result.fallback = Some("invalid inventory deadline".into());
         return result;
     };
+    let mut pending = Vec::new();
+    let (cached, tail): (Vec<_>, Vec<_>) = window.indices.iter().copied().partition(|&i| {
+        cache.is_some_and(|(side, _)| {
+            records[i].revision <= side.through_revision
+                || side.atoms.contains_key(&records[i].memory.id)
+        })
+    });
+    result.cached_records = cached.len();
+    result.online_records = tail.len();
+    if let Some((side, filters)) = cache {
+        if !cached.is_empty() && filters.is_empty() {
+            result.fallback =
+                Some("Planner supplied no inventory filters for indexed originals".into());
+        }
+        for i in cached {
+            if let Some(atoms) = side.atoms.get(&records[i].memory.id) {
+                pending.extend(
+                    atoms
+                        .iter()
+                        .filter_map(|a| a.fact(&records[i], context, filters))
+                        .map(|f| (i, f)),
+                );
+            }
+        }
+    }
     // Visit the first chunk of each original before revisiting a long record.
-    let mut work: Vec<_> = window
-        .indices
+    let mut work: Vec<_> = tail
         .iter()
         .map(|&i| {
             let body = &records[i].memory.body;
@@ -1265,7 +1406,6 @@ fn select_inventory(
         })
         .collect();
     work.sort_by_key(|(priority, _, _)| *priority);
-    let mut pending = Vec::new();
     let mut facts = vec![BTreeSet::new(); records.len()];
     'rounds: loop {
         let round: Vec<_> = work
@@ -1335,8 +1475,12 @@ fn select_inventory(
                         continue;
                     }
                     Err(e) => {
-                        result.fallback = Some(e.to_string());
-                        return result;
+                        if result.cached_records == 0 || pending.is_empty() {
+                            result.fallback = Some(e.to_string());
+                            return result;
+                        }
+                        result.skipped_chunks += group.len();
+                        break 'rounds;
                     }
                 };
                 for (&(i, _), extraction) in group.iter().zip(extracted) {
@@ -1349,7 +1493,11 @@ fn select_inventory(
             }
         }
     }
-    let labels = splitter.identify_cluster(asked, &pending, deadline);
+    let labels = if result.cached_records > 0 {
+        splitter::exact_labels(&pending)
+    } else {
+        splitter.identify_cluster(asked, &pending, deadline)
+    };
     for ((i, _), label) in pending.into_iter().zip(labels) {
         facts[i].insert(label);
     }
@@ -1368,6 +1516,59 @@ fn select_inventory(
         *order = evidence::cover_facts(std::mem::take(order), &facts, window.slots);
     }
     result
+}
+
+#[derive(Clone, Copy)]
+struct MainBudget {
+    initial: usize,
+    ceiling: usize,
+}
+
+impl MainBudget {
+    fn load(resource: llm::ResourceKind) -> Result<Self> {
+        if std::env::var_os("MEMORYH_MAIN_CANDIDATES").is_some() {
+            let limit = positive_setting("MEMORYH_MAIN_CANDIDATES", 24)?;
+            return Ok(Self {
+                initial: limit,
+                ceiling: limit,
+            });
+        }
+        Ok(Self {
+            initial: if resource == llm::ResourceKind::RemoteApi {
+                64
+            } else {
+                24
+            },
+            ceiling: 64,
+        })
+    }
+}
+
+fn enough_positive_originals(
+    direct: &[f32],
+    scopes: &[Vec<usize>],
+    aspect_scores: &[f32],
+    ids: &[String],
+    summaries: &HashMap<String, Record>,
+    k: usize,
+) -> bool {
+    let positive = direct
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &s)| (s > 0.).then_some(i))
+        .chain(
+            scopes
+                .iter()
+                .flatten()
+                .zip(aspect_scores)
+                .filter_map(|(&i, &s)| (s > 0.).then_some(i)),
+        );
+    let mut distinct = std::collections::HashSet::new();
+    positive
+        .filter(|&i| !summaries.contains_key(&ids[i]) && distinct.insert(i))
+        .take(k)
+        .count()
+        == k
 }
 
 fn positive_setting(name: &str, default: usize) -> Result<usize> {

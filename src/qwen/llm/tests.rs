@@ -341,7 +341,7 @@ fn malformed_callback_reply_to_personal_plan_is_a_recoverable_error() {
         Ok(json!("unstructured"))
     }));
     let err = Splitter::with_router(router)
-        .plan("How many different libraries have I joined?")
+        .plan("How many different libraries have I joined?", None)
         .err()
         .unwrap();
     assert!(err.to_string().contains("expected a JSON object"));

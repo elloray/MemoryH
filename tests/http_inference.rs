@@ -270,3 +270,146 @@ fn two_stores_share_an_http_adapter_with_overlapping_queries() {
     });
     task.join().unwrap();
 }
+
+#[test]
+#[ignore = "requires the ScaNN shared library and MEMORYH_DERIVED_VIEWS=0"]
+fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
+    use memoryh::qwen::{
+        FP16_MARKER, QwenModels, QwenStore,
+        llm::{CallbackAdapter, LlmRole, ModelRouter, ResourceKind, StructuredRequest},
+    };
+    use memoryh::{Memory, Mutation, Options, Result};
+    use std::sync::Mutex;
+    struct Adapter(ResourceKind);
+    impl EmbeddingAdapter for Adapter {
+        fn resource_kind(&self) -> ResourceKind {
+            self.0
+        }
+        fn marker(&self) -> &'static str {
+            FP16_MARKER
+        }
+        fn embed(&self, texts: &[&str], _: Duration) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| vector(0)).collect())
+        }
+    }
+    impl RerankAdapter for Adapter {
+        fn resource_kind(&self) -> ResourceKind {
+            self.0
+        }
+        fn is_yuanbao(&self) -> bool {
+            true
+        }
+        fn score(&self, _: &str, pairs: &[(&str, &str)], _: Duration) -> Result<Vec<f32>> {
+            Ok(pairs
+                .iter()
+                .map(|&(q, d)| {
+                    let hit = if q.contains("Known clue: Zhou") {
+                        d.contains("cousin")
+                    } else if q.contains("Known clue: Ming") {
+                        d.contains("Suzhou")
+                    } else {
+                        q == "all positive" || q.contains("gift") && d.contains("gift")
+                    };
+                    if hit { 2. } else { -2. }
+                })
+                .collect())
+        }
+    }
+    assert_eq!(std::env::var("MEMORYH_DERIVED_VIEWS").as_deref(), Ok("0"));
+    let dir = tempfile::tempdir().unwrap();
+    tokenizer(dir.path());
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let visited = shared.clone();
+    let planner = CallbackAdapter::new(
+        ResourceKind::RemoteApi,
+        move |req: StructuredRequest<'_>| {
+            if req.role == LlmRole::Plan {
+                return Ok(
+                    json!({"intent":"lookup","keywords":["gift","shop"],"subquestions":[],"bridge_needed":req.input.contains("gift")}),
+                );
+            }
+            assert_eq!(req.role, LlmRole::FollowUp);
+            let payload: Value = serde_json::from_str(req.input).unwrap();
+            let lead = payload["evidence"][0].as_str().unwrap();
+            let anchor = if lead.contains("cousin") {
+                "Ming"
+            } else {
+                "Zhou"
+            };
+            assert!(lead.contains(anchor));
+            visited.lock().unwrap().push(anchor);
+            Ok(
+                json!({"status":"need_hop2","anchor":anchor,"keywords":[anchor],"queries":[format!("Where is {anchor}?")]}),
+            )
+        },
+    );
+    let models = QwenModels::load_with_adapters(
+        dir.path(),
+        dir.path(),
+        Path::new("absent-ort"),
+        2,
+        None,
+        Some(Arc::new(Adapter(ResourceKind::RemoteApi))),
+        Some(Arc::new(Adapter(ResourceKind::RemoteApi))),
+    )
+    .unwrap()
+    .with_llm_router(ModelRouter::new(planner));
+    let make = |i: usize, body: &str| {
+        Mutation::Put(Memory {
+            key: format!("r{i:03}"),
+            id: format!("r{i:03}"),
+            source: String::new(),
+            body: body.to_owned(),
+        })
+    };
+    let path = dir.path().join("budget");
+    let remote = QwenStore::open(
+        &path,
+        Options::default(),
+        models.clone().with_max_hops(1).unwrap(),
+    )
+    .unwrap();
+    remote
+        .apply(&(0..80).map(|i| make(i, "row")).collect::<Vec<_>>())
+        .unwrap();
+    assert_eq!(
+        remote
+            .retrieve_profiled("all positive", 20)
+            .unwrap()
+            .direct_pairs,
+        64
+    );
+    drop(remote);
+    let local = models
+        .clone()
+        .with_rerank_adapter(Adapter(ResourceKind::LocalGpu))
+        .unwrap()
+        .with_max_hops(1)
+        .unwrap();
+    let local = QwenStore::open(&path, Options::default(), local).unwrap();
+    for (q, pairs, calls) in [("all positive", 24, 1), ("no positives", 64, 2)] {
+        let p = local.retrieve_profiled(q, 20).unwrap();
+        assert_eq!((p.direct_pairs, p.first_pass_rerank_calls), (pairs, calls));
+    }
+    let chain = dir.path().join("chain");
+    let store = QwenStore::open(&chain, Options::default(), models.clone()).unwrap();
+    store
+        .apply(&[
+            make(0, "Zhou gave me the gift."),
+            make(1, "Zhou is Ming's cousin."),
+            make(2, "Ming runs a shop in Suzhou."),
+        ])
+        .unwrap();
+    let q = "Where is the shop connected to the gift?";
+    let p = store.retrieve_profiled(q, 3).unwrap();
+    assert_eq!(p.follow_up_hops, 1);
+    assert_eq!(*shared.lock().unwrap(), ["Zhou"]);
+    drop(store);
+    shared.lock().unwrap().clear();
+    let store =
+        QwenStore::open(&chain, Options::default(), models.with_max_hops(3).unwrap()).unwrap();
+    let p = store.retrieve_profiled(q, 3).unwrap();
+    assert_eq!(*shared.lock().unwrap(), ["Zhou", "Ming"]);
+    assert_eq!(p.follow_up_hops, 2);
+    assert_eq!(p.ranked_ids, ["r000", "r002", "r001"]);
+}
