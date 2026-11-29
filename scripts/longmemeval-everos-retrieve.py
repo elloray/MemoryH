@@ -13,6 +13,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+from llm_routing import needs_bundled_splitter, routing_manifest
 from longmemeval_everos_common import (
     DATA,
     DATA_REV,
@@ -179,7 +180,8 @@ def search_and_checkpoint(unit, proc, turns, index_timing):
     except RuntimeError as exc:
         if (
             str(exc)
-            != "invalid search query: Qwen3.5-2B splitter: incomplete response"
+            not in {"invalid search query: Qwen3.5-2B splitter: incomplete response",
+                    "invalid search query: LLM: incomplete response"}
         ):
             raise
         # This history produced no evidence within the frozen model budget.
@@ -273,12 +275,16 @@ def main(prepare_only):
     binary = OUT / "memoryh-native"
     mf = OUT / "retrieval-config.json"
     prior = json.loads(mf.read_text()) if mf.exists() else None
+    routing = routing_manifest()
+    if prior is not None and prior.get("llm_routing_sha256") != routing.get("llm_routing_sha256"):
+        raise RuntimeError("Generation routing changed for this frozen run; select a fresh output directory")
     if prior is not None and not binary.is_file():
         raise RuntimeError(f"Frozen native worker missing from {OUT}")
     hashes = {
         str(p.relative_to(ROOT)): digest(p)
         for p in [
             *sorted((ROOT / "src").rglob("*.rs")),
+            ROOT / "src/qwen/splitter/distill.gbnf",
             ROOT / "examples/locomo_qwen.rs",
             ROOT / "scripts/qwen-ggml.cpp",
             ROOT / "scripts/qwen-ggml-b12779.patch",
@@ -308,6 +314,7 @@ def main(prepare_only):
         "everos_revision": EVEROS_REV,
         "native_sha256": digest(binary),
         "native_settings": settings,
+        **routing,
         "local_schedule": LOCAL_SCHEDULE,
         "build_inputs_sha256": hashes,
         "git_head": subprocess.check_output(
@@ -326,10 +333,11 @@ def main(prepare_only):
     models = ROOT / "target/memoryh-models"
     paths = [
         models / "qwen/tokenizer.json", models / "yuanbao/tokenizer.json",
-        models / "splitter" / bench.GGUF, bench.DEPS / "llama/llama-server",
         bench.DEPS / "build/libscann_core.dylib",
         ROOT / "target/ort-cpu/build/Release/libonnxruntime.1.32.0.dylib",
     ]
+    if needs_bundled_splitter():
+        paths.extend([models / "splitter" / bench.GGUF, bench.DEPS / "llama/llama-server"])
     # Frozen binaries only select protocols they supported when first built.
     knows_ggml = not prior or prior.get("ggml_protocol") == 1
     if knows_ggml:

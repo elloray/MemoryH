@@ -1,4 +1,4 @@
-use super::{CompletionError, InventoryFact, Splitter};
+use super::{CompletionError, InventoryFact, LlmRole, Splitter};
 use crate::Result;
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -101,7 +101,7 @@ impl Splitter {
                 "compare":batch.iter().map(|(i, js)| json!([i+1, js.iter().map(|j|j+1).collect::<Vec<_>>()])).collect::<Vec<_>>()});
             let schema = json!({"type":"object","properties":properties,
                 "required":properties.keys().collect::<Vec<_>>(),"additionalProperties":false});
-            let result = match self.complete(
+            let result = match self.complete(LlmRole::Inventory,
                 "For each comparison, return the ID of an earlier item only if both describe the very same instance. Otherwise return 0. Use the label, quotation, session and occurrence date. Separate distinct items and different occurrences of a recurring event.",
                 &input.to_string(), schema, 96, Some((deadline, self.chunk_timeout)),
             ) {

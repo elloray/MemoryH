@@ -155,6 +155,7 @@ impl Qwen3Embedding {
     }
 
     pub(super) fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>> {
+        let _gpu = super::distilled::ACTIVITY.enter();
         if self.metal() {
             return self.embed(&queries.iter().map(String::as_str).collect::<Vec<_>>());
         }

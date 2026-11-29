@@ -18,6 +18,11 @@ from datetime import datetime
 from pathlib import Path
 from urllib.request import urlopen
 
+try:
+    from llm_routing import needs_bundled_splitter, routing_manifest
+except ModuleNotFoundError:  # Imported by a launcher in the repository root.
+    from scripts.llm_routing import needs_bundled_splitter, routing_manifest
+
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "target/scann-eval"
 DEPS = WORK / "deps"
@@ -63,17 +68,13 @@ def fetch(url, path, digest, cached_paths=()):
         temporary.unlink(missing_ok=True)
 
 
-def prepare(models, example="scann_benchmark", target_dir=None):
-    subprocess.run(
-        [ROOT / "scripts/fetch-qwen-models.sh", models, "yuanbao"], check=True
-    )
+def prepare_splitter(path, llama):
     hub = Path(
         os.environ.get(
             "HF_HUB_CACHE",
             Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface")) / "hub",
         )
     )
-    path = models / "splitter" / GGUF
     fetch(
         f"https://huggingface.co/{MODEL_REPO}/resolve/{MODEL_REV}/{GGUF}",
         path,
@@ -87,7 +88,6 @@ def prepare(models, example="scann_benchmark", target_dir=None):
             / GGUF,
         ],
     )
-    llama = Path(os.environ.get("MEMORYH_LLAMA_SERVER", DEPS / "llama/llama-server"))
     if not llama.is_file():
         if "MEMORYH_LLAMA_SERVER" in os.environ or (
             platform.system(),
@@ -103,6 +103,16 @@ def prepare(models, example="scann_benchmark", target_dir=None):
             ["tar", "-xzf", archive, "--strip-components=1", "-C", llama.parent],
             check=True,
         )
+
+
+def prepare(models, example="scann_benchmark", target_dir=None):
+    subprocess.run(
+        [ROOT / "scripts/fetch-qwen-models.sh", models, "yuanbao"], check=True
+    )
+    path = models / "splitter" / GGUF
+    llama = Path(os.environ.get("MEMORYH_LLAMA_SERVER", DEPS / "llama/llama-server"))
+    if needs_bundled_splitter():
+        prepare_splitter(path, llama)
     runtime = Path(
         os.environ.get(
             "ONNX_RUNTIME_LIB",
@@ -148,6 +158,10 @@ def prepare(models, example="scann_benchmark", target_dir=None):
 
 @contextmanager
 def local_splitter(binary, model, out, *, slots=None, cache_prompt=True):
+    if not needs_bundled_splitter():
+        # The native router handles every role; the legacy address is unused.
+        yield "127.0.0.1:8080"
+        return
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -212,7 +226,7 @@ def local_splitter(binary, model, out, *, slots=None, cache_prompt=True):
 
 
 def run_benchmark(models, lib, address, runtime, rounds, out, args):
-    print(f"Running Qwen3.5-2B + ScaNN ({rounds} rounds)", flush=True)
+    print(f"Running MemoryH retrieval + ScaNN ({rounds} rounds)", flush=True)
     cmd = [
         ROOT / "target/release/examples/scann_benchmark",
         models / "qwen",
@@ -337,6 +351,7 @@ def summary(run, out, fixture_path):
         samples=len(samples),
         questions=len(questions),
         fixture_sha256=sha(fixture_path),
+        **routing_manifest(),
     )
     if samples:
         counts["total_p50_ms"] = percentile([s["total_ns"] / 1e6 for s in samples], 0.5)
@@ -347,7 +362,7 @@ def summary(run, out, fixture_path):
     lines = [
         "# MemoryH 中文检索复测",
         "",
-        "Qwen3.5-2B 拆题，Qwen3-Embedding-0.6B 编码，BM25 和 ScaNN 独立召回，Yuanbao-Reranker-0.6B 对去重候选重排。",
+        "Qwen3-Embedding-0.6B 编码，BM25 和 ScaNN 独立召回，Yuanbao-Reranker-0.6B 对去重候选重排。",
         "",
         f"候选池找齐 {counts['candidate_all']}/{len(questions)}，Top 1 命中 {counts['top1']}/{len(questions)}，Top 3 找齐 {counts['top3']}/{len(questions)}，Top 5 找齐 {counts['top5']}/{len(questions)}。重开后核对 {counts['reopened']} 题。",
         "",
