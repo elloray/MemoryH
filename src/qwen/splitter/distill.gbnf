@@ -1,4 +1,5 @@
-kind ::= "\"episodic\"" | "\"relation\"" | "\"preference\"" | "\"foresight\""
+kind ::= observed | "\"foresight\""
+observed ::= "\"episodic\"" | "\"relation\"" | "\"preference\""
 domain ::= "\"diet\"" | "\"health\"" | "\"work\"" | "\"tech\"" | "\"travel\"" | "\"home\"" | "\"social\"" | "\"finance\"" | "\"hobby\"" | "\"other\""
 char ::= [^"\\\x00-\x1F] | "\\" ["\\/bfnrt]
 string ::= "\"" char{1,240} "\""
@@ -9,5 +10,6 @@ month ::= [0-9]{4} "-" [0-9]{2}
 day ::= month "-" [0-9]{2}
 event ::= "\"" month ("-" [0-9]{2})? "\""
 iso ::= "\"" day "\""
-dates ::= "null" | event | "[" ("\"\"" | event) "," iso "," iso "," string "]"
+dates ::= "null" | event | interval
+interval ::= "[" ("\"\"" | event) "," iso "," iso "," string "]"
 fact ::= kind "," domain "," string "," topics "," dates "]"

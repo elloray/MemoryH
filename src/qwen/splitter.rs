@@ -1,5 +1,6 @@
 mod distillation;
-pub(super) use distillation::needs_full_window;
+#[cfg(test)]
+use distillation::needs_full_window;
 mod identity;
 use super::evidence::{Date, session_date};
 use super::llm::{

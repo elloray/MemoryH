@@ -228,7 +228,7 @@ struct Extracted {
     items: Vec<(String, DistilledMeta)>,
 }
 
-const WINDOWS_PER_COMMIT: usize = 8;
+const WINDOWS_PER_COMMIT: usize = 16;
 
 struct State {
     resume: Option<Pass>,
@@ -535,26 +535,34 @@ impl Worker<'_> {
             .map(|w| self.source.recalled_records(&w.source_ids(raw, heads)))
             .collect::<Result<_>>()?;
         type Pack<'a> = Vec<(usize, &'a [Record])>;
-        let mut queues: [Vec<Pack<'_>>; 2] = Default::default();
-        for (i, window) in rows.iter().enumerate() {
-            for chunk in window.chunks((STRIDE + OVERLAP) as usize) {
-                let packs =
-                    &mut queues[usize::from(crate::qwen::splitter::needs_full_window(chunk))];
-                let append = packs.last().is_some_and(|last| {
-                    let n = chunk.len() + last.iter().map(|(_, rows)| rows.len()).sum::<usize>();
-                    n <= 24
-                        && last.len() < 4
-                        && last
+        let mut chunks: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(i, w)| w.chunks((STRIDE + OVERLAP) as usize).map(move |r| (i, r)))
+            .collect();
+        chunks.sort_by_key(|(_, rows)| std::cmp::Reverse(rows.len()));
+        let mut packs: Vec<Pack<'_>> = Vec::new();
+        for (i, chunk) in chunks {
+            let best = packs
+                .iter()
+                .enumerate()
+                .filter_map(|(index, pack)| {
+                    let used = pack.iter().map(|(_, r)| r.len()).sum::<usize>();
+                    (used + chunk.len() <= 32
+                        && pack.len() < 4
+                        && pack
                             .iter()
-                            .all(|(j, _)| windows[*j].session != windows[i].session)
-                });
-                if !append {
-                    packs.push(Vec::new());
-                }
-                packs.last_mut().unwrap().push((i, chunk));
-            }
+                            .all(|(j, _)| windows[*j].session != windows[i].session))
+                    .then_some((used, index))
+                })
+                .max()
+                .map(|(_, i)| i);
+            let index = best.unwrap_or_else(|| {
+                packs.push(Vec::new());
+                packs.len() - 1
+            });
+            packs[index].push((i, chunk));
         }
-        let packs: Vec<_> = queues.into_iter().flatten().collect();
         let next = AtomicUsize::new(0);
         let lane = || -> Result<Vec<_>> {
             let mut collected = Vec::new();

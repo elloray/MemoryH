@@ -9,9 +9,55 @@ use serde_json::json;
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TimeCode {
+    Plain,
+    Event,
+    Limit,
+}
+
+fn time_code(text: &str) -> TimeCode {
+    let lower = text.to_lowercase();
+    if lower
+        .split(|c: char| !c.is_alphabetic())
+        .any(|s| matches!(s, "until" | "through"))
+        || ["截至", "为止", "到期"]
+            .iter()
+            .any(|word| lower.contains(word))
+    {
+        TimeCode::Limit
+    } else if needs_date_resolution(&lower) {
+        TimeCode::Event
+    } else {
+        TimeCode::Plain
+    }
+}
+
+// A reference timestamp cannot be the event date of an explicitly different year.
+fn relative_year_matches(
+    text: &str,
+    session: Option<crate::qwen::Date>,
+    event: &serde_json::Value,
+) -> bool {
+    let Some(day) = session else { return true };
+    let lower = text.to_lowercase();
+    let delta = if lower.contains("next year") || lower.contains("明年") {
+        1
+    } else if lower.contains("last year") || lower.contains("去年") {
+        -1
+    } else {
+        return true;
+    };
+    let year = event
+        .as_str()
+        .and_then(|s| s.get(..4))
+        .and_then(|s| s.parse::<i32>().ok());
+    year == Some(day.year() + delta)
+}
+
 /// Each slot may cite only its own range. Formatting punctuation is literal:
 /// the decoder spends no steps on indentation between tuple fields.
-fn compact_grammar(sizes: &[usize], max_items: usize, dates: Option<&[Vec<bool>]>) -> String {
+fn compact_grammar(sizes: &[usize], max_items: usize, dates: Option<&[Vec<TimeCode>]>) -> String {
     let keyed = dates.is_some();
     let kinds = sizes
         .iter()
@@ -56,7 +102,7 @@ entry ::= {kinds}
         if count == 0 {
             continue;
         }
-        let ids = |timed: Option<bool>| {
+        let ids = |timed: Option<TimeCode>| {
             (0..count)
                 .filter(|&n| timed.is_none_or(|expected| dates.unwrap()[i][n] == expected))
                 .map(|n| format!(r#""{}""#, offset + n + 1))
@@ -65,16 +111,30 @@ entry ::= {kinds}
         };
         if keyed {
             let mut entries = Vec::new();
-            for timed in [false, true] {
-                let choices = ids(Some(timed));
+            for (code, name, metadata) in [
+                (
+                    TimeCode::Plain,
+                    "plain",
+                    r#"observed "," domain "," labels ",null""#,
+                ),
+                (
+                    TimeCode::Event,
+                    "eventrow",
+                    r#"observed "," domain "," labels "," event"#,
+                ),
+                (
+                    TimeCode::Limit,
+                    "timed",
+                    r#"kind "," domain "," labels "," interval"#,
+                ),
+            ] {
+                let choices = ids(Some(code));
                 if choices.is_empty() {
                     continue;
                 }
-                let name = if timed { "timed" } else { "plain" };
-                let time = if timed { "dates" } else { r#""null""# };
                 writeln!(
                     grammar,
-                    r#"{name}{i} ::= "[" ({choices}) "," kind "," domain "," labels "," {time} "]""#
+                    r#"{name}{i} ::= "[" ({choices}) "," {metadata} "]""#
                 )
                 .unwrap();
                 entries.push(format!("{name}{i}"));
@@ -95,11 +155,13 @@ entry ::= {kinds}
 }
 
 // Keep exact Unicode sentence slices and leave overlength statements to the full extractor.
-fn source_sentences(text: &str) -> impl Iterator<Item = &str> {
+fn source_sentences(text: &str, include_questions: bool) -> impl Iterator<Item = &str> {
     use unicode_segmentation::UnicodeSegmentation;
-    text.unicode_sentences()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.ends_with(['?', '？']) && s.chars().count() <= 240)
+    text.unicode_sentences().map(str::trim).filter(move |s| {
+        !s.is_empty()
+            && (include_questions || !s.ends_with(['?', '？']))
+            && s.chars().count() <= 240
+    })
 }
 
 fn relative_time(lower: &str) -> bool {
@@ -152,33 +214,97 @@ fn needs_date_resolution(sentence: &str) -> bool {
     relative_time(&lower) || calendar_reference(&lower)
 }
 
-pub(in crate::qwen) fn needs_full_window(rows: &[crate::Record]) -> bool {
-    // A terse answer to the preceding speaker's question cannot be selected as
-    // a standalone quotation. The full protocol can cite both original turns.
-    if rows.windows(2).any(|pair| {
-        let Some((questioner, question)) = pair[0].memory.body.split_once(':') else {
-            return false;
-        };
-        let Some((speaker, answer)) = pair[1].memory.body.split_once(':') else {
-            return false;
-        };
-        let assistant = matches!(
-            questioner.trim().to_lowercase().as_str(),
-            "assistant" | "助手"
-        );
-        let user = matches!(speaker.trim().to_lowercase().as_str(), "user" | "用户");
-        let answer = answer.trim();
-        assistant
-            && user
-            && question.trim_end().ends_with(['?', '？'])
-            && !answer.is_empty()
-            && !answer.ends_with(['?', '？'])
-            && answer.chars().count() <= 56
-            && answer.split_whitespace().count() <= 8
-    }) {
-        return true;
+fn preceding_turn<'a>(
+    previous: Option<&'a crate::Record>,
+    current: &crate::Record,
+) -> Option<&'a crate::Record> {
+    let previous = previous?;
+    match (
+        crate::qwen::evidence::turn(&previous.memory.key),
+        crate::qwen::evidence::turn(&current.memory.key),
+    ) {
+        (Some((s, n, _)), Some((t, m, _))) if s == t && n.checked_add(1) == Some(m) => {
+            Some(previous)
+        }
+        (None, None) => Some(previous),
+        _ => None,
     }
-    rows.iter().any(|r| {
+}
+
+/// A compact candidate may contain an adjacent assistant question and its literal
+/// user answer. Both immutable records are needed to make that evidence visible.
+fn qa_question<'a>(
+    previous: Option<&'a crate::Record>,
+    answer: &crate::Record,
+) -> Option<Line<'a>> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let previous = preceding_turn(previous, answer)?;
+    let (role, text) = previous.memory.body.split_once(':')?;
+    let (speaker, reply) = answer.memory.body.split_once(':')?;
+    let reply = reply.trim();
+    if !(role.trim().eq_ignore_ascii_case("assistant") || role.trim() == "助手")
+        || !(speaker.trim().eq_ignore_ascii_case("user") || speaker.trim() == "用户")
+        || reply.is_empty()
+        || reply.ends_with(['?', '？'])
+        || reply.chars().count() > 56
+        || reply.split_whitespace().count() > 8
+    {
+        return None;
+    }
+    let question = text.unicode_sentences().last()?.trim();
+    if !question.ends_with(['?', '？'])
+        || question.chars().count() + reply.chars().count() + 1 > 240
+    {
+        return None;
+    }
+    Some(Line {
+        record: previous,
+        text: question,
+        tail: None,
+    })
+}
+
+/// A compact citation may carry its immediately preceding statement as context.
+/// Rust retains both verbatim slices and checks both versions during recall.
+fn antecedent<'a>(
+    previous: Option<&'a crate::Record>,
+    current: &crate::Record,
+    sentence: &str,
+) -> Option<Line<'a>> {
+    let lower = sentence.to_lowercase();
+    if !(lower
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| matches!(w, "he" | "she" | "it" | "they" | "his" | "her" | "their"))
+        || lower.starts_with(['他', '她', '它']))
+    {
+        return None;
+    }
+    let previous = preceding_turn(previous, current)?;
+    let body = previous.memory.body.trim();
+    let text = body
+        .split_once(':')
+        .filter(|(role, _)| {
+            matches!(
+                role.trim().to_ascii_lowercase().as_str(),
+                "user" | "assistant" | "用户" | "助手"
+            )
+        })
+        .map_or(body, |(_, s)| s);
+    use unicode_segmentation::UnicodeSegmentation;
+    let last = text.unicode_sentences().last()?.trim();
+    if last.is_empty() || last.chars().count() + 1 + sentence.chars().count() > 240 {
+        return None;
+    }
+    Some(Line {
+        record: previous,
+        text: last,
+        tail: None,
+    })
+}
+
+pub(in crate::qwen) fn needs_full_window(rows: &[crate::Record]) -> bool {
+    rows.iter().enumerate().any(|(i, r)| {
         let (role, text) = r
             .memory
             .body
@@ -190,10 +316,17 @@ pub(in crate::qwen) fn needs_full_window(rows: &[crate::Record]) -> bool {
                 )
             })
             .unwrap_or(("", &r.memory.body));
+        // A user question can contain a personal premise. Quotation-only extraction
+        // omits questions, so give those turns to the line-grounded protocol up front.
+        if (role.trim().eq_ignore_ascii_case("user") || role.trim() == "用户")
+            && text.contains(['?', '？'])
+        {
+            return true;
+        }
         !matches!(
             role.trim().to_ascii_lowercase().as_str(),
             "assistant" | "助手"
-        ) && source_sentences(text).take(3).any(|s| {
+        ) && source_sentences(text, false).take(3).any(|s| {
             let lower = s
                 .trim_start_matches(|c: char| !c.is_alphabetic() && !c.is_numeric())
                 .to_lowercase();
@@ -207,7 +340,7 @@ pub(in crate::qwen) fn needs_full_window(rows: &[crate::Record]) -> bool {
             ) || lower.starts_with(['他', '她', '它']);
             // An ISO interval can use the compact date protocol. A relative date
             // elsewhere in the same sentence still needs the full calendar.
-            antecedent
+            (antecedent && qa_question(i.checked_sub(1).map(|j| &rows[j]), r).is_none())
                 || relative_time(&lower)
                 || (calendar_reference(&lower)
                     && !s.as_bytes().windows(10).any(|b| {
@@ -248,14 +381,17 @@ impl Splitter {
         for block in &excerpts {
             let mut rows = Vec::new();
             let mut calendar = Vec::new();
+            let mut previous_day = None;
             for line in block {
                 offset += 1;
                 let text = line
                     .tail
                     .map_or_else(|| json!(line.text), |tail| json!([line.text, tail]));
                 rows.push(json!([offset, text]));
-                if let Some(day) = session_date(&line.record.memory.source) {
-                    calendar.push(json!([offset, day.to_string()]));
+                let day = session_date(&line.record.memory.source);
+                if day != previous_day {
+                    calendar.push(json!([offset, day.map(|day| day.to_string())]));
+                    previous_day = day;
                 }
             }
             turns.push(json!({"lines":rows,"calendar":calendar}));
@@ -266,7 +402,7 @@ impl Splitter {
             {"type":"string","minLength":1,"maxLength":240},{"type":"array","maxItems":6,"items":{"type":"string","maxLength":64}},
             {"anyOf":[{"type":"null"},{"type":"string"},{"type":"array","minItems":4,"maxItems":4,"items":{"type":"string"}}]}
         ]}}}});
-        let prompt = r#"Return one flat JSON list {"memories":[tuple,...]}. Read every conversation separately and cite only its own line IDs. Keep a user's repeatable choices, habitual likes and avoidance as preference, even if mentioned only once. Food, drinks and meal timing are diet, even at work or for health reasons. A session timestamp is not an event date. Example tuple: [[3],"preference","diet","The user drinks tea during meetings.",["tea"],null]. Each memory tuple is [supporting line IDs,kind,domain,one brief standalone sentence in the original language,specific topics,dates]. Rows are [ID,text]; long text has separate exact opening and closing excerpts. Cite all required lines including pronoun antecedents. Keep negation and tentative plans. Kind is episodic for an event, relation for a link, preference for a choice/habit, foresight for an explicitly time-limited plan. The calendar is reference metadata only for resolving relative time. Dates is normally null. Use an ISO date string for an explicitly dated event, or [event date or empty string,inclusive start day,end day,verbatim limit quote] for a temporary constraint. Never copy a date from an example or treat a calendar timestamp as an event by default."#;
+        let prompt = r#"Return one flat JSON list {"memories":[tuple,...]}. Read every conversation separately and cite only its own line IDs. Keep a user's repeatable choices, habitual likes and avoidance as preference, even if mentioned only once. Food, drinks and meal timing are diet, even at work or for health reasons. A session timestamp is not an event date. Example tuple: [[3],"preference","diet","The user drinks tea during meetings.",["tea"],null]. Each memory tuple is [supporting line IDs,kind,domain,one brief standalone sentence in the original language,specific topics,dates]. Rows are [ID,text]; long text has separate exact opening and closing excerpts. Cite all required lines including pronoun antecedents. Keep negation and tentative plans. Kind is episodic for an event, relation for a link, preference for a choice/habit, foresight for an explicitly time-limited plan. Each calendar entry applies from its line until the next entry and only resolves relative time. Dates is normally null. Use an ISO date string for an explicitly dated event, or [event date or empty string,inclusive start day,end day,verbatim limit quote] for a temporary constraint. Never copy a date from an example or treat a calendar timestamp as an event by default."#;
         let input = serde_json::to_string(&turns).map_err(split_error)?;
         let sizes: Vec<_> = excerpts.iter().map(Vec::len).collect();
         let request = |schema, max_items| {
@@ -344,27 +480,11 @@ impl Splitter {
         revision: u64,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<Vec<Vec<(String, DistilledMeta)>>> {
-        let (full, compact): (Vec<_>, Vec<_>) = windows
-            .iter()
-            .copied()
-            .enumerate()
-            .partition(|(_, rows)| needs_full_window(rows));
-        let mut routed = vec![Vec::new(); windows.len()];
-        for (set, grounded) in [(&full, true), (&compact, false)] {
-            if set.is_empty() {
-                continue;
-            }
-            let rows: Vec<_> = set.iter().map(|(_, r)| *r).collect();
-            let results = if grounded {
-                self.distill_grounded(&rows, revision, stop)?
-            } else {
-                self.distill_compact(&rows, revision, stop)?
-            };
-            for (&(i, _), result) in set.iter().zip(results) {
-                routed[i] = result;
-            }
+        if windows.len() == 1 && needs_full_window(windows[0]) {
+            self.distill_grounded(windows, revision, stop)
+        } else {
+            self.distill_compact(windows, revision, stop)
         }
-        Ok(routed)
     }
 
     fn distill_compact(
@@ -382,9 +502,10 @@ impl Splitter {
             let key = format!("w{i}");
             writeln!(input, "{key}").unwrap();
             let mut sentences = Vec::new();
+            let mut questions = Vec::new();
             let mut reference_day = None;
             let first = count + 1;
-            for record in *rows {
+            for (j, record) in rows.iter().enumerate() {
                 let day = session_date(&record.memory.source);
                 if day != reference_day {
                     writeln!(
@@ -410,9 +531,17 @@ impl Splitter {
                     role.trim().to_ascii_lowercase().as_str(),
                     "assistant" | "助手"
                 ) {
-                    for sentence in source_sentences(text).take(3) {
+                    for sentence in source_sentences(text, windows.len() > 1).take(3) {
                         count += 1;
-                        writeln!(input, "{count} {sentence}").unwrap();
+                        let previous = j.checked_sub(1).map(|p| &rows[p]);
+                        let question = qa_question(previous, record)
+                            .or_else(|| antecedent(previous, record, sentence));
+                        if let Some(q) = &question {
+                            writeln!(input, "{count} Prior: {} Reply: {sentence}", q.text).unwrap();
+                        } else {
+                            writeln!(input, "{count} {sentence}").unwrap();
+                        }
+                        questions.push(question);
                         sentences.push(Line {
                             record,
                             text: sentence,
@@ -424,7 +553,9 @@ impl Splitter {
                     writeln!(
                         input,
                         "Context: {}",
-                        text.chars().take(120).collect::<String>()
+                        text.chars()
+                            .take(if windows.len() > 1 { 64 } else { 120 })
+                            .collect::<String>()
                     )
                     .unwrap();
                 }
@@ -440,9 +571,9 @@ impl Splitter {
             };
             keys.push(key.clone());
             properties.insert(key, shape);
-            blocks.push(sentences);
+            blocks.push((sentences, questions));
         }
-        // Twenty-four long, independently valid quotations can still overflow a
+        // A pack of long, independently valid quotations can still overflow a
         // planner slot. Split at session boundaries and regenerate local IDs.
         if input.len() > 8_000 {
             if windows.len() == 1 {
@@ -453,17 +584,21 @@ impl Splitter {
             groups.extend(self.distill(right, revision, stop)?);
             return Ok(groups);
         }
-        let sizes: Vec<_> = blocks.iter().map(Vec::len).collect();
+        let sizes: Vec<_> = blocks.iter().map(|(block, _)| block.len()).collect();
         let dates: Vec<Vec<_>> = blocks
             .iter()
-            .map(|block| {
+            .map(|(block, questions)| {
                 block
                     .iter()
-                    .map(|l| needs_date_resolution(l.text))
+                    .zip(questions)
+                    .map(|(l, q)| {
+                        time_code(l.text)
+                            .max(q.as_ref().map_or(TimeCode::Plain, |q| time_code(q.text)))
+                    })
                     .collect()
             })
             .collect();
-        let prompt = r#"Index each conversation w0, w1, etc. independently. Numbered sentences are exact quotations. Pick up to four distinct self-contained personal facts, possessions, lasting preferences or completed events. For each return [sentence ID,kind,domain,[one or two topic words],time]. Time is normally null. An explicit event date uses YYYY-MM or YYYY-MM-DD. For a temporary restriction use ["",inclusive start day,end day,exact time-limit phrase]. Reference dates only resolve relative times. Use relation for ownership or relationships, preference for lasting choices, episodic for events. Choose the actual domain of the fact. Use diet for food and drinks. Preserve the speaker's meaning. Select only quotations that make sense alone. Return the string "full" for the WHOLE conversation if an important fact needs multiple turns, an antecedent, or evidence outside a numbered sentence. Use [] if the conversation has no personal facts. Ignore generic questions and advice. Return one JSON field per conversation."#;
+        let prompt = r#"Index each conversation w0, w1, etc. independently. A numbered passage is a quotation or a Q/A pair. Selecting a pair cites both original turns together. Select personal facts, possessions, preferences or completed events by ID. Ignore requests for general information. A question can be evidence only for a concrete personal premise explicitly stated in it. Search the later turns for specific possessions, names, dates and actual choices. Select up to four distinct facts in each window. For each return [sentence ID,kind,domain,[one or two topic words],time]. For example, a statement about owning a Canon EOS is relation,tech; liking tea is preference,diet. A general question about cameras supplies no personal fact. Use foresight ONLY for an explicit time-limited restriction. Time is normally null. An explicit event date uses YYYY-MM or YYYY-MM-DD. For a temporary restriction use ["",inclusive start day,end day,exact time-limit phrase]. Reference dates only resolve relative times. Use relation for ownership or relationships, preference for lasting choices, episodic for events. Choose the actual domain of the fact. Use diet for food and drinks. Preserve the speaker's meaning. Select only quotations that make sense alone. Use "full" only when a concrete personal fact cannot be represented by the supplied quotations or a numbered Q/A pair. Use [] if the conversation has no personal facts. Ignore generic questions and advice. Return one JSON field per conversation."#;
         let schema = json!({"type":"object","properties":properties,"required":keys,"additionalProperties":false});
         let timeout = Duration::from_secs(30);
         let reply = if count == 0 {
@@ -491,8 +626,9 @@ impl Splitter {
             }
         };
         let mut groups = Vec::new();
+        let mut recover = Vec::new();
         let mut offset = 0;
-        for (i, (rows, block)) in windows.iter().zip(blocks).enumerate() {
+        for (i, (block, questions)) in blocks.into_iter().enumerate() {
             let entries = reply.as_ref().and_then(|v| v[format!("w{i}")].as_array());
             let mut atoms = Vec::new();
             let mut dated = false;
@@ -514,19 +650,22 @@ impl Splitter {
                     };
                     let time = &fields[4];
                     let lower = line.text.to_lowercase();
-                    let limited = lower
-                        .split(|c: char| !c.is_alphabetic())
-                        .any(|w| matches!(w, "until" | "through"))
-                        || ["截至", "为止", "到期"].iter().any(|w| lower.contains(w));
+                    let code = dates[i][local];
                     let antecedent = lower
                         .split_whitespace()
                         .next()
                         .is_some_and(|w| matches!(w, "he" | "she" | "it" | "they"))
                         || ["他", "她", "它"].iter().any(|w| lower.starts_with(w));
-                    if antecedent
-                        || (limited && !time.is_array())
-                        || (!time.is_null() && !dates[i][local])
-                        || (time.is_null() && (fields[1] == "foresight" || dates[i][local]))
+                    if (antecedent && questions[local].is_none())
+                        || (code == TimeCode::Limit && !time.is_array())
+                        || (time.is_array() && code != TimeCode::Limit)
+                        || !relative_year_matches(
+                            line.text,
+                            session_date(&line.record.memory.source),
+                            time,
+                        )
+                        || (!time.is_null() && code == TimeCode::Plain)
+                        || (time.is_null() && (fields[1] == "foresight" || code != TimeCode::Plain))
                         || time.as_array().is_some_and(|w| {
                             w.get(3)
                                 .and_then(|q| q.as_str())
@@ -536,18 +675,28 @@ impl Splitter {
                         dated = true;
                         continue;
                     }
-                    let tuple = json!([
-                        [local + 1],
-                        fields[1],
-                        fields[2],
-                        line.text,
-                        fields[3],
-                        time
-                    ]);
-                    match Draft::from_tuple(&tuple, 0, block.len())
-                        .and_then(|d| d.ground(&block, revision))
+                    let mut support = Vec::with_capacity(2);
+                    let body = if let Some(q) = &questions[local] {
+                        support.push(Line {
+                            record: q.record,
+                            text: q.text,
+                            tail: None,
+                        });
+                        format!("{} {}", q.text, line.text)
+                    } else {
+                        line.text.to_owned()
+                    };
+                    support.push(Line {
+                        record: line.record,
+                        text: line.text,
+                        tail: None,
+                    });
+                    let ids: Vec<_> = (1..=support.len()).collect();
+                    let tuple = json!([ids, fields[1], fields[2], body, fields[3], time]);
+                    match Draft::from_tuple(&tuple, 0, support.len())
+                        .and_then(|d| d.ground(&support, revision))
                     {
-                        Some(atom) if seen.insert(line.text) => atoms.push(atom),
+                        Some(atom) if seen.insert(local) => atoms.push(atom),
                         None if !time.is_null() => dated = true,
                         _ => {}
                     }
@@ -555,7 +704,8 @@ impl Splitter {
             }
             let needs_full = dated
                 || entries.is_none_or(|items| !items.is_empty() && atoms.is_empty())
-                || (atoms.is_empty()
+                || (windows.len() == 1
+                    && atoms.is_empty()
                     && block.iter().any(|l| {
                         let s = l.text.to_lowercase();
                         s.split(|c: char| !c.is_alphabetic())
@@ -563,13 +713,28 @@ impl Splitter {
                             || s.contains('我')
                     }));
             if needs_full {
-                let complete = self.distill_full(rows, stop, revision)?;
-                if !complete.is_empty() {
-                    atoms = complete;
-                }
+                recover.push(i);
             }
             groups.push(atoms);
             offset += block.len();
+        }
+        if !recover.is_empty() {
+            let unresolved: Vec<_> = recover.iter().map(|&i| windows[i]).collect();
+            let recovered = if unresolved.len() == 1 {
+                vec![self.distill_full(unresolved[0], stop, revision)?]
+            } else {
+                self.distill_grounded(&unresolved, revision, stop)?
+            };
+            for (i, fresh) in recover.into_iter().zip(recovered) {
+                // Keep individually grounded citations even if resolving another fact fails.
+                for fact in fresh {
+                    if !groups[i].iter().any(|(body, metadata)| {
+                        *body == fact.0 && metadata.source_ids == fact.1.source_ids
+                    }) {
+                        groups[i].push(fact);
+                    }
+                }
+            }
         }
         Ok(groups)
     }
@@ -632,5 +797,28 @@ Use episodic for events, relation for entity links, preference for preferences/h
             .filter_map(|entry| serde_json::from_value::<Draft>(entry.clone()).ok())
             .filter_map(|draft| draft.ground(&lines, revision))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod temporal_tests {
+    use super::*;
+
+    #[test]
+    fn compact_dates_distinguish_event_years_from_explicit_limits() {
+        let reference = session_date("2022-09-01");
+        let wedding = "My friend is getting married next year.";
+        assert!(matches!(time_code(wedding), TimeCode::Event));
+        assert!(!relative_year_matches(
+            wedding,
+            reference,
+            &json!("2022-09-01")
+        ));
+        assert!(relative_year_matches(wedding, reference, &json!("2023-04")));
+        assert!(matches!(
+            time_code("I can only work until 2022-09-10."),
+            TimeCode::Limit
+        ));
+        assert!(matches!(time_code("I own a camera."), TimeCode::Plain));
     }
 }

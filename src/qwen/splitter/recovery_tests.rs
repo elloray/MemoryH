@@ -710,14 +710,9 @@ fn dated_or_context_dependent_selection_is_reconstructed_from_its_own_source_tur
         |request| {
             requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let raw = request["messages"][1]["content"].as_str().unwrap();
-            if raw.contains("tea") {
-                assert!(!raw.contains("Eve"));
-                return answer(json!({"w0":[[1,"preference","diet",["tea"],null]]}));
-            }
-            assert!(raw.contains("Eve") && raw.contains("March"));
-            answer(
-                json!({"memories":[[[1,2],"episodic","work","Eve started the job in 2024.",["job"],"2024-03"]]}),
-            )
+            assert!(raw.contains("tea") && raw.contains("Eve") && raw.contains("March"));
+            answer(json!({"w0":[[2,"episodic","work",["job"],"2024-03"]],
+                "w1":[[3,"preference","diet",["tea"],null]]}))
         },
         |splitter| {
             let a = [
@@ -733,7 +728,7 @@ fn dated_or_context_dependent_selection_is_reconstructed_from_its_own_source_tur
             assert_eq!(groups[1][0].0, "I prefer tea.");
         },
     );
-    assert_eq!(requests.into_inner(), 2);
+    assert_eq!(requests.into_inner(), 1);
 }
 
 #[test]
@@ -757,7 +752,16 @@ fn packed_quotations_keep_a_grounded_time_limit_without_a_second_call() {
         |request| {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let grammar = request["grammar"].as_str().unwrap();
-            assert!(grammar.contains("timed0") && grammar.contains("plain0"));
+            let plain = grammar
+                .lines()
+                .find(|s| s.starts_with("plain0 ::="))
+                .unwrap();
+            let timed = grammar
+                .lines()
+                .find(|s| s.starts_with("timed0 ::="))
+                .unwrap();
+            assert!(plain.contains("observed") && !plain.contains("foresight"));
+            assert!(timed.contains("kind") && timed.contains("interval"));
             answer(
                 json!({"w0":[[1,"foresight","diet",["sugar"],["","2025-05-01","2025-05-03","until 2025-05-03"]]]}),
             )
@@ -788,9 +792,7 @@ fn short_answer_and_question_take_one_grounded_request() {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let raw = request["messages"][1]["content"].as_str().unwrap();
             assert!(raw.contains("Oslo") && raw.contains("Yes"));
-            answer(
-                json!({"memories":[[[1,2],"episodic","travel","The user visited Oslo.",["Oslo"],null]]}),
-            )
+            answer(json!({"w0":[[1,"episodic","travel",["Oslo"],null]]}))
         },
         |splitter| {
             let rows = [
@@ -801,6 +803,7 @@ fn short_answer_and_question_take_one_grounded_request() {
                 .distill(&[&rows], 1, &std::sync::atomic::AtomicBool::new(false))
                 .unwrap();
             assert_eq!(atoms[0][0].1.source_ids.len(), 2);
+            assert_eq!(atoms[0][0].0, "Did you visit Oslo? Yes.");
         },
     );
     assert_eq!(calls.into_inner(), 1);
