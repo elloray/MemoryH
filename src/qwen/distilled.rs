@@ -3,7 +3,7 @@ mod rollup;
 mod worker;
 pub use rollup::FacetDomain;
 pub(super) use rollup::Rollup;
-pub(super) use worker::{ACTIVITY, Distiller};
+pub(super) use worker::{ACTIVITY, Distiller, validate_originals};
 
 use super::{QueryContext, QueryIntent, fusion_order, session_date};
 use crate::retrieval::{
@@ -62,23 +62,23 @@ pub(super) struct Draft {
 
 pub(super) struct Line<'a> {
     pub record: &'a Record,
-    pub turn: usize,
     pub text: &'a str,
+    pub tail: Option<&'a str>,
 }
 
-/// All numbered excerpts are slices of immutable originals. A long turn gets
-/// separate line IDs for its opening and closing, so a citation never spans a cut.
-pub(super) fn lines(rows: &[Record]) -> Vec<Line<'_>> {
-    let budget = 4000 / rows.len().max(1);
+/// One numbered row per original. Opening and closing slices remain separate
+/// so the model cannot quote across the omitted middle.
+pub(super) fn lines(rows: &[Record], total_rows: usize) -> Vec<Line<'_>> {
+    let budget = 4000 / total_rows.max(1);
     let mut lines = Vec::new();
-    for (turn, record) in rows.iter().enumerate() {
+    for record in rows {
         let body = record.memory.body.as_str();
         if body.len() <= budget {
             if !body.trim().is_empty() {
                 lines.push(Line {
                     record,
-                    turn,
                     text: body,
+                    tail: None,
                 });
             }
             continue;
@@ -91,10 +91,13 @@ pub(super) fn lines(rows: &[Record]) -> Vec<Line<'_>> {
         while !body.is_char_boundary(tail) {
             tail += 1;
         }
-        for text in [&body[..head], &body[tail..]] {
-            if !text.trim().is_empty() {
-                lines.push(Line { record, turn, text });
-            }
+        let (text, tail) = (&body[..head], &body[tail..]);
+        if !text.trim().is_empty() || !tail.trim().is_empty() {
+            lines.push(Line {
+                record,
+                text,
+                tail: Some(tail),
+            });
         }
     }
     lines
@@ -152,8 +155,13 @@ impl DistilledMeta {
 }
 
 impl Draft {
-    /// Decode a compact wire entry, then let ground() validate its citations and dates.
-    pub(super) fn from_tuple(value: &serde_json::Value) -> Option<Self> {
+    /// A fixed-position wire tuple. Translate its request-wide citations to this
+    /// window's own line numbers before allowing normal provenance validation.
+    pub(super) fn from_tuple(
+        value: &serde_json::Value,
+        offset: usize,
+        count: usize,
+    ) -> Option<Self> {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Dates {
@@ -173,12 +181,16 @@ impl Draft {
             Some(Dates::Event(day)) => (day, String::new(), String::new(), String::new()),
             Some(Dates::Limited(window)) => window,
         };
+        let sources = refs
+            .into_iter()
+            .map(|id| id.checked_sub(offset).filter(|id| (1..=count).contains(id)))
+            .collect::<Option<_>>()?;
         Some(Self {
             kind,
             domain,
             body,
             topics,
-            sources: refs,
+            sources,
             event_date,
             valid_from,
             valid_until,
@@ -208,6 +220,7 @@ impl Draft {
             let excerpt = lines.get(line.checked_sub(1)?)?;
             let m = &excerpt.record.memory;
             cited.push(excerpt.text);
+            cited.extend(excerpt.tail);
             if !sources.iter().any(|(_, id)| id == &m.id) {
                 sources.push((m.key.clone(), m.id.clone()));
                 source_days.push(session_date(&m.source).map(|d| d.to_julian_day()));
@@ -264,12 +277,14 @@ impl Draft {
 
 #[derive(Clone)]
 struct Summary {
+    row_bound: Option<usize>,
     record: Record,
     meta: DistilledMeta,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Snapshot {
+    tokenizer: Option<super::yuanbao::CardTokenizer>,
     pub through_revision: u64,
     index: Arc<RetrievalIndex>,
     base: Arc<ScannBase>,
@@ -348,7 +363,10 @@ struct SideRecall {
 }
 
 impl Snapshot {
-    fn insert(&mut self, summary: Summary) {
+    fn insert(&mut self, mut summary: Summary) {
+        if let Some(tok) = &self.tokenizer {
+            summary.row_bound = tok.row_bound(&summary.record.memory.body);
+        }
         let id = summary.record.memory.id.clone();
         if summary.meta.kind == DistilledKind::Foresight
             && let Some((start, until)) = &summary.meta.valid_window
@@ -381,7 +399,7 @@ impl Snapshot {
         if self.entries.is_empty() {
             return Ok(SideRecall::default());
         }
-        let pool = self.index.candidates(q, library, &self.base, None)?;
+        let pool = self.index.candidates(q, library, &self.base)?;
         let mut ids: Vec<_> = fusion_order(&pool.ids, &pool.lanes)
             .into_iter()
             .map(|i| pool.ids[i].clone())
@@ -553,22 +571,17 @@ impl ReadSnapshot<'_> {
     pub fn recall(
         &self,
         queries: &[Query<'_>],
-        category: Option<&str>,
         intent: QueryIntent,
         stage: Stage,
     ) -> Result<(crate::retrieval::RecallPool, Expansion)> {
         if self.side.entries.is_empty() {
             return Ok((
-                self.raw
-                    .candidates(queries, self.library, self.base, category)?,
+                self.raw.candidates(queries, self.library, self.base)?,
                 Expansion::default(),
             ));
         }
         let (raw, side) = rayon::join(
-            || {
-                self.raw
-                    .candidates(queries, self.library, self.base, category)
-            },
+            || self.raw.candidates(queries, self.library, self.base),
             || {
                 self.side
                     .recall(queries, self.library, intent, self.context, stage)

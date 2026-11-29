@@ -109,13 +109,18 @@ fn envelopes_follow_input_order_and_deduplicate_after_contextualization() {
         put("c", "D4:2", "he left."),
     ];
     let mut sessions = context::SessionAnchors::default();
-    crate::inference::encode_inputs(batch.iter().map(|m| sessions.envelope(m)), |texts| {
-        assert_eq!(texts.len(), 3);
-        assert!(texts[1].contains("Bob"));
-        assert!(texts[1].contains("2023-06-01"));
-        assert!(!texts[2].contains("Bob"));
-        assert!(texts[1].ends_with("he left."));
-        Ok(vec![vec![1.]; 3])
-    })
+    crate::inference::encode_inputs(
+        batch
+            .iter()
+            .map(|m| sessions.envelope(m, |s| Ok(s.into())).unwrap()),
+        |texts| {
+            assert_eq!(texts.len(), 3);
+            assert!(texts[1].contains("Bob"));
+            assert!(texts[1].contains("2023-06-01"));
+            assert!(!texts[2].contains("Bob"));
+            assert!(texts[1].ends_with("he left."));
+            Ok(vec![vec![1.]; 3])
+        },
+    )
     .unwrap();
 }

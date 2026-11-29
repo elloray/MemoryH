@@ -47,7 +47,7 @@ class GenerationRoutingTest(unittest.TestCase):
         ggml = os.environ["MEMORYH_TEST_GGML_DIR"]
         env = {k: v for k, v in os.environ.items() if not k.startswith("MEMORYH_")}
         env.update(MEMORYH_ENCODER_MPS_DIR=ggml, MEMORYH_YUANBAO_MPS_DIR=ggml,
-                   MEMORYH_ENCODER_INSTANCES="1", MEMORYH_FAST_LOOKUP="0")
+                   MEMORYH_ENCODER_INSTANCES="1")
         with tempfile.TemporaryDirectory() as path, patch.dict(os.environ, env, clear=True):
             store = QwenStore(path, root / "memoryh-models/qwen", root / "memoryh-models/yuanbao",
                               root / "ort-cpu/build/Release/libonnxruntime.1.32.0.dylib",

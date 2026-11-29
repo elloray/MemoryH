@@ -16,7 +16,7 @@ fn select_inventory(
     options: InventoryOptions,
 ) -> InventorySelection {
     let window = options.select(order, k, |_| true);
-    crate::qwen::select_inventory(splitter, asked, context, records, order, window, None)
+    crate::qwen::select_inventory(splitter, asked, context, records, order, window)
 }
 
 // Exercise the production chat request and JSON decoding on a loopback socket.
@@ -91,25 +91,6 @@ fn input(request: &Value) -> Value {
 }
 
 #[test]
-fn aliases_for_a_single_count_create_only_a_recall_probe() {
-    let query = "How many different libraries have I joined?";
-    with_model(
-        |request| {
-            assert_eq!(request["messages"][0]["content"], PERSONAL_INVENTORY_PLAN);
-            assert_eq!(input(request)["category"], "library");
-            answer(json!({"keywords":["library","reading room"],
-            "subquestions":["Which reading rooms did I visit?", "What library should I join?"]}))
-        },
-        |splitter| {
-            let plan = splitter.plan(query).unwrap();
-            assert_eq!(plan.variants, [query]);
-            assert_eq!(plan.personal_category.as_deref(), Some("library"));
-            assert!(plan.inventory_probe.unwrap().contains("reading room"));
-        },
-    );
-}
-
-#[test]
 fn truncation_drops_only_the_affected_chunk_and_scope_is_checked_during_extraction() {
     with_model(
         |request| {
@@ -164,51 +145,6 @@ fn truncation_drops_only_the_affected_chunk_and_scope_is_checked_during_extracti
                     .collect::<Vec<_>>(),
                 ["lamp", "rack", "shelf", "stool"]
             );
-        },
-    );
-}
-
-#[test]
-fn compact_personal_extraction_requires_each_label_and_day_in_its_own_source() {
-    with_model(
-        |request| {
-            assert_eq!(request["messages"][0]["content"], PERSONAL_FACT_INSTRUCTION);
-            answer(
-                json!({"0":[["reading circle","yesterday"], ["music club","yesterday"]],
-                      "1":[["music club","tomorrow"]]}),
-            )
-        },
-        |splitter| {
-            let day = session_date("2024-06-10");
-            let sources = [
-                "I joined the reading circle yesterday.",
-                "I joined the music club last week.",
-            ]
-            .map(|text| InventoryChunk {
-                text,
-                header: String::new(),
-                day,
-            });
-            let groups = splitter
-                .extract_group(
-                    "Which groups have I joined?",
-                    &sources,
-                    Instant::now() + Duration::from_secs(5),
-                    true,
-                )
-                .unwrap();
-            let [
-                ExtractedChunk::Verified(first),
-                ExtractedChunk::Verified(second),
-            ] = &groups[..]
-            else {
-                panic!("expected two verified sources");
-            };
-            assert_eq!(first.len(), 1);
-            assert_eq!(first[0].label, "reading circle");
-            assert_eq!(first[0].event_day, session_date("2024-06-09"));
-            assert_eq!(second[0].label, "music club");
-            assert_eq!(second[0].event_day, None);
         },
     );
 }
@@ -398,49 +334,6 @@ fn slow_or_budget_limited_groups_skip_four_originals_without_fanning_out() {
 }
 
 #[test]
-fn batched_identity_decisions_use_only_earlier_candidates_and_keep_partial_evidence() {
-    for truncated in [false, true] {
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        with_model(
-            |request| {
-                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let payload = input(request);
-                assert_eq!(payload["compare"].as_array().unwrap().len(), 2);
-                if truncated {
-                    completion("length", "")
-                } else {
-                    answer(json!({"2":1, "3":2}))
-                }
-            },
-            |splitter| {
-                let facts = [
-                    ("city pass", "I renewed my city pass."),
-                    ("city pass", "I used my city pass."),
-                    ("city pass", "I found my city pass."),
-                    ("kayak", "I bought a kayak."),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (name, quote))| (i, InventoryFact::new(name, quote, "", None)))
-                .collect::<Vec<_>>();
-                let ids = splitter
-                    .identify_batch(
-                        "What do I own?",
-                        &facts,
-                        Instant::now() + Duration::from_secs(5),
-                    )
-                    .unwrap();
-                assert_eq!(ids[0].as_deref(), Some("city pass"));
-                assert_eq!(ids[1].as_deref(), (!truncated).then_some("city pass"));
-                assert_eq!(ids[2], ids[1]);
-                assert_eq!(ids[3].as_deref(), Some("kayak"));
-            },
-        );
-        assert_eq!(calls.into_inner(), 1);
-    }
-}
-
-#[test]
 fn failed_extraction_or_identity_merge_preserves_the_entire_reranker_order() {
     for (failing_stage, all_truncated) in [
         (FACT_INSTRUCTION, false),
@@ -619,7 +512,7 @@ fn distillation_retains_valid_siblings_and_retries_truncated_windows_with_one_en
         |request| {
             assert_eq!(request["max_tokens"], 640);
             let grammar = request["grammar"].as_str().unwrap();
-            assert!(grammar.contains("id ::= \"1\""));
+            assert!(grammar.contains("id0 ::= \"1\""));
             if grammar.contains("(\",\" entry){0,3}") {
                 return completion("length", "");
             }
@@ -629,12 +522,12 @@ fn distillation_retains_valid_siblings_and_retries_truncated_windows_with_one_en
         |s| {
             assert_eq!(
                 s.distill(
-                    &[record("t1", "I drink tea.".into())],
+                    &[&[record("t1", "I drink tea.".into())]],
                     1,
                     &std::sync::atomic::AtomicBool::new(false)
                 )
-                .unwrap()
-                .len(),
+                .unwrap()[0]
+                    .len(),
                 1
             );
         },
@@ -644,19 +537,167 @@ fn distillation_retains_valid_siblings_and_retries_truncated_windows_with_one_en
             let good = json!([[1], "preference", "diet", "Drinks tea.", ["tea"], null]);
             let mut invalid = good.clone();
             invalid[5] = json!("2025-02-30");
-            let bad_source = json!([[2], "preference", "diet", "Avoids soda.", ["soda"], null]);
-            answer(json!({"memories":[invalid,good,bad_source]}))
+            let other = json!([[2], "preference", "diet", "Avoids soda.", ["soda"], null]);
+            let cross = json!([
+                [1, 2],
+                "preference",
+                "diet",
+                "Invented cross-session link.",
+                [],
+                []
+            ]);
+            answer(json!({"memories":[invalid,good,cross,other]}))
         },
         |s| {
             let entries = s
                 .distill(
-                    &[record("t1", "I drink tea.".into())],
+                    &[
+                        &[record("t1", "I drink tea.".into())],
+                        &[record("t2", "I avoid soda.".into())],
+                    ],
                     1,
                     &std::sync::atomic::AtomicBool::new(false),
                 )
                 .unwrap();
-            assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].1.domain, crate::qwen::FacetDomain::Diet);
+            assert_eq!(entries.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+            assert_eq!(entries[0][0].1.domain, crate::qwen::FacetDomain::Diet);
+            assert_eq!(entries[1][0].0, "Avoids soda.");
         },
     );
+}
+
+#[test]
+fn packed_domain_conflict_is_resolved_from_its_own_conversation() {
+    with_model(
+        |request| {
+            let blocks: Value =
+                serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            if blocks.as_array().unwrap().len() == 2 {
+                answer(
+                    json!({"memories":[[[1],"episodic","work","Drinks coffee.",["coffee"],null],
+                [[2],"episodic","travel","Visited Rome.",["Rome"],null]]}),
+                )
+            } else {
+                assert!(
+                    blocks.to_string().contains("coffee") && !blocks.to_string().contains("Rome")
+                );
+                answer(
+                    json!({"memories":[[[1],"preference","diet","Drinks coffee.",["coffee"],null]]}),
+                )
+            }
+        },
+        |splitter| {
+            let groups = splitter
+                .distill(
+                    &[
+                        &[record("d", "I drink coffee.".into())],
+                        &[record("r", "I visited Rome.".into())],
+                    ],
+                    1,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .unwrap();
+            assert_eq!(groups[0][0].1.domain, crate::qwen::FacetDomain::Diet);
+            assert_eq!(groups[1][0].1.domain, crate::qwen::FacetDomain::Travel);
+        },
+    );
+}
+
+#[test]
+fn packed_multi_turn_windows_keep_independent_empty_answers_and_citations() {
+    let requests = std::sync::atomic::AtomicUsize::new(0);
+    with_model(
+        |request| {
+            requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let input = request["messages"][1]["content"].as_str().unwrap();
+            assert!(input.contains("1 Hello.\n2 Hi!\nw1") && input.contains("3 I avoid soda."));
+            let grammar = request["grammar"].as_str().unwrap();
+            assert!(grammar.contains("block0") && grammar.contains("block1"));
+            answer(json!({"w0":[], "w1":[
+                [1,"relation","social",[],null],
+                [3,"preference","diet",["soda"],null]
+            ]}))
+        },
+        |splitter| {
+            let results = splitter
+                .distill(
+                    &[
+                        &[record("a", "Hello.".into()), record("b", "Hi!".into())],
+                        &[record("c", "I avoid soda.".into())],
+                    ],
+                    1,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .unwrap();
+            assert!(results[0].is_empty());
+            assert_eq!(results[1].len(), 1);
+            assert_eq!(results[1][0].0, "I avoid soda.");
+        },
+    );
+    assert_eq!(requests.into_inner(), 1);
+}
+
+#[test]
+fn dated_or_context_dependent_selection_is_reconstructed_from_its_own_source_turns() {
+    let requests = std::sync::atomic::AtomicUsize::new(0);
+    with_model(
+        |request| {
+            requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if request.get("grammar").is_some() {
+                return answer(
+                    json!({"w0":[[2,"episodic","work",["job"],null]],"w1":[[3,"preference","diet",["tea"],null]]}),
+                );
+            }
+            let input = input(request);
+            assert_eq!(input.as_array().unwrap().len(), 2);
+            assert!(input.to_string().contains("Eve") && !input.to_string().contains("tea"));
+            answer(
+                json!({"memories":[{"sources":[1,2],"kind":"episodic","domain":"work","body":"Eve started the job in 2024.","topics":["job"],"event_date":"2024-03"}]}),
+            )
+        },
+        |splitter| {
+            let a = [
+                record("a", "Eve is my sister.".into()),
+                record("b", "She started the job in March 2024.".into()),
+            ];
+            let b = [record("c", "I prefer tea.".into())];
+            let groups = splitter
+                .distill(&[&a, &b], 9, &std::sync::atomic::AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(groups[0][0].1.source_ids.len(), 2);
+            assert_eq!(groups[0][0].1.event_date.as_deref(), Some("2024-03"));
+            assert_eq!(groups[1][0].0, "I prefer tea.");
+        },
+    );
+    assert_eq!(requests.into_inner(), 2);
+}
+
+#[test]
+fn packed_quotations_keep_a_grounded_time_limit_without_a_second_call() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    with_model(
+        |request| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let grammar = request["grammar"].as_str().unwrap();
+            assert!(grammar.contains("timed0") && grammar.contains("plain0"));
+            answer(
+                json!({"w0":[[1,"foresight","diet",["sugar"],["","2025-05-01","2025-05-03","until 2025-05-03"]]]}),
+            )
+        },
+        |splitter| {
+            let group = [
+                record("a", "user: I am avoiding sugar until 2025-05-03.".into()),
+                record("b", "user: I like tea.".into()),
+            ];
+            let results = splitter
+                .distill(&[&group], 1, &std::sync::atomic::AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(results[0][0].0, "I am avoiding sugar until 2025-05-03.");
+            assert_eq!(
+                results[0][0].1.valid_window,
+                Some(("2025-05-01".into(), "2025-05-03".into()))
+            );
+        },
+    );
+    assert_eq!(calls.into_inner(), 1);
 }

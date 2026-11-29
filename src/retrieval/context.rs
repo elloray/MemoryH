@@ -195,17 +195,19 @@ impl SessionAnchors {
     pub(crate) fn envelope<'a>(
         &mut self,
         m: &'a crate::Mutation,
-    ) -> Option<std::borrow::Cow<'a, str>> {
+        index_body: impl FnOnce(&'a str) -> crate::Result<std::borrow::Cow<'a, str>>,
+    ) -> crate::Result<Option<std::borrow::Cow<'a, str>>> {
         use crate::Mutation;
         let m = match m {
             Mutation::Put(m) | Mutation::Replace { memory: m, .. } => m,
             Mutation::Retract { key, .. } => {
                 self.set(key, None);
-                return None;
+                return Ok(None);
             }
         };
+        let body = index_body(&m.body)?;
         if turn(&m.key).is_none() {
-            return Some((&m.body).into());
+            return Ok(Some(body));
         }
         let names = self.context(&m.key);
         let date = crate::qwen::session_date(&m.source);
@@ -218,9 +220,9 @@ impl SessionAnchors {
             header.push(format!("Session context: {}", names.join(", ")));
         }
         if header.is_empty() {
-            return Some((&m.body).into());
+            return Ok(Some(body));
         }
-        Some(format!("[{}]\n{}", header.join(" | "), m.body).into())
+        Ok(Some(format!("[{}]\n{body}", header.join(" | ")).into()))
     }
 
     #[cfg(feature = "qwen")]

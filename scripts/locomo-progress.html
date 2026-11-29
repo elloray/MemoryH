@@ -8,7 +8,7 @@
 <p id="counts"></p><p id="state" role="status"></p></section>
 <section><h2>已完成题目的对比</h2><table><thead><tr><th>指标</th><th>MemoryH 本次运行</th><th>Mem0 托管版历史记录</th></tr></thead><tbody id="metrics"></tbody></table>
 <p id="wins"></p><p>准确率按相同已判题号计算。检索 P50 为中位数，P95 取最近秩。两者均按相同已检索题号计算，涵盖 MemoryH 本机检索或 Mem0 云端检索往返。作答输入 token 含提示词。</p></section>
-<section><h2>按召回条数和重排设备对比</h2><table><thead><tr><th>每路条数</th><th>重排设备</th><th>已检索</th><th>MemoryH P50 / P95（秒）</th><th>Mem0 同题 P50 / P95（秒）</th><th>MemoryH 答对 / 已判</th><th>Mem0 同题答对 / 已判</th><th>平均输入 token</th></tr></thead><tbody id="cohorts"></tbody></table><p id="paired-speed"></p></section>
+<section><h2>按召回条数和重排设备对比</h2><table><thead><tr><th>向量 / 关键词条数</th><th>重排设备</th><th>已检索</th><th>MemoryH P50 / P95（秒）</th><th>Mem0 同题 P50 / P95（秒）</th><th>MemoryH 答对 / 已判</th><th>Mem0 同题答对 / 已判</th><th>平均输入 token</th></tr></thead><tbody id="cohorts"></tbody></table><p id="paired-speed"></p></section>
 <section><h2>Yuanbao · CPU 与 M4 GPU 同题实测</h2><p id="metal-progress"></p><table><thead><tr><th>单路检索 · 每路 32 条</th><th>CPU</th><th>M4 GPU</th></tr></thead><tbody id="metal-metrics"></tbody></table><p id="metal-order"></p></section>
 <section><h2>MemoryH 单题耗时</h2><p id="profile-note">等待分阶段计时</p><table><thead><tr><th>题号</th><th>拆题</th><th>问题编码</th><th>召回</th><th>Yuanbao 打分</th><th>检索总计</th></tr></thead><tbody id="profile"></tbody></table></section>
 <section><div class="row"><h2>最近判完的题</h2><a href="/locomo-questions.csv">下载逐题 CSV</a></div><table><thead><tr><th>题号</th><th>英文问题</th><th>MemoryH</th><th>Mem0</th><th>输入 token</th></tr></thead><tbody id="recent"></tbody></table></section>
@@ -29,10 +29,10 @@ el('wins').textContent='仅 MemoryH 答对 '+d.wins+' 题， 仅 Mem0 答对 '+d
 table('metrics',[['同题准确率',pct(d.accuracy)+'  ('+d.correct+'/'+d.judged+')',pct(d.ref_accuracy)+'  ('+d.ref_correct+'/'+d.judged+')'],
 ['平均作答输入 token',fmt(d.input_tokens,0),'未披露'],...['p50','p95'].map(k=>['检索 '+k.toUpperCase()+'（秒）',seconds(d[k]),seconds(d['ref_'+k])])]);
 function seconds(v){return v==null?'—':fmt(v/1000,3)}
-table('cohorts',(d.cohorts||[]).map(c=>[c.width,c.reranker==="mps"?"M4 GPU":"CPU",c.searched,seconds(c.p50)+' / '+seconds(c.p95),seconds(c.ref_p50)+' / '+seconds(c.ref_p95),c.correct+' / '+c.judged,c.ref_correct+' / '+c.judged,fmt(c.input_tokens,0)]));
+table('cohorts',(d.cohorts||[]).map(c=>[(c.vector_limit??c.width)+" / "+(c.keyword_limit??c.width),c.reranker==="mps"?"M4 GPU":"CPU",c.searched,seconds(c.p50)+' / '+seconds(c.p95),seconds(c.ref_p50)+' / '+seconds(c.ref_p95),c.correct+' / '+c.judged,c.ref_correct+' / '+c.judged,fmt(c.input_tokens,0)]));
 el('paired-speed').textContent=(d.width_comparisons||[]).map(c=>'同题复测 '+c.question_id+'，每路 200 条用时 '+seconds(c.wide.latency_ms)+' 秒，每路 32 条用时 '+seconds(c.narrow.latency_ms)+' 秒，提速 '+fmt(c.wide.latency_ms/c.narrow.latency_ms)+' 倍。').join(' ');
 const lp=d.last_profile, pr=lp?.profile, sec=v=>fmt(v/1000,3)+' s';
-el('profile-note').textContent=pr?('本题 '+pr.candidates+' 条候选 × '+pr.variants+' 个问题版本，共打分 '+pr.scored_pairs+' 对。已计时 '+d.profile_count+' 题，Yuanbao P95 '+sec(d.yuanbao_p95_ms)+'。'):'先前完成的题只有总检索耗时，等待首条分阶段计时。';
+el('profile-note').textContent=pr?('本题 '+pr.candidates+' 条候选，'+pr.variants+' 个问题版本，实际打分 '+pr.scored_pairs+' 对。已计时 '+d.profile_count+' 题，Yuanbao P95 '+sec(d.yuanbao_p95_ms)+'。'):'先前完成的题只有总检索耗时，等待首条分阶段计时。';
 table('profile',pr?[[lp.id,sec(pr.split_ms),sec(pr.encode_ms),sec(pr.recall_ms),sec(pr.yuanbao_ms),sec(lp.latency_ms)]]:[]);
 table('recent',d.recent.map(r=>[r.id,r.question,r.ours?'对':'错',r.ref?'对':'错',r.tokens]));
 const g=await (await fetch('/locomo-yuanbao-gpu.json',{cache:'no-store'})).json(), m=g.summary;

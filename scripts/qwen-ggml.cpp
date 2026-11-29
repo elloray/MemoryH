@@ -154,7 +154,8 @@ public:
         require(model && llama_model_n_embd(model.get()) == 1024, "expected Qwen3-0.6B GGUF");
         auto cp = llama_context_default_params();
         cp.n_ctx = token_budget + (embedding ? 0 : 512);
-        cp.n_batch = cp.n_ubatch = token_budget;
+        cp.n_batch = token_budget;
+        cp.n_ubatch = embedding ? 512 : token_budget;
         cp.n_seq_max = max_rows;
         cp.kv_unified = true;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;

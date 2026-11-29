@@ -399,7 +399,6 @@ impl RetrievalIndex {
         queries: &[Query<'_>],
         lib: &ScannLibrary,
         base: &ScannBase,
-        personal_category: Option<&str>,
     ) -> Result<RecallPool> {
         use std::collections::BTreeSet;
         use std::time::Instant;
@@ -421,19 +420,8 @@ impl RetrievalIndex {
             || {
                 queries
                     .par_iter()
-                    .enumerate()
-                    .map(|(i, q)| {
-                        let limit = lib.options.keyword_limit;
-                        let matches = if let Some(category) = personal_category
-                            .filter(|_| i + 1 == queries.len() && !self.user_turns.is_empty())
-                        {
-                            self.lexical_scores_matching(category, limit, |n| {
-                                self.user_turns.contains(&n)
-                            })
-                        } else {
-                            self.lexical_scores(q.text, limit)
-                        };
-                        matches
+                    .map(|q| {
+                        self.lexical_scores(q.text, lib.options.keyword_limit)
                             .into_iter()
                             .map(|(id, score)| RecallHit {
                                 id: id.clone(),
@@ -1084,7 +1072,7 @@ mod candidate_tests {
                 embedding: Some(&[1., 0.]),
             };
             let base = ScannBase::build(&lib, &index).unwrap();
-            let ids = index.candidates(&[query], &lib, &base, None).unwrap().ids;
+            let ids = index.candidates(&[query], &lib, &base).unwrap().ids;
             assert_eq!(
                 ids,
                 (0..limit).map(|n| format!("v{n:02}")).collect::<Vec<_>>()
@@ -1121,7 +1109,6 @@ mod candidate_tests {
                     }],
                     &lib,
                     &base,
-                    None,
                 )
                 .unwrap()
                 .ids
@@ -1155,9 +1142,7 @@ mod candidate_tests {
             text: "ＮＪ０４２",
             embedding: Some(&[1., 0.]),
         };
-        let pool = index
-            .candidates(&[query(), query()], &lib, &base, None)
-            .unwrap();
+        let pool = index.candidates(&[query(), query()], &lib, &base).unwrap();
         assert_eq!(pool.ids, ["lex", "vec"]);
         assert_eq!(pool.lanes.len(), 2);
         for lane in pool.lanes {
@@ -1169,11 +1154,11 @@ mod candidate_tests {
         let old = index.clone();
         index.remove("vec");
         assert_eq!(
-            index.candidates(&[query()], &lib, &base, None).unwrap().ids,
+            index.candidates(&[query()], &lib, &base).unwrap().ids,
             ["lex"]
         );
         assert_eq!(
-            old.candidates(&[query()], &lib, &base, None).unwrap().ids,
+            old.candidates(&[query()], &lib, &base).unwrap().ids,
             ["lex", "vec"]
         );
     }

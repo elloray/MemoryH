@@ -24,7 +24,7 @@ pub enum FacetDomain {
 }
 
 impl FacetDomain {
-    pub(super) fn from_topics(topics: &[String]) -> Self {
+    pub(in crate::qwen) fn from_topics(topics: &[String]) -> Self {
         // Older sidecars only have fine topics. Migrate unambiguous literal labels
         // in memory and leave genuinely open topics in their own fine-topic buckets.
         let mut found = Self::Other;
@@ -272,7 +272,7 @@ fn timeline(domain: FacetDomain, lines: &[&Line]) -> String {
 fn pack<'a>(
     domain: FacetDomain,
     lines: &'a [Line<'a>],
-    fits: &mut impl FnMut(&str) -> Result<bool>,
+    fits: &mut impl FnMut(&str, Option<usize>) -> Result<bool>,
 ) -> Result<Vec<(String, Vec<&'a Line<'a>>)>> {
     let mut cards = Vec::new();
     let mut remaining = lines;
@@ -280,13 +280,19 @@ fn pack<'a>(
         let batch: Vec<_> = remaining.iter().take(10).collect();
         let mut count = batch.len();
         let mut body = timeline(domain, &batch);
-        if !fits(&body)? {
+        let bound = |text: &str, n| {
+            batch[..n].iter().try_fold(text.len(), |total, row| {
+                let atom = row.latest.summary;
+                Some(total - atom.record.memory.body.len() + atom.row_bound?)
+            })
+        };
+        if !fits(&body, bound(&body, count))? {
             // Most cards fit in one BPE pass. Only search shorter prefixes on overflow.
             let (mut lo, mut hi) = (0, count);
             while lo + 1 < hi {
                 let mid = (lo + hi) / 2;
                 let shorter = timeline(domain, &batch[..mid]);
-                if fits(&shorter)? {
+                if fits(&shorter, bound(&shorter, mid))? {
                     lo = mid;
                     body = shorter;
                 } else {
@@ -341,7 +347,7 @@ impl Snapshot {
         exp: &mut Expansion,
         question: &str,
         intent: QueryIntent,
-        mut fits: impl FnMut(&str) -> Result<bool>,
+        mut fits: impl FnMut(&str, Option<usize>) -> Result<bool>,
     ) -> Result<HashMap<String, Rollup>> {
         let mut cards = HashMap::new();
         let mut seeds = BTreeMap::<FacetDomain, Vec<&Summary>>::new();
@@ -516,6 +522,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, body)| Summary {
+                row_bound: None,
                 meta: DistilledMeta {
                     kind: DistilledKind::Preference,
                     domain: FacetDomain::Diet,
@@ -553,7 +560,8 @@ mod tests {
             })
             .collect();
         for budget in [100, 220, 500] {
-            let packed = pack(FacetDomain::Diet, &lines, &mut |s| Ok(s.len() <= budget)).unwrap();
+            let packed =
+                pack(FacetDomain::Diet, &lines, &mut |s, _| Ok(s.len() <= budget)).unwrap();
             assert_eq!(packed.len(), 3);
             for (text, rows) in packed {
                 assert!(text.len() <= budget && rows.len() <= 10 && !text.contains("XXXX"));
@@ -563,7 +571,7 @@ mod tests {
             }
         }
         assert!(
-            pack(FacetDomain::Diet, &lines, &mut |_| Ok(false))
+            pack(FacetDomain::Diet, &lines, &mut |_, _| Ok(false))
                 .unwrap()
                 .is_empty()
         );
