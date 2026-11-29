@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import sys
 import shutil
 import subprocess
 import tempfile
@@ -28,17 +29,29 @@ from longmemeval_everos_common import (
     put,
 )
 
+LIB_SUFFIX = "dylib" if sys.platform == "darwin" else "so"
+GGML_LIBRARY = f"libmemoryh-ggml-ffi.{LIB_SUFFIX}"
+
+
+def scann_library():
+    return Path(os.environ.get("MEMORYH_SCANN_LIB", ROOT / f"target/scann-eval/deps/build/libscann_core.{LIB_SUFFIX}"))
+
+
+def ort_library():
+    return Path(os.environ.get("ONNX_RUNTIME_LIB", ROOT / "target/ort-cpu/build/Release" / ("libonnxruntime.1.32.0.dylib" if sys.platform == "darwin" else "libonnxruntime.so.1.32.0")))
+
+
 DEFAULT_SETTINGS = {
     "MEMORYH_INVENTORY_WINDOW": "40",
     "MEMORYH_ASPECT_CANDIDATES": "16",
-    "MEMORYH_YUANBAO_BATCH_SIZE": "16",
+    **({"MEMORYH_YUANBAO_BATCH_SIZE": "16"} if sys.platform == "darwin" else {}),
     "MEMORYH_ENCODER_INSTANCES": "2",
     "MEMORYH_INVENTORY_BUDGET_SECS": "30",
 }
 
 
 def ggml_assets(directory, weights, *, allow_ffi=True):
-    library = directory / "libmemoryh-ggml-ffi.dylib"
+    library = directory / GGML_LIBRARY
     if allow_ffi and library.is_file() and not (directory / "memoryh-ggml").is_file():
         return [library, directory / weights]
     marker = directory / "memoryh-ggml-static-v1"
@@ -57,6 +70,9 @@ def new_run_settings():
         ("MEMORYH_ENCODER_MPS_DIR", "qwen-embedding-mps"),
         ("MEMORYH_YUANBAO_MPS_DIR", "yuanbao-mps-sdpa"),
     ):
+        role = "EMBED" if key == "MEMORYH_ENCODER_MPS_DIR" else "RERANK"
+        if os.environ.get(f"MEMORYH_{role}_BASE_URL"):
+            continue
         override = os.environ.get(key)
         if override is not None:
             if override:
@@ -125,9 +141,7 @@ def start_worker(binary, initial_store, address, settings, log, *, recall_limits
         **settings,
         MEMORYH_SPLITTER_ADDR=address,
         MEMORYH_SCANN_EXACT_THRESHOLD="19999",
-        MEMORYH_SCANN_LIB=str(
-            ROOT / "target/scann-eval/deps/build/libscann_core.dylib"
-        ),
+        MEMORYH_SCANN_LIB=str(scann_library()),
     )
     for key in ("MEMORYH_ENCODER_MPS_DIR", "MEMORYH_MAIN_CANDIDATES",
                 "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS"):
@@ -137,7 +151,7 @@ def start_worker(binary, initial_store, address, settings, log, *, recall_limits
     return subprocess.Popen(
         [
             binary, initial_store, ROOT / "target/memoryh-models",
-            ROOT / "target/ort-cpu/build/Release/libonnxruntime.1.32.0.dylib", *map(str, recall_limits),
+            ort_library(), *map(str, recall_limits),
         ],
         text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env,
     )
@@ -336,9 +350,15 @@ def main(prepare_only):
     models = ROOT / "target/memoryh-models"
     paths = [
         models / "qwen/tokenizer.json", models / "yuanbao/tokenizer.json",
-        bench.DEPS / "build/libscann_core.dylib",
-        ROOT / "target/ort-cpu/build/Release/libonnxruntime.1.32.0.dylib",
+        scann_library(),
     ]
+    remote_embed = bool(os.environ.get("MEMORYH_EMBED_BASE_URL"))
+    remote_rank = bool(os.environ.get("MEMORYH_RERANK_BASE_URL"))
+    # Preserve existing frozen Mac manifests; HTTP-only workers need just the tokenizers.
+    cpu_encoder = not (remote_embed or settings.get("MEMORYH_ENCODER_MPS_DIR"))
+    cpu_ranker = not (remote_rank or settings.get("MEMORYH_YUANBAO_MPS_DIR"))
+    if cpu_encoder or cpu_ranker or prior and not (remote_embed or remote_rank) and any("onnxruntime" in p for p in prior["runtime_sha256"]):
+        paths.append(ort_library())
     if needs_bundled_splitter():
         paths.extend([models / "splitter" / bench.GGUF, bench.DEPS / "llama/llama-server"])
     # Frozen binaries only select protocols they supported when first built.
@@ -350,12 +370,14 @@ def main(prepare_only):
         manifest["ggml_protocol"] = 1
 
     mps = Path(settings.get("MEMORYH_YUANBAO_MPS_DIR", ROOT / "target/yuanbao-mps"))
-    if knows_ggml and ((mps / "memoryh-ggml").is_file() or
-                       (knows_ffi and (mps / "libmemoryh-ggml-ffi.dylib").is_file())):
+    if remote_rank:
+        manifest["reranker"] = "Yuanbao HTTP"
+    elif knows_ggml and ((mps / "memoryh-ggml").is_file() or
+                       (knows_ffi and (mps / GGML_LIBRARY).is_file())):
         paths.extend(ggml_assets(mps, "yuanbao.gguf", allow_ffi=knows_ffi))
-        if knows_ffi and (mps / "libmemoryh-ggml-ffi.dylib").is_file():
-            paths.append(mps / "libmemoryh-ggml-ffi.dylib")
-        manifest["reranker"] = "Yuanbao ggml-metal"
+        if knows_ffi and (mps / GGML_LIBRARY).is_file():
+            paths.append(mps / GGML_LIBRARY)
+        manifest["reranker"] = "Yuanbao ggml-metal" if sys.platform == "darwin" else "Yuanbao ggml-cuda"
     else:
         worker = "yuanbao-mps-v2" if (mps / "yuanbao-mps-v2").is_file() else "yuanbao-mps"
         if not prior or prior.get("mps_protocol") == 3:
@@ -363,13 +385,15 @@ def main(prepare_only):
             if (mps / "yuanbao-mps-sdpa").is_file():
                 worker = "yuanbao-mps-sdpa"
         paths.extend([mps / worker, mps / f"{worker}.pt"])
-    if encoder := settings.get("MEMORYH_ENCODER_MPS_DIR"):
+    if remote_embed:
+        manifest["encoder"] = "Qwen HTTP"
+    elif encoder := settings.get("MEMORYH_ENCODER_MPS_DIR"):
         directory = Path(encoder)
         if knows_ggml and ((directory / "memoryh-ggml").is_file() or
-                           (knows_ffi and (directory / "libmemoryh-ggml-ffi.dylib").is_file())):
+                           (knows_ffi and (directory / GGML_LIBRARY).is_file())):
             paths.extend(ggml_assets(directory, "qwen-embedding.gguf", allow_ffi=knows_ffi))
-            if knows_ffi and (directory / "libmemoryh-ggml-ffi.dylib").is_file():
-                paths.append(directory / "libmemoryh-ggml-ffi.dylib")
+            if knows_ffi and (directory / GGML_LIBRARY).is_file():
+                paths.append(directory / GGML_LIBRARY)
         else:
             worker = "qwen-embedding-mps"
             if not prior or prior.get("embedding_protocol") == 2:

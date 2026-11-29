@@ -63,3 +63,46 @@ class GenerationRoutingTest(unittest.TestCase):
                 self.assertEqual(search(), [])
             finally:
                 store.close()
+
+
+class HostInferenceTest(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("MEMORYH_TEST_GGML_DIR"), "requires the Python extension, ScaNN and tokenizers")
+    def test_host_inference_with_only_tokenizers(self):
+        from memoryh_store import QwenStore
+
+        assets = Path(os.environ["MEMORYH_TEST_GGML_DIR"])
+        observed = set()
+
+        def embed(request):
+            observed.add("embedding")
+            self.assertGreater(request["timeout_s"], 0)
+            for text in request["texts"]:
+                if text.startswith("assistant:"):
+                    self.assertIn("…", text)
+                    self.assertTrue(text.endswith("tail"))
+            return [[2.] + [0.] * 1023 for _ in request["texts"]]
+
+        def rank(request):
+            observed.add("rerank")
+            self.assertTrue(request["instruction"])
+            return [7. if "needle" in doc else -2. for _, doc in request["pairs"]]
+
+        def plan(request):
+            return {"intent": "lookup", "keywords": ["needle", "item"],
+                    "subquestions": [], "bridge_needed": False}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"MEMORYH_DERIVED_VIEWS": "0"}):
+            calls = {role: ("remote_api", cb) for role, cb in [("embedding", embed), ("rerank", rank), ("plan", plan)]}
+            store = QwenStore(tmp, assets / "qwen", assets / "yuanbao", Path(tmp) / "absent-ort", callbacks=calls)
+            try:
+                text = "assistant: needle " + "notes " * 1500 + "tail"
+                store.apply([("raw", "D0:0", "2025-01-01", text, None),
+                             ("later", "D1:0", "2025-08-01", "user: future needle", None)])
+                result = store.search("Which needle?", 3, question_date="2025-02-01")
+                self.assertEqual([r[0] for r in result], ["raw"])
+                self.assertIn(text, result[0])
+                self.assertEqual(observed, {"embedding", "rerank"})
+                store.retract("D0:0", "raw")
+                self.assertEqual(store.search("Which needle?", 3, question_date="2025-02-01"), [])
+            finally:
+                store.close()

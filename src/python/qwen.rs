@@ -1,6 +1,6 @@
 use super::{Write, mutations, python_error};
 use crate::qwen::{
-    QueryContext, QwenModels, QwenStore,
+    EmbeddingAdapter, FP16_MARKER, QueryContext, QwenModels, QwenStore, RerankAdapter,
     llm::{CompletionError, LlmAdapter, LlmRole, ResourceKind, StructuredRequest},
     session_date,
 };
@@ -16,6 +16,49 @@ use std::path::PathBuf;
 struct PythonAdapter {
     resource: ResourceKind,
     callback: Py<PyAny>,
+}
+
+impl EmbeddingAdapter for PythonAdapter {
+    fn resource_kind(&self) -> ResourceKind {
+        self.resource
+    }
+    fn marker(&self) -> &'static str {
+        FP16_MARKER
+    }
+    fn embed(&self, texts: &[&str], timeout: std::time::Duration) -> crate::Result<Vec<Vec<f32>>> {
+        Python::try_attach(|py| -> PyResult<_> {
+            let request = PyDict::new(py);
+            request.set_item("texts", texts.to_vec())?;
+            request.set_item("timeout_s", timeout.as_secs_f64())?;
+            self.callback.call1(py, (request,))?.extract(py)
+        })
+        .ok_or_else(|| crate::inference::inference_error("Python interpreter unavailable"))?
+        .map_err(crate::inference::inference_error)
+    }
+}
+impl RerankAdapter for PythonAdapter {
+    fn resource_kind(&self) -> ResourceKind {
+        self.resource
+    }
+    fn is_yuanbao(&self) -> bool {
+        true
+    }
+    fn score(
+        &self,
+        instruction: &str,
+        pairs: &[(&str, &str)],
+        timeout: std::time::Duration,
+    ) -> crate::Result<Vec<f32>> {
+        Python::try_attach(|py| -> PyResult<_> {
+            let request = PyDict::new(py);
+            request.set_item("instruction", instruction)?;
+            request.set_item("pairs", pairs.to_vec())?;
+            request.set_item("timeout_s", timeout.as_secs_f64())?;
+            self.callback.call1(py, (request,))?.extract(py)
+        })
+        .ok_or_else(|| crate::inference::inference_error("Python interpreter unavailable"))?
+        .map_err(crate::inference::inference_error)
+    }
 }
 
 impl LlmAdapter for PythonAdapter {
@@ -69,6 +112,7 @@ impl PyQwenStore {
         threads: usize,
         callbacks: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        let (mut embedding, mut rerank) = (None, None);
         let mut overrides = Vec::new();
         let mut default = None;
         for (key, val) in callbacks.into_iter().flat_map(|callbacks| callbacks.iter()) {
@@ -84,6 +128,13 @@ impl PyQwenStore {
             }
             let adapter = PythonAdapter { resource, callback };
             match name.as_str() {
+                "embedding" => {
+                    embedding =
+                        Some(std::sync::Arc::new(adapter) as std::sync::Arc<dyn EmbeddingAdapter>)
+                }
+                "rerank" => {
+                    rerank = Some(std::sync::Arc::new(adapter) as std::sync::Arc<dyn RerankAdapter>)
+                }
                 "default" => default = Some(adapter),
                 "plan" => overrides.push((LlmRole::Plan, adapter)),
                 "followup" => overrides.push((LlmRole::FollowUp, adapter)),
@@ -93,7 +144,9 @@ impl PyQwenStore {
             }
         }
         py.detach(move || {
-            let models = QwenModels::load(encoder, reranker, runtime, threads)?;
+            let models = QwenModels::load_with_adapters(
+                &encoder, &reranker, &runtime, threads, None, embedding, rerank,
+            )?;
             let mut router = models.llm_router().clone();
             if let Some(adapter) = default {
                 router = router.with_default(adapter);

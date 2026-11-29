@@ -1,7 +1,12 @@
 //! Local Qwen semantic recall, independent keyword recall and cross-encoder reranking.
 mod distilled;
 pub use distilled::{DistilledKind, DistilledMeta, FacetDomain};
+mod adapters;
 mod encoder;
+pub use adapters::{
+    EmbeddingAdapter, FP16_MARKER, HttpEmbeddingAdapter, HttpRerankAdapter, RerankAdapter,
+    RerankBatch, RerankDialect,
+};
 mod evidence;
 mod hop;
 #[cfg(test)]
@@ -36,6 +41,47 @@ enum Reranker {
     Yuanbao(Box<yuanbao::Yuanbao>),
 }
 
+enum Scorer {
+    Local(Rankers),
+    Adapter(Arc<dyn RerankAdapter>, String),
+}
+impl Scorer {
+    fn score_timed<'a>(
+        &self,
+        pairs: &[(&str, usize)],
+        document: impl Fn(usize) -> &'a str,
+        cache: Option<(&yuanbao::TokenCache, &[Option<yuanbao::DocKey>])>,
+        elapsed: &mut Duration,
+        count: &mut usize,
+    ) -> Result<Vec<f32>> {
+        match self {
+            Self::Local(local) => local.score_timed(pairs, document, cache, elapsed, count),
+            Self::Adapter(adapter, instruction) => {
+                if pairs.is_empty() {
+                    return Ok(vec![]);
+                }
+                let now = Instant::now();
+                let _active = (adapter.resource_kind() == llm::ResourceKind::LocalGpu)
+                    .then(|| distilled::ACTIVITY.enter());
+                let scores = adapter.score_batch(
+                    instruction,
+                    RerankBatch {
+                        pairs,
+                        document: &document,
+                        cache,
+                    },
+                    adapters::TIMEOUT,
+                )?;
+                if scores.len() != pairs.len() || scores.iter().any(|s| !s.is_finite()) {
+                    return Err(inference_error("invalid rerank scores"));
+                }
+                *elapsed += now.elapsed();
+                *count += scores.len();
+                Ok(scores)
+            }
+        }
+    }
+}
 struct Rankers {
     preparer: Option<yuanbao::Preparer>,
     slots: Vec<Mutex<Option<Reranker>>>,
@@ -85,7 +131,8 @@ impl Rankers {
         if slot.is_none() {
             *slot = Some((self.load)()?);
         }
-        let _activity = distilled::ACTIVITY.enter();
+        let _activity = matches!(slot.as_ref(),Some(Reranker::Yuanbao(y)) if y.local_gpu())
+            .then(|| distilled::ACTIVITY.enter());
         let scores = match slot.as_mut().unwrap() {
             Reranker::Yuanbao(model) => model.forward(prepared.unwrap())?,
             Reranker::MiniLm(model) => model.score(
@@ -111,7 +158,9 @@ const MODEL_MARKER: &str = "QWEN3_EMBEDDING_06B_INT8_V2";
 #[derive(Clone)]
 pub struct QwenModels {
     encoder: Arc<Qwen3Embedding>,
-    reranker: Arc<Rankers>,
+    reranker: Arc<Scorer>,
+    ranker_dir: PathBuf,
+    instruction: String,
     splitter: splitter::Splitter,
     scann_library: PathBuf,
     recall: RecallOptions,
@@ -169,9 +218,65 @@ impl QwenModels {
         threads: usize,
         instruction: Option<&str>,
     ) -> Result<Self> {
+        Self::load_with_adapters(
+            encoder.as_ref(),
+            reranker.as_ref(),
+            runtime.as_ref(),
+            threads,
+            instruction,
+            None,
+            None,
+        )
+    }
+
+    pub fn with_embedding_adapter(mut self, adapter: impl EmbeddingAdapter + 'static) -> Self {
+        self.encoder = Arc::new(self.encoder.with_adapter(Arc::new(adapter)));
+        self
+    }
+    pub fn with_rerank_adapter(mut self, adapter: impl RerankAdapter + 'static) -> Result<Self> {
+        self.yuanbao = adapter.is_yuanbao();
+        self.aspect_limit = positive_setting(
+            "MEMORYH_ASPECT_CANDIDATES",
+            if self.yuanbao { 16 } else { 40 },
+        )?;
+        self.card_tokenizer = if self.yuanbao {
+            let (p, pinned, _) = yuanbao::Preparer::load(&self.ranker_dir, &self.instruction)?;
+            Some(p.card_tokenizer(pinned)?)
+        } else {
+            None
+        };
+        self.reranker = Arc::new(Scorer::Adapter(Arc::new(adapter), self.instruction.clone()));
+        Ok(self)
+    }
+    /// Resolve explicit host adapters before environment settings and local model loading.
+    pub fn load_with_adapters(
+        encoder: &Path,
+        reranker: &Path,
+        runtime: &Path,
+        threads: usize,
+        instruction: Option<&str>,
+        embedding: Option<Arc<dyn EmbeddingAdapter>>,
+        ranking: Option<Arc<dyn RerankAdapter>>,
+    ) -> Result<Self> {
+        if threads == 0 {
+            return Err(inference_error("thread count must be positive"));
+        }
+        let embedding = match embedding {
+            Some(a) => Some(a),
+            None => adapters::embedding_from_env()?,
+        };
+        let ranking = match ranking {
+            Some(a) => Some(a),
+            None => adapters::rerank_from_env(reranker)?,
+        };
+        let encoder = Arc::new(match embedding {
+            Some(a) => Qwen3Embedding::from_adapter(encoder, a)?,
+            None => Qwen3Embedding::load(encoder, runtime, threads)?,
+        });
+        let task_instruction = instruction.unwrap_or(MEMORY_INSTRUCTION).to_owned();
         let splitter = splitter::Splitter::from_env()?;
-        let runtime = runtime.as_ref();
-        let dir = reranker.as_ref().to_owned();
+        let ranker_path = reranker.to_owned();
+        let dir = ranker_path.clone();
         let runtime = runtime.to_owned();
         let instruction = instruction.map(str::to_owned);
         let rank_runtime = runtime.clone();
@@ -195,22 +300,42 @@ impl QwenModels {
                 },
             )
         };
-        let ranker = make()?;
-        let yuanbao = matches!(ranker, Reranker::Yuanbao(_));
-        Ok(Self {
-            encoder: Arc::new(Qwen3Embedding::load(encoder.as_ref(), &runtime, threads)?),
-            card_tokenizer: match &ranker {
-                Reranker::Yuanbao(model) => Some(model.card_tokenizer()?),
+        let (reranker, yuanbao, card_tokenizer) = if let Some(adapter) = ranking {
+            let yuanbao = adapter.is_yuanbao();
+            let card = if yuanbao {
+                let (p, pinned, _) = yuanbao::Preparer::load(reranker, &task_instruction)?;
+                Some(p.card_tokenizer(pinned)?)
+            } else {
+                None
+            };
+            (
+                Scorer::Adapter(adapter, task_instruction.clone()),
+                yuanbao,
+                card,
+            )
+        } else {
+            let first = make()?;
+            let card = match &first {
+                Reranker::Yuanbao(y) => Some(y.card_tokenizer()?),
                 _ => None,
-            },
-            yuanbao,
-            reranker: Arc::new(Rankers::new(
-                ranker,
-                make,
+            };
+            let yuanbao = card.is_some();
+            let slots =
                 positive_setting("MEMORYH_RERANKER_INSTANCES", if yuanbao { 2 } else { 1 })?
-                    .min(threads.max(1)),
-            )),
-
+                    .min(threads);
+            (
+                Scorer::Local(Rankers::new(first, make, slots)),
+                yuanbao,
+                card,
+            )
+        };
+        Ok(Self {
+            encoder,
+            card_tokenizer,
+            yuanbao,
+            reranker: Arc::new(reranker),
+            ranker_dir: ranker_path,
+            instruction: task_instruction,
             splitter,
             scann_library: ScannLibrary::default_path(),
             recall: RecallOptions::default(),
@@ -438,8 +563,14 @@ impl QwenStore {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut encoded =
-            encode_inputs(inputs.into_iter(), |texts| self.models.encoder.embed(texts))?;
+        let mut encoded = encode_inputs(inputs.into_iter(), |texts| {
+            let _active = self
+                .models
+                .encoder
+                .local_gpu()
+                .then(|| distilled::ACTIVITY.enter());
+            self.models.encoder.embed(texts)
+        })?;
         encoded.prepared = prepared;
         Ok(encoded)
     }
@@ -509,11 +640,10 @@ impl QwenStore {
             context,
         };
         let encode_whole = || {
-            let _gpu = distilled::ACTIVITY.enter();
             let now = Instant::now();
             self.models
                 .encoder
-                .embed(&[question])
+                .embed_queries(&[question.to_owned()])
                 .map(|v| (v, now.elapsed()))
         };
         let ((plan, split), (mut vectors, mut encode)) =
@@ -1096,7 +1226,7 @@ fn select_inventory(
     order: &mut Vec<usize>,
     window: InventoryWindow,
 ) -> InventorySelection {
-    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let mut result = InventorySelection::default();
     let Some(deadline) = Instant::now().checked_add(window.budget) else {
         result.fallback = Some("invalid inventory deadline".into());
@@ -1135,13 +1265,6 @@ fn select_inventory(
         })
         .collect();
     work.sort_by_key(|(priority, _, _)| *priority);
-    let pool = match splitter.router.inventory_pool() {
-        Ok(pool) => pool,
-        Err(e) => {
-            result.fallback = Some(e.to_string());
-            return result;
-        }
-    };
     let mut pending = Vec::new();
     let mut facts = vec![BTreeSet::new(); records.len()];
     'rounds: loop {
@@ -1159,29 +1282,51 @@ fn select_inventory(
         }
         for tier in round.chunk_by(|a, b| a.0 == b.0) {
             let round: Vec<_> = tier.iter().map(|item| item.1).collect();
-            let extracted = pool.install(|| {
-                round
-                    .par_chunks(4)
-                    .map(|group| {
-                        if Instant::now() >= deadline {
-                            return Ok(None);
-                        }
-                        let sources: Vec<_> = group
-                            .iter()
-                            .map(|&(i, text)| splitter::InventoryChunk {
-                                text,
-                                session: evidence::turn(&records[i].memory.key).map_or_else(
-                                    || context.header(&records[i]),
-                                    |(prefix, _, _)| prefix.to_owned(),
-                                ),
-                                day: context.date_of(&records[i]),
-                            })
-                            .collect();
-                        splitter.extract_group(asked, &sources, deadline).map(Some)
+            let retry_unsupported = pending.is_empty();
+            let extract = |group: &[(usize, &str)]| {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                let sources: Vec<_> = group
+                    .iter()
+                    .map(|&(i, text)| splitter::InventoryChunk {
+                        text,
+                        session: evidence::turn(&records[i].memory.key).map_or_else(
+                            || context.header(&records[i]),
+                            |(prefix, _, _)| prefix.to_owned(),
+                        ),
+                        day: context.date_of(&records[i]),
                     })
-                    .collect::<Vec<_>>()
+                    .collect();
+                splitter
+                    .extract_group(asked, &sources, deadline, retry_unsupported)
+                    .map(Some)
+            };
+            let groups: Vec<_> = round.chunks(4).collect();
+            let next = AtomicUsize::new(0);
+            let lane = || {
+                let mut done = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(group) = groups.get(i) else { break };
+                    done.push((i, extract(group)));
+                }
+                done
+            };
+            let mut extracted = std::thread::scope(|scope| {
+                let lanes = splitter
+                    .router
+                    .foreground_lanes(llm::LlmRole::Inventory)
+                    .min(groups.len());
+                let tasks: Vec<_> = (1..lanes).map(|_| scope.spawn(lane)).collect();
+                let mut items = lane();
+                for task in tasks {
+                    items.extend(task.join().expect("inventory extraction panicked"));
+                }
+                items
             });
-            for (group, answer) in round.chunks(4).zip(extracted) {
+            extracted.sort_unstable_by_key(|(i, _)| *i);
+            for (group, (_, answer)) in groups.into_iter().zip(extracted) {
                 let extracted = match answer {
                     Ok(Some(items)) => items,
                     Ok(None) => {
@@ -1204,19 +1349,9 @@ fn select_inventory(
             }
         }
     }
-    let decisions = match pool.install(|| splitter.identify_batch(asked, &pending, deadline)) {
-        Ok(decisions) => decisions,
-        Err(e) => {
-            result.fallback = Some(e.to_string());
-            return result;
-        }
-    };
-    for ((i, _), decision) in pending.into_iter().zip(decisions) {
-        if let Some(label) = decision {
-            facts[i].insert(label);
-        } else {
-            result.skipped_matches += 1;
-        }
+    let labels = splitter.identify_cluster(asked, &pending, deadline);
+    for ((i, _), label) in pending.into_iter().zip(labels) {
+        facts[i].insert(label);
     }
     result.budget_exhausted |= Instant::now() >= deadline;
     if facts.iter().all(BTreeSet::is_empty)
@@ -1411,14 +1546,52 @@ fn aspect_candidates(
 }
 
 fn bind_model(path: &Path, store: &Store, selected: &str) -> Result<()> {
-    for marker in [MPS_MARKER, Q8_MARKER, MODEL_MARKER] {
+    const CUSTOM: &str = "MEMORYH_EMBED_SPACE_";
+    let known = [MPS_MARKER, FP16_MARKER, Q8_MARKER, MODEL_MARKER];
+    let custom;
+    let selected = if known.contains(&selected) {
+        selected
+    } else {
+        if selected.is_empty()
+            || selected.len() > 160
+            || !selected
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(inference_error("invalid embedding space marker"));
+        }
+        custom = format!("{CUSTOM}{selected}");
+        &custom
+    };
+    for entry in std::fs::read_dir(path)? {
+        let name = entry?.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with(CUSTOM) && name != selected)
+        {
+            return Err(inference_error(
+                "existing store uses a different embedding space",
+            ));
+        }
+    }
+    let fp16 = matches!(selected, MPS_MARKER | FP16_MARKER);
+    for marker in [MPS_MARKER, FP16_MARKER, Q8_MARKER, MODEL_MARKER] {
+        if fp16 && matches!(marker, MPS_MARKER | FP16_MARKER) {
+            continue;
+        }
         if marker != selected && path.join(marker).try_exists()? {
             return Err(inference_error(
                 "existing store uses a different encoder precision; open it with its original model or re-encode in a new store",
             ));
         }
     }
-    let marker = path.join(selected);
+    let marker = if fp16 && path.join(MPS_MARKER).is_file() {
+        path.join(MPS_MARKER)
+    } else if fp16 && path.join(FP16_MARKER).is_file() {
+        path.join(FP16_MARKER)
+    } else {
+        path.join(selected)
+    };
     if store
         .index
         .retrieval
@@ -1531,6 +1704,28 @@ mod tests {
         assert!(!dir.path().join(MODEL_MARKER).exists());
     }
 
+    #[test]
+    fn portable_fp16_reopens_mac_stores_and_sidecars_in_both_directions() {
+        for (a, b) in [(FP16_MARKER, MPS_MARKER), (MPS_MARKER, FP16_MARKER)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path(), Options::default()).unwrap();
+            bind_model(dir.path(), &store, a).unwrap();
+            store
+                .apply_with_embeddings(
+                    &[Mutation::Put(Memory {
+                        id: "a".into(),
+                        key: "k".into(),
+                        source: String::new(),
+                        body: "a".into(),
+                    })],
+                    &[Some(&[1.; encoder::DIMENSION])],
+                )
+                .unwrap();
+            bind_model(dir.path(), &store, b).unwrap();
+            assert!(bind_model(dir.path(), &store, Q8_MARKER).is_err());
+            assert!(bind_model(dir.path(), &store, MODEL_MARKER).is_err());
+        }
+    }
     #[test]
     fn rejects_unmarked_vectors_even_with_a_matching_dimension() {
         let dir = tempfile::tempdir().unwrap();

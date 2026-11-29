@@ -35,7 +35,7 @@ pub struct ProviderConfig {
     pub max_completion_tokens: Option<bool>,
 }
 
-fn loopback(url: &Url) -> bool {
+pub(in crate::qwen) fn loopback(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
@@ -44,7 +44,7 @@ fn loopback(url: &Url) -> bool {
     }
 }
 
-fn endpoint(base: &str) -> Result<Url> {
+pub(in crate::qwen) fn endpoint(base: &str) -> Result<Url> {
     let url = Url::parse(base).map_err(|_| config_error("invalid provider base URL"))?;
     if !url.username().is_empty()
         || url.password().is_some()

@@ -766,6 +766,16 @@ pub(crate) fn normalize(values: impl Iterator<Item = f32>) -> Option<Vec<f32>> {
 }
 
 pub(crate) fn dot(left: &[f32], right: &[f32]) -> f32 {
+    assert_eq!(left.len(), right.len());
+    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx2") {
+        // The feature check above precedes every call into the AVX2 kernel.
+        return unsafe { dot_avx2(left, right) };
+    }
+    #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        return unsafe { dot_neon(left, right) };
+    }
     let mut sums = [0.; 8];
     let mut a = left.chunks_exact(8);
     let mut b = right.chunks_exact(8);
@@ -780,6 +790,71 @@ pub(crate) fn dot(left: &[f32], right: &[f32]) -> f32 {
             .zip(b.remainder())
             .map(|(a, b)| a * b)
             .sum::<f32>()
+}
+
+#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_avx2(left: &[f32], right: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut sums = [_mm256_setzero_ps(); 4];
+    let mut a = left.chunks_exact(32);
+    let mut b = right.chunks_exact(32);
+    for (x, y) in a.by_ref().zip(b.by_ref()) {
+        for (i, sum) in sums.iter_mut().enumerate() {
+            // Each input chunk contains four complete unaligned eight-float lanes.
+            let (u, v) = unsafe {
+                (
+                    _mm256_loadu_ps(x.as_ptr().add(i * 8)),
+                    _mm256_loadu_ps(y.as_ptr().add(i * 8)),
+                )
+            };
+            *sum = _mm256_add_ps(*sum, _mm256_mul_ps(u, v));
+        }
+    }
+    let mut lanes = [0.; 8];
+    unsafe {
+        _mm256_storeu_ps(
+            lanes.as_mut_ptr(),
+            _mm256_add_ps(
+                _mm256_add_ps(sums[0], sums[1]),
+                _mm256_add_ps(sums[2], sums[3]),
+            ),
+        )
+    };
+    lanes.iter().sum::<f32>()
+        + a.remainder()
+            .iter()
+            .zip(b.remainder())
+            .map(|(x, y)| x * y)
+            .sum::<f32>()
+}
+#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn dot_neon(left: &[f32], right: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let mut sums = [vdupq_n_f32(0.); 4];
+    let mut a = left.chunks_exact(16);
+    let mut b = right.chunks_exact(16);
+    for (x, y) in a.by_ref().zip(b.by_ref()) {
+        for (i, sum) in sums.iter_mut().enumerate() {
+            let (u, v) = unsafe {
+                (
+                    vld1q_f32(x.as_ptr().add(i * 4)),
+                    vld1q_f32(y.as_ptr().add(i * 4)),
+                )
+            };
+            *sum = vaddq_f32(*sum, vmulq_f32(u, v));
+        }
+    }
+    vaddvq_f32(vaddq_f32(
+        vaddq_f32(sums[0], sums[1]),
+        vaddq_f32(sums[2], sums[3]),
+    )) + a
+        .remainder()
+        .iter()
+        .zip(b.remainder())
+        .map(|(x, y)| x * y)
+        .sum::<f32>()
 }
 
 fn ranked<'a>(scores: impl IntoIterator<Item = (&'a str, f64)>, limit: usize) -> Vec<String> {

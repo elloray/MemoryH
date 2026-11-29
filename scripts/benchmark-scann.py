@@ -119,7 +119,9 @@ def prepare(models, example="scann_benchmark", target_dir=None):
             ROOT / "target/ort-cpu/build/Release/libonnxruntime.1.32.0.dylib",
         )
     )
-    if not runtime.is_file():
+    uses_ort = (not (os.getenv("MEMORYH_EMBED_BASE_URL") or os.getenv("MEMORYH_ENCODER_MPS_DIR")) or
+                not (os.getenv("MEMORYH_RERANK_BASE_URL") or os.getenv("MEMORYH_YUANBAO_MPS_DIR")))
+    if uses_ort and not runtime.is_file():
         if "ONNX_RUNTIME_LIB" in os.environ or platform.system() != "Darwin":
             raise ValueError(
                 "Set ONNX_RUNTIME_LIB to the local CPU ONNX Runtime library"

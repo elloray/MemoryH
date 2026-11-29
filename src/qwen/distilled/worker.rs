@@ -463,9 +463,14 @@ impl State {
                 .iter()
                 .flat_map(|window| window.items.iter().map(|(s, _)| s.as_str()))
                 .collect();
-            let Some(vectors) =
-                ACTIVITY.idle(worker.stop, || worker.models.encoder.embed(&texts))?
-            else {
+            let encode = || worker.models.encoder.embed(&texts);
+            let Some(vectors) = (if worker.models.encoder.local_gpu() {
+                ACTIVITY.idle(worker.stop, encode)?
+            } else if worker.stop.load(Ordering::Acquire) {
+                None
+            } else {
+                Some(encode()?)
+            }) else {
                 return Ok(());
             };
             self.replace(batch, &vectors, end)?;

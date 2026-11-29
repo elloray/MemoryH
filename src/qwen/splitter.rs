@@ -7,10 +7,8 @@ use super::llm::{
 };
 use crate::{Error, Result};
 
-use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
     net::SocketAddr,
     time::{Duration, Instant},
 };
@@ -28,42 +26,36 @@ const INSTRUCTION: &str = concat!(
     "单个事实，或只有一种收录条件的清点题，subquestions 必须是空数组。清点题若明确并列两种动作或状态，分别检索各自的证据。不要生成背景知识、同义追问或后续任务。",
     "subquestions 为零或二至四条，不补充事实。keywords 写二至四个同语言的核心实体、简称或同义词。英文名词用单数，补充说话者可能使用的另一种动作或身份表达，不写 count 等问题类型，不猜答案。",
 );
-const FACT_INSTRUCTION: &str = concat!(
-    "Read these numbered sentences. An inventory asks for a list of specific items. ",
-    "For each evidence sentence, copy all the individual item names from that sentence into its items array. ",
-    "For example, if the text says 'I own a red tent, a two-room tent and a camping hammock', the array is ['red tent','two-room tent','camping hammock']. ",
-    "If the question asks how many, still extract the names. Never put a general category or a number in items. ",
-    "Decide each numbered sentence independently. Mark confirmed only when its owner, kind and state match the question. ",
-    "If asked what remains to do, confirm an explicitly outstanding action and mark an already completed action excluded. ",
-    "For example, for errands still to pick up, 'I already picked up my parcel' is excluded. ",
-    "For single-day events only, copy the occurrence day into event_day. Leave event_day empty for possessions.",
-);
+macro_rules! inventory_protocol {
+    () => { r#"Answer the inventory question by extracting concrete names that literally appear in the supplied sentences. Sources start at zero. Output {"facts":[[source,["name","another name"],"confirmed","event_day"]]} in compact JSON. Example: "I bought an oak dining table and a reading chair yesterday." for purchased furniture yields {"facts":[[0,["oak dining table","reading chair"],"confirmed",""]]}. A specific identified model answers a 'what' question. For errands still to do, include items that remain outstanding and exclude items already collected. For a single-day activity copy its occurrence day verbatim; for possessions always use "". If no sentence matches, return {"facts":[]}. Never invent names or dates."# };
+}
+const FACT_INSTRUCTION: &str = inventory_protocol!();
 const SHORT_FACT_INSTRUCTION: &str = concat!(
-    "从多条各自独立的原句中，清点已经符合问题条件的物品或活动。每个结果给出原句编号 source（从 0 开始）和原句中的名称 mention。",
-    "mention 必须是所问类别的物品或活动的具体名词短语。举例：‘昨天买了两把蓝伞’清点购买物时摘‘蓝伞’，日期、地点、用途都不是物品。",
-    "保留同一实例在不同原句中的提及，稍后统一去重。类别、主体和状态都符合问题才标 confirmed。问已发生则排除仅有计划，问待办理则保留明确未完成的实例。否定、类别不符或仅有建议标 excluded。",
-    "event_day 仅限已发生的单日活动，逐字摘取该句的发生日。原句说昨天就写昨天，不换算成会话日期。其他情况填空字符串。无符合项返回空数组。",
+    inventory_protocol!(),
+    " Keep each independent source's mention on its own row."
 );
-const MATCH_INSTRUCTION: &str = "For each comparison return the ID of an earlier item only if both describe the very same instance. Otherwise return 0. Use the label, quote, session and occurrence date. Distinguish separate possessions and recurring events.";
+const MATCH_INSTRUCTION: &str = "Cluster the confirmed inventory items within each date/domain bucket. Rows contain [ID,name,quote,session,event day]. Return one group ID per row in input order. Use the earliest ID of the very same instance within its bucket, otherwise its own ID. Distinct possessions, recurring events and items enumerated together stay separate.";
 
 pub(super) struct InventoryFact {
     label: String,
     quote: String,
     session: String,
     event_day: Option<Date>,
-    terms: HashSet<String>,
     folded_label: String,
 }
 
 impl InventoryFact {
     pub(super) fn new(label: &str, quote: &str, session: &str, event_day: Option<Date>) -> Self {
         Self {
-            terms: match_terms(label, quote),
-            folded_label: crate::retrieval::normalized_text(label)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase(),
+            folded_label: {
+                let normalized = crate::retrieval::normalized_text(label).to_lowercase();
+                let name = normalized
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty() && !matches!(*w, "a" | "an" | "the"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if name.is_empty() { normalized } else { name }
+            },
             label: label.into(),
             quote: quote.into(),
             session: session.into(),
@@ -83,13 +75,11 @@ pub(super) struct InventoryChunk<'a> {
     pub day: Option<Date>,
 }
 
-impl InventoryChunk<'_> {
-    fn single_sentence(&self) -> bool {
-        let text = self.text.trim();
-        text.len() <= 480
-            && text.ends_with(['.', '?', '!', '。', '？', '！'])
-            && evidence_sentences(text).nth(1).is_none()
-    }
+pub(super) fn single_sentence(text: &str) -> bool {
+    let text = text.trim();
+    text.len() <= 480
+        && text.ends_with(['.', '?', '!', '。', '？', '！'])
+        && evidence_sentences(text).nth(1).is_none()
 }
 
 enum Passages {
@@ -191,18 +181,58 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
         query: &str,
         chunks: &[InventoryChunk<'_>],
         deadline: Instant,
+        retry_unsupported: bool,
     ) -> Result<Vec<ExtractedChunk>> {
-        // Every short original has its own source index in the grouped response.
-        if chunks.len() > 1 && chunks.iter().all(InventoryChunk::single_sentence) {
+        if chunks.len() > 1 {
+            // Ground each generated item against one sentence, then scatter the
+            // evidence back to its original chunk even when the group mixes lengths.
+            let short = chunks.iter().all(|c| single_sentence(c.text));
+            let mut sentences = Vec::new();
+            let mut owners = Vec::new();
+            for (owner, chunk) in chunks.iter().enumerate() {
+                for text in evidence_sentences(chunk.text) {
+                    owners.push(owner);
+                    sentences.push(InventoryChunk {
+                        text,
+                        session: chunk.session.clone(),
+                        day: chunk.day,
+                    });
+                }
+            }
+            if sentences.is_empty() {
+                return Ok(chunks
+                    .iter()
+                    .map(|_| ExtractedChunk::Verified(Vec::new()))
+                    .collect());
+            }
+            let protocol = if short {
+                Passages::SeparateOriginals
+            } else {
+                Passages::OneOriginal
+            };
             match self.indexed_facts(
-                Passages::SeparateOriginals,
+                protocol,
                 query,
-                chunks,
+                &sentences,
                 deadline,
                 self.chunk_timeout.saturating_mul(2),
             ) {
-                Ok(groups) => {
-                    return Ok(groups.into_iter().map(ExtractedChunk::Verified).collect());
+                Ok((items, unsupported))
+                    if retry_unsupported
+                        && unsupported
+                        && items.iter().all(Vec::is_empty)
+                        && deadline.saturating_duration_since(Instant::now())
+                            >= self.chunk_timeout =>
+                {
+                    // The model named evidence but assigned it to the wrong sentence.
+                    // Ask about the individual originals, preserving their ownership.
+                }
+                Ok((items, _)) => {
+                    let mut found: Vec<Vec<_>> = (0..chunks.len()).map(|_| Vec::new()).collect();
+                    for (owner, items) in owners.into_iter().zip(items) {
+                        found[owner].extend(items);
+                    }
+                    return Ok(found.into_iter().map(ExtractedChunk::Verified).collect());
                 }
                 Err(CompletionError::Failed(error)) => return Err(error),
                 Err(CompletionError::Truncated)
@@ -216,7 +246,7 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
             }
         }
         chunks
-            .par_iter()
+            .iter()
             .map(
                 |c| match self.extract_chunk(query, c.text, &c.session, c.day, deadline) {
                     Ok(items) => Ok(ExtractedChunk::Verified(items)),
@@ -236,16 +266,10 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
         chunks: &[InventoryChunk<'_>],
         deadline: Instant,
         cap: Duration,
-    ) -> std::result::Result<Vec<Vec<InventoryFact>>, CompletionError> {
-        let (instruction, field, value) = match kind {
-            Passages::OneOriginal => (
-                FACT_INSTRUCTION,
-                "items",
-                json!({"type":"array","items":{"type":"string"}}),
-            ),
-            Passages::SeparateOriginals => {
-                (SHORT_FACT_INSTRUCTION, "mention", json!({"type":"string"}))
-            }
+    ) -> std::result::Result<(Vec<Vec<InventoryFact>>, bool), CompletionError> {
+        let instruction = match kind {
+            Passages::OneOriginal => FACT_INSTRUCTION,
+            Passages::SeparateOriginals => SHORT_FACT_INSTRUCTION,
         };
         let passages: Vec<_> = chunks
             .iter()
@@ -253,52 +277,79 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
             .map(|(i, c)| json!({"source":i,"date":c.day.map(|d| d.to_string()),"text":c.text}))
             .collect();
         let input = json!({"question":query,"passages":passages});
-        let schema = json!({"type":"object","properties":{"facts":{"type":"array","items":{"type":"object",
-            "properties":{"source":{"type":"integer","minimum":0,"maximum":chunks.len()-1},
-            (field):value,"status":{"type":"string","enum":["confirmed","excluded"]},"event_day":{"type":"string"}},
-            "required":["source",field,"status","event_day"],"additionalProperties":false}}},
+        let indices = (0..chunks.len())
+            .map(|i| format!("\"{i}\""))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let grammar = format!(
+            r#"root ::= "{{\"facts\":[" (fact ("," fact)*)? "]}}"
+fact ::= "[" source ",[" name ("," name)* "],\"confirmed\"," day "]"
+source ::= {indices}
+name ::= "\"" char+ "\""
+day ::= "\"" char{{0,32}} "\""
+char ::= [^"\\\x00-\x1F] | "\\" ["\\/bfnrt]
+"#
+        );
+        let schema = json!({"type":"object","properties":{"facts":{"type":"array","items":{
+            "type":"array","minItems":4,"maxItems":4,"items":[
+                {"type":"integer","minimum":0,"maximum":chunks.len()-1},
+                {"type":"array","items":{"type":"string"}},
+                {"type":"string","enum":["confirmed","excluded"]},{"type":"string"}]}}},
             "required":["facts"],"additionalProperties":false});
         let result = self.complete(
             LlmRole::Inventory,
             instruction,
             &input.to_string(),
-            schema,
+            SchemaSpec::Compact {
+                schema,
+                grammar,
+                fields: &["source", "items", "status", "event_day"],
+            },
             768,
             Some((deadline, cap)),
         )?;
         let mut found: Vec<Vec<_>> = (0..chunks.len()).map(|_| Vec::new()).collect();
+        let mut unsupported = false;
         for item in result["facts"]
             .as_array()
             .ok_or_else(|| CompletionError::failed("missing facts"))?
         {
-            let i = item["source"]
+            // Built-in dialects use tuples or named objects. Older host callbacks
+            // can also supply a single exact mention in the former object format.
+            let (source, names, status, span) = if let Some(parts) = item.as_array() {
+                let [source, names, status, span] = parts.as_slice() else {
+                    return Err(CompletionError::failed("invalid inventory tuple"));
+                };
+                (source, names.as_array().map(Vec::as_slice), status, span)
+            } else {
+                let names = item["items"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .or_else(|| item.get("mention").map(std::slice::from_ref));
+                (&item["source"], names, &item["status"], &item["event_day"])
+            };
+            let i = source
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|&n| n < chunks.len())
                 .ok_or_else(|| CompletionError::failed("invalid inventory source"))?;
-            let c = &chunks[i];
-            if item["status"] != "confirmed" {
+            if status != "confirmed" {
                 continue;
             }
-            let names = match kind {
-                Passages::OneOriginal => item[field]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .ok_or_else(|| CompletionError::failed("missing inventory items"))?,
-                Passages::SeparateOriginals => std::slice::from_ref(&item[field]),
-            };
-            let day = item["event_day"]
+            let names = names.ok_or_else(|| CompletionError::failed("missing inventory items"))?;
+            let c = &chunks[i];
+            let day = span
                 .as_str()
                 .and_then(|span| extracted_day(span, c.text, c.day));
-            for mention in names
-                .iter()
-                .filter_map(Value::as_str)
-                .filter_map(|m| verbatim_mention(c.text, m))
-            {
-                found[i].push(InventoryFact::new(mention, c.text.trim(), &c.session, day));
+            for mention in names.iter().filter_map(Value::as_str) {
+                if let Some(name) = verbatim_mention(c.text, mention) {
+                    found[i].push(InventoryFact::new(name, c.text.trim(), &c.session, day));
+                } else {
+                    unsupported = true;
+                }
             }
         }
-        Ok(found)
+        Ok((found, unsupported))
     }
 
     pub(super) fn extract_chunk(
@@ -319,7 +370,7 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
         if sentences.is_empty() {
             return Ok(Vec::new());
         }
-        let items = self.indexed_facts(
+        let (items, _) = self.indexed_facts(
             Passages::OneOriginal,
             query,
             &sentences,
@@ -338,6 +389,11 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
         max_tokens: u32,
         deadline: Option<(Instant, Duration)>,
     ) -> std::result::Result<Value, CompletionError> {
+        let _lane = if role == LlmRole::Inventory {
+            Some(self.router.inventory_permit(deadline.map(|d| d.0))?)
+        } else {
+            None
+        };
         let adapter = self.router.adapter(role);
         let _query = (role != LlmRole::Distill
             && adapter.resource_kind() == ResourceKind::LocalGpu)
@@ -394,44 +450,6 @@ pub(super) fn chunks(mut body: &str) -> impl Iterator<Item = &str> {
         body = rest;
         Some(chunk)
     })
-}
-
-// Only discriminating words are useful when shortlisting previous instances.
-fn match_terms(label: &str, quote: &str) -> HashSet<String> {
-    const STOP_WORDS: &[&str] = &[
-        "the",
-        "and",
-        "for",
-        "was",
-        "that",
-        "this",
-        "with",
-        "have",
-        "from",
-        "some",
-        "my",
-        "of",
-        "to",
-        "in",
-        "an",
-        "at",
-        "on",
-        "it",
-        "is",
-        "today",
-        "yesterday",
-        "我的",
-        "一个",
-        "已经",
-        "今天",
-        "昨天",
-    ];
-    let text = crate::retrieval::normalized_text(&format!("{label} {quote}")).into_owned();
-    crate::retrieval::tokenize(&text)
-        .into_iter()
-        .filter(|term| term.chars().count() >= 2 && !STOP_WORDS.contains(term))
-        .map(str::to_owned)
-        .collect()
 }
 
 /// Return the literal source span. Chinese names sometimes lose the particle

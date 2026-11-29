@@ -1,5 +1,5 @@
 //! Role-based routing for structured generation. Retrieval and evidence validation live in Rust.
-mod http;
+pub(super) mod http;
 mod schema;
 
 use crate::{Error, Result};
@@ -130,7 +130,7 @@ struct RemoteSlots {
     wake: Condvar,
 }
 
-struct RemotePermit<'a>(&'a RemoteSlots);
+pub(super) struct RemotePermit<'a>(&'a RemoteSlots);
 
 impl Drop for RemotePermit<'_> {
     fn drop(&mut self) {
@@ -144,8 +144,8 @@ pub struct ModelRouter {
     default: Arc<dyn LlmAdapter>,
     roles: HashMap<LlmRole, Arc<dyn LlmAdapter>>,
     remote_limit: usize,
-    inventory_limit: usize,
-    inventory_pool: Arc<std::sync::OnceLock<Result<rayon::ThreadPool>>>,
+    inventory_limit: Option<usize>,
+    inventory_slots: Arc<RemoteSlots>,
     remote_slots: Arc<RemoteSlots>,
 }
 
@@ -155,8 +155,8 @@ impl ModelRouter {
             default: Arc::new(default),
             roles: HashMap::new(),
             remote_limit: 2,
-            inventory_limit: 4,
-            inventory_pool: Default::default(),
+            inventory_limit: None,
+            inventory_slots: Default::default(),
             remote_slots: Default::default(),
         }
     }
@@ -172,20 +172,39 @@ impl ModelRouter {
         if !(1..=64).contains(&limit) {
             return Err(config_error("inventory concurrency must be 1..64"));
         }
-        self.inventory_limit = limit;
-        self.inventory_pool = Default::default();
+        self.inventory_limit = Some(limit);
         Ok(self)
     }
-    pub(super) fn inventory_pool(&self) -> Result<&rayon::ThreadPool> {
-        self.inventory_pool
-            .get_or_init(|| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(self.inventory_limit)
-                    .build()
-                    .map_err(config_error)
-            })
-            .as_ref()
-            .map_err(config_error)
+    pub fn foreground_lanes(&self, role: LlmRole) -> usize {
+        let default = if self.adapter(role).resource_kind() == ResourceKind::LocalGpu {
+            2
+        } else {
+            8
+        };
+        if role == LlmRole::Inventory {
+            self.inventory_limit.unwrap_or(default)
+        } else {
+            default
+        }
+    }
+    pub(super) fn inventory_permit(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> std::result::Result<RemotePermit<'_>, CompletionError> {
+        let slots = &self.inventory_slots;
+        let mut active = slots.active.lock().unwrap();
+        while *active >= self.foreground_lanes(LlmRole::Inventory) {
+            active = if let Some(end) = deadline {
+                let wait = end
+                    .checked_duration_since(std::time::Instant::now())
+                    .ok_or(CompletionError::Timeout)?;
+                slots.wake.wait_timeout(active, wait).unwrap().0
+            } else {
+                slots.wake.wait(active).unwrap()
+            };
+        }
+        *active += 1;
+        Ok(RemotePermit(slots))
     }
     pub fn with_distill_concurrency(mut self, limit: usize) -> Result<Self> {
         if !(1..=64).contains(&limit) {
@@ -265,6 +284,12 @@ impl ModelRouter {
         let slots = get("MEMORYH_INVENTORY_CONCURRENCY")?.or(
             if router.adapter(LlmRole::Inventory).resource_kind() == ResourceKind::LocalGpu {
                 get("MEMORYH_SPLITTER_SLOTS")?
+                    .map(|s| {
+                        s.parse::<usize>()
+                            .map(|n| n.min(2).to_string())
+                            .map_err(config_error)
+                    })
+                    .transpose()?
             } else {
                 None
             },

@@ -31,6 +31,7 @@ pub struct Qwen3Embedding {
 }
 
 enum Backend {
+    Adapter(std::sync::Arc<dyn super::EmbeddingAdapter>),
     Cpu(CpuPool),
     Metal(MetalPool),
 }
@@ -97,7 +98,7 @@ struct EmbeddingSession {
 }
 
 impl Qwen3Embedding {
-    pub fn load(dir: &Path, runtime: &Path, threads: usize) -> Result<Self> {
+    fn tokenizer(dir: &Path) -> Result<(Tokenizer, u32)> {
         let mut tokenizer =
             Tokenizer::from_file(dir.join("tokenizer.json")).map_err(inference_error)?;
         let pad = "<|endoftext|>";
@@ -111,6 +112,35 @@ impl Qwen3Embedding {
             }))
             .map_err(inference_error)?;
         tokenizer.with_padding(None);
+        Ok((tokenizer, pad_id))
+    }
+    pub(super) fn from_adapter(
+        dir: &Path,
+        adapter: std::sync::Arc<dyn super::EmbeddingAdapter>,
+    ) -> Result<Self> {
+        Ok(Self {
+            tokenizer: Self::tokenizer(dir)?.0,
+            backend: Backend::Adapter(adapter),
+        })
+    }
+    pub(super) fn with_adapter(
+        &self,
+        adapter: std::sync::Arc<dyn super::EmbeddingAdapter>,
+    ) -> Self {
+        Self {
+            tokenizer: self.tokenizer.clone(),
+            backend: Backend::Adapter(adapter),
+        }
+    }
+    pub(super) fn local_gpu(&self) -> bool {
+        match &self.backend {
+            Backend::Adapter(a) => a.resource_kind() == super::llm::ResourceKind::LocalGpu,
+            Backend::Metal(_) => true,
+            Backend::Cpu(_) => false,
+        }
+    }
+    pub fn load(dir: &Path, runtime: &Path, threads: usize) -> Result<Self> {
+        let (tokenizer, pad_id) = Self::tokenizer(dir)?;
         if threads == 0 {
             return Err(inference_error("thread count must be positive"));
         }
@@ -177,6 +207,7 @@ impl Qwen3Embedding {
 
     pub(super) fn marker(&self) -> &'static str {
         match &self.backend {
+            Backend::Adapter(a) => a.marker(),
             Backend::Cpu(_) => super::MODEL_MARKER,
             Backend::Metal(pool) if pool.q8 => super::Q8_MARKER,
             Backend::Metal(_) => super::MPS_MARKER,
@@ -187,8 +218,42 @@ impl Qwen3Embedding {
         matches!(self.backend, Backend::Metal(_))
     }
 
+    fn adapter_text<'a>(&self, text: &'a str) -> Result<&'a str> {
+        if text.len() < CONTEXT - 1 {
+            return Ok(text);
+        }
+        let encoding = self.tokenizer.encode(text, true).map_err(inference_error)?;
+        if encoding.get_overflowing().is_empty() {
+            return Ok(text);
+        }
+        let mut end = encoding
+            .get_offsets()
+            .iter()
+            .map(|&(_, end)| end)
+            .max()
+            .unwrap_or(0);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(&text[..end])
+    }
+
     pub(super) fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>> {
-        let _gpu = super::distilled::ACTIVITY.enter();
+        let _gpu = self.local_gpu().then(|| super::distilled::ACTIVITY.enter());
+        if let Backend::Adapter(a) = &self.backend {
+            return super::adapters::vectors(
+                if queries.iter().any(|s| s.len() >= CONTEXT - 1) {
+                    let bounded = queries
+                        .iter()
+                        .map(|s| self.adapter_text(s).map(str::to_owned))
+                        .collect::<Result<Vec<_>>>()?;
+                    a.embed_queries(&bounded, super::adapters::TIMEOUT)?
+                } else {
+                    a.embed_queries(queries, super::adapters::TIMEOUT)?
+                },
+                queries.len(),
+            );
+        }
         if self.metal() {
             return self.embed(&queries.iter().map(String::as_str).collect::<Vec<_>>());
         }
@@ -205,6 +270,18 @@ impl Qwen3Embedding {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
+        if let Backend::Adapter(a) = &self.backend {
+            return super::adapters::vectors(
+                a.embed(
+                    &texts
+                        .iter()
+                        .map(|s| self.adapter_text(s))
+                        .collect::<Result<Vec<_>>>()?,
+                    super::adapters::TIMEOUT,
+                )?,
+                texts.len(),
+            );
+        }
         let enc = self
             .tokenizer
             .encode_batch(texts.to_vec(), true)
@@ -213,6 +290,7 @@ impl Qwen3Embedding {
         let (ragged, grouped) = match &self.backend {
             Backend::Metal(pool) => (pool.ragged, pool.grouped),
             Backend::Cpu(_) => (false, false),
+            Backend::Adapter(_) => unreachable!(),
         };
         if !ragged {
             indices.sort_by_key(|&i| enc[i].len());
@@ -245,6 +323,7 @@ impl Qwen3Embedding {
             });
         }
         match &self.backend {
+            Backend::Adapter(_) => unreachable!(),
             Backend::Metal(worker) => {
                 let mut embeddings = vec![Vec::new(); enc.len()];
                 worker.run(|worker| {
@@ -253,9 +332,8 @@ impl Qwen3Embedding {
                         if pending.len() + batch.len() > METAL_GROUP_ROWS {
                             read_embeddings(worker, &mut pending, &mut embeddings)?;
                         }
-                        let tokens: Vec<_> =
-                            batch.iter().map(|&i| enc[i].get_ids().to_vec()).collect();
-                        if tokens.iter().any(Vec::is_empty) {
+                        let tokens: Vec<_> = batch.iter().map(|&i| enc[i].get_ids()).collect();
+                        if tokens.iter().any(|row| row.is_empty()) {
                             return Err(inference_error("empty Qwen sequence"));
                         }
                         worker.send(&tokens)?;

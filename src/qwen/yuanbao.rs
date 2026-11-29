@@ -178,6 +178,88 @@ pub(super) struct Preparer {
     suffix: Vec<u32>,
 }
 impl Preparer {
+    pub(super) fn load(dir: &Path, instruction: &str) -> Result<(Self, bool, u32)> {
+        if instruction.trim().is_empty() {
+            return Err(inference_error("empty Yuanbao task instruction"));
+        }
+        let data = std::fs::read(dir.join("tokenizer.json"))?;
+        // Fingerprint the pinned Yuanbao tokenizer's vocabulary, normalizer and pre-tokenizer.
+        let pinned_bpe = crc32fast::hash(&data) == 0x199a_b2d3;
+        let mut tokenizer = Tokenizer::from_bytes(data).map_err(inference_error)?;
+        tokenizer.with_padding(None);
+        tokenizer.with_truncation(None).map_err(inference_error)?;
+        let suffix = tokenizer
+            .encode(SUFFIX, false)
+            .map_err(inference_error)?
+            .get_ids()
+            .to_vec();
+        let pad = tokenizer
+            .token_to_id("<|endoftext|>")
+            .ok_or_else(|| inference_error("missing Yuanbao pad token"))?;
+        // Keep the decision suffix even when the document is truncated.
+        tokenizer
+            .with_truncation(Some(TruncationParams {
+                max_length: CONTEXT - suffix.len(),
+                ..Default::default()
+            }))
+            .map_err(inference_error)?;
+        Ok((
+            Self {
+                tokenizer: Arc::new(tokenizer),
+                suffix,
+                instruction: instruction.into(),
+            },
+            pinned_bpe,
+            pad,
+        ))
+    }
+    pub(super) fn decision_ids(&self) -> Result<[u32; 2]> {
+        let id = |s| {
+            self.tokenizer
+                .token_to_id(s)
+                .ok_or_else(|| inference_error("missing Yuanbao decision token"))
+        };
+        Ok([id("no")?, id("yes")?])
+    }
+    pub(super) fn prompts(
+        &self,
+        instruction: &str,
+        batch: super::RerankBatch<'_, '_>,
+    ) -> Result<Vec<Vec<u32>>> {
+        let preparer = Self {
+            tokenizer: self.tokenizer.clone(),
+            suffix: self.suffix.clone(),
+            instruction: instruction.into(),
+        };
+        let Prepared { groups, tails } =
+            preparer.prepare(batch.pairs, batch.document, batch.cache)?;
+        let mut prompts = vec![Vec::new(); tails.len()];
+        for (prefix, indices) in groups {
+            for i in indices {
+                prompts[i].extend_from_slice(prefix.get_ids());
+                prompts[i].extend_from_slice(&tails[i]);
+            }
+        }
+        Ok(prompts)
+    }
+    pub(super) fn card_tokenizer(&self, pinned_bpe: bool) -> Result<CardTokenizer> {
+        let fixed_prefix_tokens = self
+            .tokenizer
+            .encode(fixed_prefix(&self.instruction), false)
+            .map_err(inference_error)?
+            .len();
+        Ok(CardTokenizer {
+            pinned_bpe,
+            fixed_prefix_tokens,
+            tokenizer: self.tokenizer.clone(),
+            instruction: self.instruction.clone(),
+            suffix: self.suffix.len(),
+            lengths: Arc::new(std::sync::Mutex::new(LruCache::new(
+                NonZeroUsize::new(256).unwrap(),
+            ))),
+        })
+    }
+
     pub(super) fn prepare<'a>(
         &self,
         pairs: &[(&str, usize)],
@@ -259,24 +341,12 @@ impl Preparer {
 }
 
 impl Yuanbao {
-    pub(super) fn card_tokenizer(&self) -> Result<CardTokenizer> {
-        let fixed_prefix_tokens = self
-            .tokenizer
-            .encode(fixed_prefix(&self.instruction), false)
-            .map_err(inference_error)?
-            .len();
-        Ok(CardTokenizer {
-            pinned_bpe: self.pinned_bpe,
-            fixed_prefix_tokens,
-            tokenizer: self.tokenizer.clone(),
-            instruction: self.instruction.clone(),
-            suffix: self.suffix.len(),
-            lengths: Arc::new(std::sync::Mutex::new(LruCache::new(
-                NonZeroUsize::new(256).unwrap(),
-            ))),
-        })
+    pub(super) fn local_gpu(&self) -> bool {
+        matches!(self.backend, Backend::Mps(_))
     }
-
+    pub(super) fn card_tokenizer(&self) -> Result<CardTokenizer> {
+        self.preparer().card_tokenizer(self.pinned_bpe)
+    }
     pub(super) fn load(
         dir: &Path,
         runtime: &Path,
@@ -300,30 +370,12 @@ impl Yuanbao {
         instruction: &str,
         native: Option<&Path>,
     ) -> Result<Self> {
-        if instruction.trim().is_empty() {
-            return Err(inference_error("empty Yuanbao task instruction"));
-        }
-        let data = std::fs::read(dir.join("tokenizer.json"))?;
-        // Fingerprint the pinned Yuanbao tokenizer's vocabulary, normalizer and pre-tokenizer.
-        let pinned_bpe = crc32fast::hash(&data) == 0x199a_b2d3;
-        let mut tokenizer = Tokenizer::from_bytes(data).map_err(inference_error)?;
-        tokenizer.with_padding(None);
-        tokenizer.with_truncation(None).map_err(inference_error)?;
-        let suffix = tokenizer
-            .encode(SUFFIX, false)
-            .map_err(inference_error)?
-            .get_ids()
-            .to_vec();
-        let pad = tokenizer
-            .token_to_id("<|endoftext|>")
-            .ok_or_else(|| inference_error("missing Yuanbao pad token"))?;
-        // Keep the decision suffix even when the document is truncated.
-        tokenizer
-            .with_truncation(Some(TruncationParams {
-                max_length: CONTEXT - suffix.len(),
-                ..Default::default()
-            }))
-            .map_err(inference_error)?;
+        let (preparer, pinned_bpe, pad) = Preparer::load(dir, instruction)?;
+        let Preparer {
+            tokenizer,
+            suffix,
+            instruction,
+        } = preparer;
         let backend = match native {
             Some(path) => Backend::Mps(mps::Mps::open(path)?),
             None => Backend::Cpu(cpu_session(&dir.join("yuanbao.onnx"), runtime, threads)?),
@@ -341,7 +393,7 @@ impl Yuanbao {
         };
         Ok(Self {
             pinned_bpe,
-            tokenizer: Arc::new(tokenizer),
+            tokenizer,
             backend,
             suffix,
             pad,

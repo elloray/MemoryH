@@ -20,13 +20,14 @@ def routing_manifest():
     # Compare routing on resume without persisting endpoints, API keys or headers.
     settings = {
         key: os.environ[key]
-        for group in ("LLM", "REASONER", "PLAN", "FOLLOWUP", "INVENTORY", "DISTILL")
+        for group in ("LLM", "REASONER", "PLAN", "FOLLOWUP", "INVENTORY", "DISTILL", "EMBED", "RERANK")
         for field in ("BASE_URL", "MODEL", "DIALECT", "OUTPUT_MODE", "RESOURCE",
                       "REASONING_EFFORT", "MAX_COMPLETION_TOKENS")
         if (key := f"MEMORYH_{group}_{field}") in os.environ
     }
-    if "MEMORYH_DISTILL_CONCURRENCY" in os.environ:
-        settings["MEMORYH_DISTILL_CONCURRENCY"] = os.environ["MEMORYH_DISTILL_CONCURRENCY"]
+    for key in ("MEMORYH_DISTILL_CONCURRENCY", "MEMORYH_INVENTORY_CONCURRENCY"):
+        if key in os.environ:
+            settings[key] = os.environ[key]
     if not settings:
         return {}
     digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()

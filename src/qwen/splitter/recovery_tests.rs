@@ -104,14 +104,7 @@ fn truncation_drops_only_the_affected_chunk_and_scope_is_checked_during_extracti
                 );
             }
             if instruction == MATCH_INSTRUCTION {
-                return answer(Value::Object(
-                    input(request)["compare"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|v| (v[0].to_string(), json!(0)))
-                        .collect(),
-                ));
+                return answer(json!({"groups":[1,2,3,4]}));
             }
             assert_eq!(instruction, FACT_INSTRUCTION);
             let payload = input(request);
@@ -198,6 +191,9 @@ fn chunk_timeout_keeps_grounded_evidence_and_total_budget_stops_later_requests()
     for limited in [true, false] {
         with_model(
             |request| {
+                if request["messages"][0]["content"] == MATCH_INSTRUCTION {
+                    return answer(json!({"groups":[1,2]}));
+                }
                 let payload = input(request);
                 let text = payload["passages"][0]["text"]
                     .as_str()
@@ -263,6 +259,7 @@ fn short_sentence_groups_ground_each_mention_against_its_own_source_and_recover_
                         answer(json!({"facts":[fact("chair")]}))
                     }
                 }
+                MATCH_INSTRUCTION => answer(json!({"groups":[1,2]})),
                 other => panic!("unexpected request {other}"),
             },
             |mut splitter| {
@@ -344,7 +341,7 @@ fn slow_or_budget_limited_groups_skip_four_originals_without_fanning_out() {
 }
 
 #[test]
-fn failed_extraction_or_identity_merge_preserves_the_entire_reranker_order() {
+fn failed_extraction_preserves_order_and_failed_clustering_keeps_grounded_items() {
     for (failing_stage, all_truncated) in [
         (FACT_INSTRUCTION, false),
         (MATCH_INSTRUCTION, false),
@@ -382,8 +379,13 @@ fn failed_extraction_or_identity_merge_preserves_the_entire_reranker_order() {
                     },
                 );
                 assert_eq!(order, [2, 0, 1]);
-                assert!(diagnostics.facts.is_empty());
-                assert!(diagnostics.fallback.is_some());
+                if failing_stage == MATCH_INSTRUCTION {
+                    assert_eq!(diagnostics.facts.len(), 3);
+                    assert!(diagnostics.fallback.is_none());
+                } else {
+                    assert!(diagnostics.facts.is_empty());
+                    assert!(diagnostics.fallback.is_some());
+                }
                 assert_eq!(
                     diagnostics.skipped_chunks,
                     if all_truncated { 3 } else { 0 }
@@ -435,10 +437,10 @@ fn long_assistant_lists_yield_to_user_turns_and_only_consume_one_chunk() {
         },
     );
     let requests = seen.into_inner().unwrap();
-    assert_eq!(requests.len(), 5);
-    assert!(requests[..4].iter().all(|s| s.starts_with("user:")));
-    assert!(requests[4].starts_with("assistant:"));
-    assert!(requests[4].len() <= CHUNK_BYTES);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].matches("user:").count(), 4);
+    assert!(requests[1].starts_with("assistant:"));
+    assert!(requests[1].len() <= CHUNK_BYTES);
 }
 
 #[test]
@@ -486,10 +488,23 @@ fn inventory_extraction_obeys_the_configured_pool_size() {
 fn explicit_inventory_k_covers_more_than_five_verified_originals() {
     with_model(
         |request| {
+            if request["messages"][0]["content"] == MATCH_INSTRUCTION {
+                return answer(json!({"groups":[1,2,3,4,5,6,7]}));
+            }
             assert_eq!(request["messages"][0]["content"], FACT_INSTRUCTION);
             let payload = input(request);
-            let text = payload["passages"][0]["text"].as_str().unwrap();
-            answer(json!({"facts":[fact(text)]}))
+            let facts = payload["passages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let mut item = fact(p["text"].as_str().unwrap());
+                    item["source"] = json!(i);
+                    item
+                })
+                .collect::<Vec<_>>();
+            answer(json!({"facts":facts}))
         },
         |splitter| {
             let records: Vec<_> = [
@@ -798,14 +813,8 @@ fn compact_identity_batch_resolves_many_mentions_without_crossing_dates() {
         |req| {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let data = input(req);
-            let comparisons = data["compare"].as_array().unwrap();
-            assert_eq!(comparisons.len(), 7);
-            answer(Value::Object(
-                comparisons
-                    .iter()
-                    .map(|v| (v[0].to_string(), v[1][0].clone()))
-                    .collect(),
-            ))
+            assert_eq!(data["buckets"][0].as_array().unwrap().len(), 2);
+            answer(json!({"groups":[1,1]}))
         },
         |splitter| {
             let mut pending: Vec<_> = (0..8)
@@ -830,16 +839,67 @@ fn compact_identity_batch_resolves_many_mentions_without_crossing_dates() {
                     Date::from_calendar_date(2025, time::Month::May, 2).ok(),
                 ),
             ));
-            let ids = splitter
-                .identify_batch(
-                    "Which cameras?",
-                    &pending,
-                    Instant::now() + Duration::from_secs(3),
-                )
-                .unwrap();
+            pending.push((
+                9,
+                InventoryFact::new(
+                    "the rangefinder",
+                    "I use a rangefinder.",
+                    "F",
+                    Date::from_calendar_date(2025, time::Month::May, 1).ok(),
+                ),
+            ));
+            let ids = splitter.identify_cluster(
+                "Which cameras?",
+                &pending,
+                Instant::now() + Duration::from_secs(3),
+            );
+            assert_eq!(ids[9], ids[0]);
             assert!(ids[..8].iter().all(|s| s == &ids[0]));
             assert_ne!(ids[0], ids[8]);
         },
     );
     assert_eq!(calls.into_inner(), 1);
+}
+
+#[test]
+fn misattributed_inventory_mentions_are_rechecked_against_individual_originals() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    with_model(
+        |request| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let payload = input(request);
+            let passages = payload["passages"].as_array().unwrap();
+            let name =
+                if passages.len() == 1 && passages[0]["text"].as_str().unwrap().contains("bench") {
+                    "bench"
+                } else {
+                    "desk"
+                };
+            answer(json!({"facts":[[0,[name],"confirmed",""]]}))
+        },
+        |splitter| {
+            let chunks = ["I bought a bench.", "I bought a desk."].map(|text| InventoryChunk {
+                text,
+                session: "A".to_owned(),
+                day: None,
+            });
+            let groups = splitter
+                .extract_group(
+                    "What furniture did I buy?",
+                    &chunks,
+                    Instant::now() + Duration::from_secs(30),
+                    true,
+                )
+                .unwrap();
+            let names: Vec<_> = groups
+                .iter()
+                .map(|group| match group {
+                    ExtractedChunk::Verified(items) => items[0].label.as_str(),
+                    ExtractedChunk::Skipped => panic!("both source sentences should be grounded"),
+                })
+                .collect();
+            assert_eq!(names, ["bench", "desk"]);
+        },
+    );
+    assert_eq!(calls.into_inner(), 3);
 }

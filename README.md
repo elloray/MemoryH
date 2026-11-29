@@ -64,7 +64,7 @@ export MEMORYH_REASONER_API_KEY="$OPENAI_API_KEY"
 | `REASONING_EFFORT`、`MAX_COMPLETION_TOKENS` | 推理强度按需设置，如 `low`。o1/o3/o4 和 GPT-5/6 系列自动使用 `max_completion_tokens`。网关模型别名可用 `true` 或 `false` 指定 token 参数。 |
 | `RESOURCE` | `local_gpu` 与本机向量和重排共享资源。`remote_api` 有独立推理资源，也适用于另一台机器上的 vLLM。远端生成遇到 429、502、503 会按剩余时间预算退避，支持 `Retry-After`。 |
 
-OpenRouter 使用 `https://openrouter.ai/api/v1`，Gemini 使用 `https://generativelanguage.googleapis.com/v1beta/openai`，DeepSeek 使用 `https://api.deepseek.com`。模型名填该服务实际提供的 ID。远端蒸馏并发度由 `MEMORYH_DISTILL_CONCURRENCY` 设置，默认 2，有效范围 1–64。同一路由器的多个存储句柄共享配额。本地蒸馏沿用两个后台槽，前台使用本地模型时暂停提交新任务。清点抽取和批量归并共享独立线程池，默认 4 个槽位，用 `MEMORYH_INVENTORY_CONCURRENCY` 或 `ModelRouter::with_inventory_concurrency` 设置为 1–64。本机未单独配置时读取 `MEMORYH_SPLITTER_SLOTS`。每次落库仍由 Rust 校验来源、日期和限期引文，读取时继续按可见版本、撤回状态和 `question_date` 筛选。[OpenAI 结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs) · [Gemini 兼容入口](https://ai.google.dev/gemini-api/docs/openai) · [DeepSeek JSON 模式](https://api-docs.deepseek.com/guides/json_mode/) · [vLLM 结构化输出](https://docs.vllm.ai/en/latest/features/structured_outputs/)
+OpenRouter 使用 `https://openrouter.ai/api/v1`，Gemini 使用 `https://generativelanguage.googleapis.com/v1beta/openai`，DeepSeek 使用 `https://api.deepseek.com`。模型名填该服务实际提供的 ID。远端蒸馏并发度由 `MEMORYH_DISTILL_CONCURRENCY` 设置，默认 2，有效范围 1–64。同一路由器的多个存储句柄共享配额。本地蒸馏沿用两个后台槽，前台使用本地模型时暂停提交新任务。清点按角色共享并发配额，本机默认 2 路，独立服务默认 8 路，用 `MEMORYH_INVENTORY_CONCURRENCY` 或 `ModelRouter::with_inventory_concurrency` 设置为 1–64。本机设置 `MEMORYH_SPLITTER_SLOTS=1` 时也会使用单槽。每次落库仍由 Rust 校验来源、日期和限期引文，读取时继续按可见版本、撤回状态和 `question_date` 筛选。[OpenAI 结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs) · [Gemini 兼容入口](https://ai.google.dev/gemini-api/docs/openai) · [DeepSeek JSON 模式](https://api-docs.deepseek.com/guides/json_mode/) · [vLLM 结构化输出](https://docs.vllm.ai/en/latest/features/structured_outputs/)
 
 Rust 宿主可以为每套模型注入路由器。已有 SDK 的宿主也可以用 `CallbackAdapter::new(resource, callback)`，回调接收 `StructuredRequest`，按 `req.schema.native()` 返回 JSON，并将 `req.timeout` 传给底层请求。
 
@@ -97,6 +97,33 @@ finally:
     store.close()
 ```
 
+## 独立配置编码、重排和生成
+
+同一个存储进程可以分别选择编码、重排和四个生成角色的后端。远程模式在本地保留固定版本的 `qwen/tokenizer.json`、`yuanbao/tokenizer.json` 和 ScaNN 桥接库。两个推理 Adapter 都已配置时，`QwenModels::load` 和 Python 构造器接受占位的 ONNX Runtime 路径。原文裁剪、512-token 重排模板、检索阈值、行号校验和撤回由本地执行。
+
+```sh
+export MEMORYH_EMBED_BASE_URL=https://embed.example/v1
+export MEMORYH_EMBED_MODEL=Qwen/Qwen3-Embedding-0.6B
+export MEMORYH_RERANK_BASE_URL=https://rank.example/v1
+export MEMORYH_RERANK_MODEL=Yuanbao-Search/Yuanbao-Reranker-0.6B
+export MEMORYH_RERANK_DIALECT=vllm_completions
+export MEMORYH_LLM_BASE_URL=https://generate.example/v1
+export MEMORYH_LLM_MODEL=your-deployed-model
+export MEMORYH_LLM_RESOURCE=remote_api
+export MEMORYH_DISTILL_CONCURRENCY=16
+```
+
+将域名和模型名替换为部署值。编码、重排分别读取可选的 `MEMORYH_EMBED_API_KEY`、`MEMORYH_RERANK_API_KEY`。本机可使用回环 HTTP，其他主机使用 HTTPS。远程请求共享连接池，多个存储句柄可以同时提交。
+
+| 后端 | 服务端契约 |
+| --- | --- |
+| Embedding | `/v1/embeddings` 每批最多 128 条。使用指定 Qwen 模型的 tokenizer、末尾特殊 token、2,048-token 上限和 LAST pooling。客户端按 index 恢复顺序，校验并归一化 1,024 维向量。FP16/BF16 服务与旧 Mac FP16 库共享向量空间；Q8_0、ONNX INT8 各用自己的标记。 |
+| `vllm_completions` | `/v1/completions` 接收批量 token ID。客户端请求一个决策 token、两个指定 ID 的 logprobs，并计算 `log P(yes) − log P(no)`。 |
+| `sglang` | 同一模板和分数，使用 SGLang 的 `regex` 约束。服务必须返回两个决策词的分数。 |
+| `rerank_score` | 基址可指向 `/v1/rerank` 或完整 `/score`。服务须使用 MemoryH 的 Yuanbao 指令、截断模板和二分类 softmax。客户端将概率夹紧至 `[1e-6, 1−1e-6]` 后取 log-odds。 |
+
+可用 Rust 的 `with_embedding_adapter`、`with_rerank_adapter` 替换单项后端，也可用 `QwenModels::load_with_adapters` 在加载时注入共享实例。Python 的 `callbacks` 增加 `embedding` 和 `rerank`，格式同生成回调。例如 `"embedding": ("remote_api", embed)` 的回调接收含 `texts`、`timeout_s` 的字典，返回按输入排序的高精度 Qwen 向量。`rerank` 接收 `instruction`、`pairs`、`timeout_s`，每个问题与文档对返回一个有限的 Yuanbao 对数几率分。[vLLM Completion 协议](https://docs.vllm.ai/en/latest/api/vllm/entrypoints/openai/completion/protocol/) · [SGLang Completion 协议](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/entrypoints/openai/protocol.py)
+
 ## 本地 Qwen 检索
 
 调用方把记忆原文传给 `QwenStore::apply`，把问题文本传给 `retrieve`，普通问题默认拿回三条带 ID、来源和版本的原文，清点问题默认拿回五条。`retrieve_top_k` 可显式指定条数。拆题默认由本机 llama.cpp 服务执行，编码和重排都支持 CPU ONNX 或 Apple Silicon Metal。
@@ -105,7 +132,7 @@ finally:
 2. Qwen3.5-2B 拆题与整题编码并行执行。CPU 编码器对各子问并发执行单条推理，保留原有 INT8 激活范围。Metal 编码器将子问合批。拆题同时给出 2–4 个核心词或同义词，补充整题的 BM25 查询。
 3. 各角度在同一快照上分别召回最多 32 条 BM25 结果和 128 条向量结果。Yuanbao 结合融合排名和各角度的最高余弦得分，保留向量与关键词榜首，选出最多 24 条进行整题打分，请求更大的 K 时，精排候选后按融合顺序补足。子问从自己的两张榜中交替选取最多 16 条。复合问题把整题与子问的配对合为一次重排提交。逻辑键采用 `会话:轮次` 或 LoCoMo 的 `session_N_cM` 格式的记录会从召回头部补入同一会话的前后各一轮。短轮次的重排文本会附上邻近候选的简短摘录。返回的记录保留原文、来源和版本。
 4. Yuanbao 用最后一个有效 token 的 `yes` 与 `no` logit 差打分，512 token 的预算内保留判断后缀。整题和各子问分别保留头部证据。会话多样性与通道保留均保护整题或任一子问得分非负的证据。普通查找题的首条原文若为正分，可按 `n-2`、`n-1`、`n+1` 补入同会话原文，只替换整题和子问都判为负分的尾部名额。较长邻轮的重排输入保留开头和结尾追问。Top 20 最多留两个位置给同时获得另一通道支持的榜首。个性化建议另行检索用户已有的设备、习惯和偏好。[Qwen 模型卡](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) · [Yuanbao 重排模型卡](https://huggingface.co/Yuanbao-Search/Yuanbao-Reranker-0.6B)
-5. 清点题默认检查前 40 条候选，按整题或子问重排分筛选待核实的原话。每个名称和活动日期均核对到自己的原句。分组超时会跳过整组。若输出截断，剩余预算足够一次完整的单块请求时才拆开重试。长篇 assistant 列表只检查首块。每组最多四条原句，同一优先级的组并行抽取。Rust 先合并同原句、同会话的规范化名称并排除日期冲突，再将疑似同一实例的短名单合为一次模型判断。超出本地上下文的清单分批处理，每个返回编号须属于该条短名单。清点总预算默认 30 秒，单块请求上限为 12 秒，短句合批上限为 24 秒。已核实的实例优先覆盖 `min(k, 清点窗口)` 个位置。
+5. 清点题默认检查前 40 条候选，按整题或子问重排分筛选待核实的原话。每个名称和活动日期均核对到自己的原句。分组超时会跳过整组。若输出截断，剩余预算足够一次完整的单块请求时才拆开重试。长篇 assistant 列表只检查首块。每组最多四条原句，同一优先级的组并行抽取。Rust 对名称做 Unicode 归一化、小写和冠词、标点处理，相同词面与事件日直接合并。需要比较的条目按宽域和日期分桶，共用一次结构化聚类请求。只有同桶、同日且未在同句并列的条目可归入同组。超时、截断和非法分组都会保留本地去重后的全部已核实条目。清点总预算默认 30 秒，单块请求上限为 12 秒，短句合批上限为 24 秒。已核实的实例优先覆盖 `min(k, 清点窗口)` 个位置。
 
 ```rust
 use memoryh::{Memory, Mutation, Options};

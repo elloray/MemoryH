@@ -58,10 +58,10 @@ class ResidentRunTest(unittest.TestCase):
             (quantized / "qwen-embedding.gguf").touch()
             self.assertEqual(runner.new_run_settings()[key], str(quantized))
             (quantized / "memoryh-ggml").unlink()
-            (quantized / "libmemoryh-ggml-ffi.dylib").touch()
+            (quantized / runner.GGML_LIBRARY).touch()
             self.assertEqual(runner.new_run_settings()[key], str(quantized))
             self.assertEqual(runner.ggml_assets(quantized, "qwen-embedding.gguf"), [
-                quantized / "libmemoryh-ggml-ffi.dylib", quantized / "qwen-embedding.gguf",
+                quantized / runner.GGML_LIBRARY, quantized / "qwen-embedding.gguf",
             ])
             os.environ[key] = ""
             self.assertNotIn(key, runner.new_run_settings())
@@ -178,7 +178,7 @@ class ResidentRunTest(unittest.TestCase):
                             names = {"memoryh-ggml"} if ggml else {"yuanbao-mps-v2", "yuanbao-mps-sdpa"}
                             if parent == str(proc.pid) and Path(exe).name in names:
                                 pids.append(pid)
-                        in_process = ggml and (Path(ggml) / "libmemoryh-ggml-ffi.dylib").is_file()
+                        in_process = ggml and (Path(ggml) / runner.GGML_LIBRARY).is_file()
                         expected = (0 if in_process else 2) if ggml else 1
                         self.assertEqual(len(pids), expected)
                         return sorted(pids)
