@@ -1,6 +1,7 @@
 use super::{Write, mutations, python_error};
 use crate::qwen::{
-    EmbeddingAdapter, FP16_MARKER, QueryContext, QwenModels, QwenStore, RerankAdapter,
+    EmbeddingAdapter, EvidenceMode, FP16_MARKER, QueryContext, QwenModels, QwenStore,
+    RerankAdapter,
     llm::{CompletionError, LlmAdapter, LlmRole, ResourceKind, StructuredRequest},
     session_date,
 };
@@ -178,14 +179,8 @@ impl PyQwenStore {
         question_date: Option<&str>,
     ) -> PyResult<Vec<(String, String, String)>> {
         let store = self.store()?;
-        let question_date = question_date
-            .map(|s| session_date(s).ok_or_else(|| PyValueError::new_err("invalid question_date")))
-            .transpose()?;
+        let context = dated_context(question_date)?;
         py.detach(|| {
-            let context = QueryContext {
-                question_date,
-                ..Default::default()
-            };
             store
                 .retrieve_profiled_with_context(question, k, &context)
                 .map(|result| {
@@ -198,9 +193,57 @@ impl PyQwenStore {
         })
         .map_err(python_error)
     }
+    /// Budgeted reader evidence with immutable source and anchor IDs.
+    #[pyo3(signature=(question,k=None,*,question_date=None,hybrid=false))]
+    fn search_blocks(
+        &self,
+        py: Python<'_>,
+        question: &str,
+        k: Option<usize>,
+        question_date: Option<&str>,
+        hybrid: bool,
+    ) -> PyResult<Vec<Py<PyDict>>> {
+        let store = self.store()?;
+        let context = dated_context(question_date)?;
+        let mode = if hybrid {
+            EvidenceMode::Hybrid
+        } else {
+            EvidenceMode::OriginalsOnly
+        };
+        let blocks = py
+            .detach(|| {
+                store
+                    .retrieve_with_options(question, k, &context, mode)
+                    .map(|p| p.delivery_blocks)
+            })
+            .map_err(python_error)?;
+        blocks
+            .into_iter()
+            .map(|block| {
+                let row = PyDict::new(py);
+                row.set_item("text", block.text)?;
+                row.set_item("anchor_ids", block.anchor_ids)?;
+                row.set_item("source_ids", block.source_ids)?;
+                if let Some(lines) = block.line_sources {
+                    row.set_item("line_sources", lines)?;
+                }
+                Ok(row.unbind())
+            })
+            .collect()
+    }
     fn close(&mut self, py: Python<'_>) {
         py.detach(|| drop(self.0.take()));
     }
+}
+
+fn dated_context(date: Option<&str>) -> PyResult<QueryContext> {
+    let question_date = date
+        .map(|s| session_date(s).ok_or_else(|| PyValueError::new_err("invalid question_date")))
+        .transpose()?;
+    Ok(QueryContext {
+        question_date,
+        ..Default::default()
+    })
 }
 
 impl Drop for PyQwenStore {

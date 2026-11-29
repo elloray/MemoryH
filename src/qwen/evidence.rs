@@ -81,7 +81,7 @@ impl QueryContext {
 
 pub(super) use crate::retrieval::context::turn;
 
-fn offset_keys(key: &str, offsets: &'static [i64]) -> impl Iterator<Item = String> {
+pub(super) fn offset_keys(key: &str, offsets: &'static [i64]) -> impl Iterator<Item = String> {
     turn(key).into_iter().flat_map(move |(session, n, width)| {
         offsets
             .iter()

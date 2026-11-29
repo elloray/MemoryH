@@ -37,6 +37,8 @@ pub trait EmbeddingAdapter: Send + Sync {
 pub struct RerankBatch<'a, 'doc> {
     pub pairs: &'a [(&'a str, usize)],
     pub document: &'a dyn Fn(usize) -> &'doc str,
+    pub(super) keywords: &'a [String],
+    pub(super) extra_windows: &'a std::cell::Cell<usize>,
     pub(super) cache: Option<(&'a TokenCache, &'a [Option<DocKey>])>,
 }
 impl<'a, 'doc> RerankBatch<'a, 'doc> {
@@ -225,7 +227,7 @@ pub enum RerankDialect {
 pub struct HttpRerankAdapter {
     endpoint: Endpoint,
     dialect: RerankDialect,
-    prompt: Option<Preparer>,
+    prompt: Preparer,
 }
 impl HttpRerankAdapter {
     pub fn new(
@@ -244,11 +246,7 @@ impl HttpRerankAdapter {
                 if probability { "rerank" } else { "completions" },
             )?,
             dialect,
-            prompt: if probability {
-                None
-            } else {
-                Some(Preparer::load(tokenizer_dir, MEMORY_INSTRUCTION)?.0)
-            },
+            prompt: Preparer::load(tokenizer_dir, MEMORY_INSTRUCTION)?.0,
         })
     }
     fn completions(
@@ -381,6 +379,8 @@ impl RerankAdapter for HttpRerankAdapter {
                 pairs: &indices,
                 document: &|i| pairs[i].1,
                 cache: None,
+                keywords: &[],
+                extra_windows: &std::cell::Cell::new(0),
             },
             timeout,
         )
@@ -392,20 +392,36 @@ impl RerankAdapter for HttpRerankAdapter {
         timeout: Duration,
     ) -> Result<Vec<f32>> {
         let start = Instant::now();
-        match &self.prompt {
-            Some(p) => self.completions(
-                p.decision_ids()?,
-                p.prompts(instruction, batch)?,
+        let prepared = self.prompt.prepare(
+            instruction,
+            batch.keywords,
+            batch.pairs,
+            batch.document,
+            batch.cache,
+        )?;
+        let scores = match self.dialect {
+            RerankDialect::RerankScore if instruction == MEMORY_INSTRUCTION => {
+                let rows = prepared.text_rows(&batch);
+                let texts = rows
+                    .iter()
+                    .map(|(q, d)| (*q, d.as_ref()))
+                    .collect::<Vec<_>>();
+                self.probabilities(&texts, start, timeout)?
+            }
+            RerankDialect::RerankScore => {
+                return Err(inference_error(
+                    "the probability endpoint must be deployed with the MemoryH task instruction",
+                ));
+            }
+            _ => self.completions(
+                self.prompt.decision_ids()?,
+                prepared.prompts(),
                 start,
                 timeout,
-            ),
-            None if instruction == MEMORY_INSTRUCTION => {
-                self.probabilities(&batch.texts(), start, timeout)
-            }
-            None => Err(inference_error(
-                "the probability endpoint must be deployed with the MemoryH task instruction",
-            )),
-        }
+            )?,
+        };
+        batch.extra_windows.set(prepared.extra_owners.len());
+        Ok(super::yuanbao::pool(scores, &prepared.extra_owners))
     }
 }
 struct Settings {

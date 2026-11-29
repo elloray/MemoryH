@@ -1,11 +1,15 @@
 //! Pointwise Yuanbao decision scoring with its trained chat template.
+mod windows;
 use super::mps;
+use windows::{Document, Excerpt, MARKER, OMISSION, query_terms};
 
 use lru::LruCache;
 use std::{collections::HashMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 use ort::{session::Session, value::Tensor};
-use tokenizers::{Encoding, Tokenizer, TruncationParams};
+#[cfg(test)]
+use tokenizers::TruncationParams;
+use tokenizers::{Encoding, Tokenizer};
 
 use crate::Result;
 use crate::inference::{cpu_session, inference_error};
@@ -22,12 +26,10 @@ enum Backend {
 
 pub(super) struct Yuanbao {
     pinned_bpe: bool,
-    tokenizer: Arc<Tokenizer>,
+    preparer: Preparer,
     backend: Backend,
-    suffix: Vec<u32>,
     pad: u32,
     batch_size: usize,
-    instruction: String,
 }
 
 #[derive(Clone)]
@@ -41,6 +43,13 @@ pub(super) struct CardTokenizer {
 }
 
 impl CardTokenizer {
+    pub(super) fn reader_length(&self, text: &str) -> Result<usize> {
+        self.tokenizer
+            .encode_fast(text, false)
+            .map(|enc| enc.len())
+            .map_err(inference_error)
+    }
+
     fn length(&self, input: String) -> Result<usize> {
         if let Some(&len) = self.lengths.lock().unwrap().get(&input) {
             return Ok(len);
@@ -146,7 +155,7 @@ impl DocKey {
 }
 
 // Scoped to one open store: another database may use the same immutable record IDs.
-type TokenShard = std::sync::Mutex<LruCache<DocKey, Arc<[u32]>>>;
+type TokenShard = std::sync::Mutex<LruCache<DocKey, Arc<Document>>>;
 pub(super) struct TokenCache {
     hash: std::hash::RandomState,
     shards: [TokenShard; 16],
@@ -171,10 +180,62 @@ impl TokenCache {
 pub(super) struct Prepared {
     groups: Vec<(Encoding, Vec<usize>)>,
     tails: Vec<Arc<[u32]>>,
+    excerpts: Vec<Option<Excerpt>>,
+    pub(super) extra_owners: Vec<usize>,
 }
+
+impl Prepared {
+    pub(super) fn prompts(&self) -> Vec<Vec<u32>> {
+        let mut prompts = vec![Vec::new(); self.tails.len()];
+        for (prefix, indices) in &self.groups {
+            for &i in indices {
+                prompts[i].extend_from_slice(prefix.get_ids());
+                prompts[i].extend_from_slice(&self.tails[i]);
+            }
+        }
+        prompts
+    }
+
+    pub(super) fn text_rows<'a, 'doc>(
+        &self,
+        batch: &super::RerankBatch<'a, 'doc>,
+    ) -> Vec<(&'a str, std::borrow::Cow<'doc, str>)> {
+        self.excerpts
+            .iter()
+            .enumerate()
+            .map(|(row, excerpt)| {
+                let owner = if row < batch.pairs.len() {
+                    row
+                } else {
+                    self.extra_owners[row - batch.pairs.len()]
+                };
+                let (query, doc) = batch.pairs[owner];
+                let body = (batch.document)(doc);
+                (
+                    query,
+                    match excerpt {
+                        Some(e) => e.text(body).into(),
+                        None => body.into(),
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
+pub(super) fn pool(mut scores: Vec<f32>, owners: &[usize]) -> Vec<f32> {
+    let pairs = scores.len() - owners.len();
+    for (row, &pair) in owners.iter().enumerate() {
+        scores[pair] = scores[pair].max(scores[pairs + row]);
+    }
+    scores.truncate(pairs);
+    scores
+}
+#[derive(Clone)]
 pub(super) struct Preparer {
+    omission: Vec<u32>,
     tokenizer: Arc<Tokenizer>,
-    instruction: String,
+    pub(super) instruction: String,
     suffix: Vec<u32>,
 }
 impl Preparer {
@@ -193,19 +254,21 @@ impl Preparer {
             .map_err(inference_error)?
             .get_ids()
             .to_vec();
+        let omission = tokenizer
+            .encode(OMISSION, false)
+            .map_err(inference_error)?
+            .get_ids()
+            .to_vec();
         let pad = tokenizer
             .token_to_id("<|endoftext|>")
             .ok_or_else(|| inference_error("missing Yuanbao pad token"))?;
-        // Keep the decision suffix even when the document is truncated.
-        tokenizer
-            .with_truncation(Some(TruncationParams {
-                max_length: CONTEXT - suffix.len(),
-                ..Default::default()
-            }))
-            .map_err(inference_error)?;
+        if suffix.len() >= CONTEXT {
+            return Err(inference_error("Yuanbao decision suffix exceeds context"));
+        }
         Ok((
             Self {
                 tokenizer: Arc::new(tokenizer),
+                omission,
                 suffix,
                 instruction: instruction.into(),
             },
@@ -220,27 +283,6 @@ impl Preparer {
                 .ok_or_else(|| inference_error("missing Yuanbao decision token"))
         };
         Ok([id("no")?, id("yes")?])
-    }
-    pub(super) fn prompts(
-        &self,
-        instruction: &str,
-        batch: super::RerankBatch<'_, '_>,
-    ) -> Result<Vec<Vec<u32>>> {
-        let preparer = Self {
-            tokenizer: self.tokenizer.clone(),
-            suffix: self.suffix.clone(),
-            instruction: instruction.into(),
-        };
-        let Prepared { groups, tails } =
-            preparer.prepare(batch.pairs, batch.document, batch.cache)?;
-        let mut prompts = vec![Vec::new(); tails.len()];
-        for (prefix, indices) in groups {
-            for i in indices {
-                prompts[i].extend_from_slice(prefix.get_ids());
-                prompts[i].extend_from_slice(&tails[i]);
-            }
-        }
-        Ok(prompts)
     }
     pub(super) fn card_tokenizer(&self, pinned_bpe: bool) -> Result<CardTokenizer> {
         let fixed_prefix_tokens = self
@@ -262,6 +304,8 @@ impl Preparer {
 
     pub(super) fn prepare<'a>(
         &self,
+        instruction: &str,
+        keywords: &[String],
         pairs: &[(&str, usize)],
         document: impl Fn(usize) -> &'a str,
         cache: Option<(&TokenCache, &[Option<DocKey>])>,
@@ -293,14 +337,14 @@ impl Preparer {
         if !missing.is_empty() {
             let texts: Vec<_> = missing
                 .iter()
-                .map(|&i| format!(">: {}", document(i)))
+                .map(|&i| format!("{MARKER}{}", document(i)))
                 .collect();
             let encoded = self
                 .tokenizer
                 .encode_batch(texts, false)
                 .map_err(inference_error)?;
             for (doc, encoding) in missing.into_iter().zip(encoded) {
-                let ids: Arc<[u32]> = encoding.get_ids().into();
+                let ids = Arc::new(Document::new(encoding));
                 if let Some((cache, keys)) = cache
                     && let Some(key) = &keys[doc]
                 {
@@ -314,29 +358,70 @@ impl Preparer {
             }
         }
         let mut tails = vec![Arc::<[u32]>::default(); pairs.len()];
+        let mut excerpts = (0..pairs.len()).map(|_| None).collect::<Vec<_>>();
+        let mut extra_owners = Vec::new();
         let mut shared = HashMap::new();
-        let groups = groups
-            .into_iter()
-            .map(|(q, mut indices)| {
-                let prefix = encode_prefix(&self.tokenizer, &self.instruction, q)?;
-                let available = CONTEXT - prefix.len() - self.suffix.len();
-                for &i in &indices {
-                    let doc = pairs[i].1;
-                    let tokens = enc[doc].as_deref().unwrap();
-                    let n = tokens.len().min(available);
-                    let tail = shared.entry((doc, n)).or_insert_with(|| {
-                        let mut tail = Vec::with_capacity(n + self.suffix.len());
-                        tail.extend_from_slice(&tokens[..n]);
+        let mut prepared_groups = Vec::with_capacity(groups.len());
+        for (q, indices) in groups {
+            let mut prefix = encode_prefix(&self.tokenizer, instruction, q)?;
+            prefix.truncate(
+                CONTEXT - self.suffix.len(),
+                0,
+                tokenizers::TruncationDirection::Right,
+            );
+            let available = CONTEXT - prefix.len() - self.suffix.len();
+            let has_long_doc = indices
+                .iter()
+                .any(|&i| enc[pairs[i].1].as_ref().unwrap().ids.len() > available);
+            let terms = if has_long_doc {
+                query_terms(q, keywords)
+            } else {
+                HashMap::new()
+            };
+            let mut rows = Vec::new();
+            for i in indices {
+                let doc = pairs[i].1;
+                let encoded = enc[doc].as_ref().unwrap();
+                let mut windows =
+                    encoded.windows(available, self.omission.len(), &terms, || document(doc));
+                for w in &mut windows {
+                    *w = encoded.align(*w);
+                }
+                windows.dedup();
+                for (j, w) in windows.into_iter().enumerate() {
+                    let tail = shared.entry((doc, w)).or_insert_with(|| {
+                        let mut tail = Vec::new();
+                        if w.start != 0 {
+                            tail.extend_from_slice(&encoded.ids[..w.head]);
+                            tail.extend_from_slice(&self.omission);
+                        }
+                        tail.extend_from_slice(&encoded.ids[w.start..w.end]);
                         tail.extend_from_slice(&self.suffix);
                         Arc::<[u32]>::from(tail)
                     });
-                    tails[i] = tail.clone();
+                    let excerpt = encoded.excerpt(w);
+                    let row = if j == 0 {
+                        tails[i] = tail.clone();
+                        excerpts[i] = excerpt;
+                        i
+                    } else {
+                        extra_owners.push(i);
+                        tails.push(tail.clone());
+                        excerpts.push(excerpt);
+                        tails.len() - 1
+                    };
+                    rows.push(row);
                 }
-                indices.sort_by_key(|&i| tails[i].len());
-                Ok((prefix, indices))
-            })
-            .collect::<Result<_>>()?;
-        Ok(Prepared { groups, tails })
+            }
+            rows.sort_by_key(|&i| tails[i].len());
+            prepared_groups.push((prefix, rows));
+        }
+        Ok(Prepared {
+            groups: prepared_groups,
+            tails,
+            excerpts,
+            extra_owners,
+        })
     }
 }
 
@@ -345,7 +430,7 @@ impl Yuanbao {
         matches!(self.backend, Backend::Mps(_))
     }
     pub(super) fn card_tokenizer(&self) -> Result<CardTokenizer> {
-        self.preparer().card_tokenizer(self.pinned_bpe)
+        self.preparer.card_tokenizer(self.pinned_bpe)
     }
     pub(super) fn load(
         dir: &Path,
@@ -371,11 +456,6 @@ impl Yuanbao {
         native: Option<&Path>,
     ) -> Result<Self> {
         let (preparer, pinned_bpe, pad) = Preparer::load(dir, instruction)?;
-        let Preparer {
-            tokenizer,
-            suffix,
-            instruction,
-        } = preparer;
         let backend = match native {
             Some(path) => Backend::Mps(mps::Mps::open(path)?),
             None => Backend::Cpu(cpu_session(&dir.join("yuanbao.onnx"), runtime, threads)?),
@@ -399,21 +479,15 @@ impl Yuanbao {
         };
         Ok(Self {
             pinned_bpe,
-            tokenizer,
+            preparer,
             backend,
-            suffix,
             pad,
             batch_size,
-            instruction: instruction.to_owned(),
         })
     }
 
     pub(super) fn preparer(&self) -> Preparer {
-        Preparer {
-            tokenizer: self.tokenizer.clone(),
-            instruction: self.instruction.clone(),
-            suffix: self.suffix.clone(),
-        }
+        self.preparer.clone()
     }
 
     #[cfg(test)]
@@ -424,14 +498,23 @@ impl Yuanbao {
             .enumerate()
             .map(|(i, (q, _))| (*q, i))
             .collect();
-        let prepared = self
-            .preparer()
-            .prepare(&indices, |i| documents[i].as_str(), None)?;
+        let prepared = self.preparer.prepare(
+            &self.preparer.instruction,
+            &[],
+            &indices,
+            |i| documents[i].as_str(),
+            None,
+        )?;
         self.forward(prepared)
     }
 
     pub(super) fn forward(&mut self, prepared: Prepared) -> Result<Vec<f32>> {
-        let Prepared { groups, tails } = prepared;
+        let Prepared {
+            groups,
+            tails,
+            extra_owners,
+            ..
+        } = prepared;
         let mut scores = vec![0.; tails.len()];
         let batch_tails = |indices: &[usize]| {
             indices
@@ -469,7 +552,7 @@ impl Yuanbao {
                 }
                 scatter(&mut scores, &order, &worker.receive(order.len())?)
             })?;
-            return Ok(scores);
+            return Ok(pool(scores, &extra_owners));
         }
         for (prefix, indices) in groups {
             let prefix = prefix.get_ids();
@@ -527,7 +610,7 @@ impl Yuanbao {
                 })?,
             }
         }
-        Ok(scores)
+        Ok(pool(scores, &extra_owners))
     }
 }
 
@@ -591,6 +674,7 @@ mod tests {
         let prep = Preparer {
             tokenizer: Arc::new(Tokenizer::new(tokenizers::models::bpe::BPE::default())),
             instruction: "judge".into(),
+            omission: vec![0],
             suffix: vec![1],
         };
         let cache = TokenCache::default();
@@ -600,8 +684,14 @@ mod tests {
             "short text"
         };
         let check = |key| {
-            prep.prepare(&[("a", 0), ("b", 0)], fetch, Some((&cache, &[key])))
-                .unwrap()
+            prep.prepare(
+                &prep.instruction,
+                &[],
+                &[("a", 0), ("b", 0)],
+                fetch,
+                Some((&cache, &[key])),
+            )
+            .unwrap()
         };
 
         let first = check(DocKey::for_record(&ctx, &raw, &[&neighbor]));
@@ -621,6 +711,74 @@ mod tests {
             check(DocKey::for_record(&ctx, &card, &[]));
         }
         assert_eq!(renders.get(), 7);
+    }
+
+    #[test]
+    #[ignore = "requires the pinned Yuanbao tokenizer"]
+    fn cached_windows_follow_the_subquestion_and_pool_only_its_own_rows() {
+        let dir = PathBuf::from(env::var_os("YUANBAO_DIR").unwrap());
+        let (prep, _, _) = Preparer::load(&dir, MEMORY_INSTRUCTION).unwrap();
+        let key = DocKey {
+            id: "immutable".into(),
+            day: None,
+            asked: None,
+            adjacent: vec![],
+        };
+        let keys = [Some(key)];
+        let body = format!(
+            "Session date / 会话日期: 2025-01-01\nMara: {}sapphire prize{}orchid address {}",
+            "杂谈 café🙂 ".repeat(160),
+            " 以前别的事情。".repeat(160),
+            " 普通日记 ".repeat(80)
+        );
+        let cache = TokenCache::default();
+        let run = |pairs: &[(&str, usize)], keywords: &[String], warm: bool| {
+            prep.prepare(
+                MEMORY_INSTRUCTION,
+                keywords,
+                pairs,
+                |_| {
+                    assert!(!warm, "cache miss");
+                    body.as_str()
+                },
+                Some((&cache, &keys)),
+            )
+            .unwrap()
+        };
+        let pairs = [
+            ("sapphire", 0),
+            ("orchid", 0),
+            ("no lexical matching words", 0),
+            ("sapphire orchid", 0),
+        ];
+        let p = run(&pairs, &[], false);
+        assert_eq!(p.extra_owners, [2, 3]);
+        let docs = |p: &Prepared| {
+            p.tails
+                .iter()
+                .map(|tail| {
+                    assert!(tail.ends_with(&prep.suffix));
+                    prep.tokenizer
+                        .decode(&tail[..tail.len() - prep.suffix.len()], false)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let visible = docs(&p);
+        assert!(visible.iter().all(|s| s.contains("Mara:")));
+        assert!(visible[0].contains("sapphire") && !visible[0].contains("orchid"));
+        assert!(visible[1].contains("orchid") && !visible[1].contains("sapphire"));
+        assert!(p.prompts().iter().all(|p| p.len() <= CONTEXT));
+        assert_eq!(
+            pool(vec![2., 3., -6., -7., 5., 4.], &p.extra_owners),
+            [2., 3., 5., 4.]
+        );
+        let warm = run(&[("Which flower?", 0)], &["orchid".into()], true);
+        assert!(warm.extra_owners.is_empty());
+        assert!(docs(&warm)[0].contains("orchid"));
+        let full = run(&[(&"too long ".repeat(1000), 0)], &[], true);
+        assert!(full.extra_owners.is_empty());
+        assert_eq!(full.prompts()[0].len(), CONTEXT);
     }
 
     #[test]
@@ -647,7 +805,7 @@ mod tests {
             .collect();
         let prep = model
             .preparer()
-            .prepare(&pairs, |i| docs[i].as_str(), None)
+            .prepare(MEMORY_INSTRUCTION, &[], &pairs, |i| docs[i].as_str(), None)
             .unwrap();
         let actual = model.forward(prep).unwrap();
         for (q, scores) in questions.into_iter().zip(actual.chunks_exact(docs.len())) {

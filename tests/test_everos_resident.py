@@ -196,6 +196,11 @@ class ResidentRunTest(unittest.TestCase):
                         self.assertEqual(send("insert", turns=[turn])["inserted"], 1)
                         found = search()
                         self.assertEqual([r["memory"] for r in found["results"]], [text])
+                        block, = found["delivery_blocks"]
+                        self.assertEqual(block["anchor_ids"], ["D0:0"])
+                        self.assertEqual(block["source_ids"], ["D0:0"])
+                        self.assertIn(text, block["text"])
+                        self.assertEqual(found["profile"]["extra_window_pairs"], 0)
                         self.assertGreater(found["profile"]["split_ms"], 0)
                         self.assertEqual(gpu_pid(), initial_gpu)
                     weak = search("What color was my Martian submarine?")["profile"]
