@@ -25,7 +25,7 @@ struct Shared {
 
 struct Committed {
     #[cfg(feature = "qwen")]
-    revision: u64,
+    cursor: crate::RevisionCursor,
     heads: im::HashMap<String, String>,
     #[cfg(feature = "qwen")]
     retrieval: Arc<crate::RetrievalIndex>,
@@ -36,7 +36,11 @@ impl Committed {
     fn from_store(store: &Store) -> Option<Self> {
         (!store.recovery_required).then(|| Self {
             #[cfg(feature = "qwen")]
-            revision: store.revision(),
+            cursor: crate::RevisionCursor {
+                position: store.log.end(),
+                revision: store.revision(),
+                hash: store.index.history_hash,
+            },
             heads: store.index.heads.clone(),
             #[cfg(feature = "qwen")]
             retrieval: store.index.retrieval.clone(),
@@ -201,25 +205,29 @@ impl SharedStore {
     #[cfg(feature = "qwen")]
     pub(crate) fn retrieval_with_heads(
         &self,
-    ) -> Result<(Arc<crate::RetrievalIndex>, im::HashMap<String, String>, u64)> {
+    ) -> Result<(
+        Arc<crate::RetrievalIndex>,
+        im::HashMap<String, String>,
+        crate::RevisionCursor,
+    )> {
         let guard = self.inner.committed.read().unwrap();
         let snapshot = guard.as_ref().ok_or(Error::RecoveryRequired)?;
         Ok((
             snapshot.retrieval.clone(),
             snapshot.heads.clone(),
-            snapshot.revision,
+            snapshot.cursor,
         ))
     }
 
     #[cfg(feature = "qwen")]
     pub(crate) fn journal_end(&self) -> Result<crate::RevisionCursor> {
-        self.read(|s| {
-            Ok(crate::RevisionCursor {
-                position: s.log.end(),
-                revision: s.revision(),
-                hash: s.index.history_hash,
-            })
-        })
+        self.inner
+            .committed
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.cursor)
+            .ok_or(Error::RecoveryRequired)
     }
 
     pub(crate) fn recalled_records(&self, ids: &[String]) -> Result<Vec<Record>> {

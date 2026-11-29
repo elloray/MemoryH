@@ -612,3 +612,46 @@ fn local_model_extracts_grounded_inventory_evidence_with_new_limits() {
     assert!(pending.iter().any(|fact| fact.label.contains("shirt")));
     assert!(!pending.iter().any(|fact| fact.label.contains("jeans")));
 }
+
+#[test]
+fn distillation_retains_valid_siblings_and_retries_truncated_windows_with_one_entry() {
+    with_model(
+        |request| {
+            assert_eq!(request["max_tokens"], 640);
+            let entry =
+                &request["response_format"]["json_schema"]["schema"]["properties"]["memories"];
+            assert!(entry["items"]["properties"].get("valid_window").is_none());
+            if entry["maxItems"] == 4 {
+                return completion("length", "");
+            }
+            assert_eq!(entry["maxItems"], 1);
+            answer(
+                json!({"memories":[{"body":"Drinks tea.","kind":"preference","domain":"diet","topics":["tea"],
+            "sources":[1],"event_date":"","valid_from":"","valid_until":"","limit_quote":""}]}),
+            )
+        },
+        |s| {
+            assert_eq!(
+                s.distill(&[record("t1", "I drink tea.".into())], 1)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        },
+    );
+    with_model(
+        |_| {
+            let good = json!({"body":"Drinks tea.","kind":"preference","domain":"diet","topics":["tea"],"sources":[1]});
+            let mut invalid = good.clone();
+            invalid["event_date"] = json!("2025-02-30");
+            answer(json!({"memories":[invalid,good,{"kind":"unknown"}]}))
+        },
+        |s| {
+            let entries = s
+                .distill(&[record("t1", "I drink tea.".into())], 1)
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].1.domain, crate::qwen::FacetDomain::Diet);
+        },
+    );
+}

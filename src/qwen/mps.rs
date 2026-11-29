@@ -9,6 +9,8 @@ use crate::inference::inference_error;
 pub(super) struct Mps {
     dir: PathBuf,
     embedding: bool,
+    pub(super) ragged: bool,
+    pub(super) q8: bool,
     worker: Option<Worker>,
 }
 
@@ -18,6 +20,8 @@ pub(super) struct Worker {
     output: ChildStdout,
     legacy_prefix: Option<Vec<u32>>,
     pub(super) grouped: bool,
+    ragged: bool,
+    q8: bool,
 }
 
 impl Mps {
@@ -31,8 +35,18 @@ impl Mps {
         Ok(Self {
             dir,
             embedding,
+            ragged: worker.ragged,
+            q8: worker.q8,
             worker: Some(worker),
         })
+    }
+
+    fn reopen(&self) -> Result<Worker> {
+        let worker = Worker::open(&self.dir, self.embedding)?;
+        if worker.q8 != self.q8 || worker.ragged != self.ragged {
+            return Err(inference_error("Metal model changed while store was open"));
+        }
+        Ok(worker)
     }
 
     pub(super) fn grouped(&self) -> bool {
@@ -51,11 +65,11 @@ impl Mps {
     // logit invalidates its framing; a later question must start at a handshake.
     pub(super) fn run(&mut self, score: impl FnOnce(&mut Worker) -> Result<()>) -> Result<()> {
         if self.worker.is_none() {
-            self.worker = Some(Worker::open(&self.dir, self.embedding)?);
+            self.worker = Some(self.reopen()?);
         }
         if let Err(error) = score(self.worker.as_mut().unwrap()) {
             drop(self.worker.take());
-            return match Worker::open(&self.dir, self.embedding) {
+            return match self.reopen() {
                 Ok(replacement) => {
                     self.worker = Some(replacement);
                     Err(error)
@@ -71,7 +85,10 @@ impl Mps {
 
 impl Worker {
     fn open(dir: &Path, embedding: bool) -> Result<Self> {
-        let name = if embedding
+        let ggml = dir.join("memoryh-ggml").is_file();
+        let name = if ggml {
+            "memoryh-ggml"
+        } else if embedding
             && dir.join("qwen-embedding-mps-v2").is_file()
             && dir.join("qwen-embedding-mps-v2.pt").is_file()
         {
@@ -85,8 +102,18 @@ impl Worker {
         } else {
             "yuanbao-mps"
         };
-        let mut child = Command::new(dir.join(name))
-            .arg(dir.join(format!("{name}.pt")))
+        let mut command = Command::new(dir.join(name));
+        if ggml {
+            let (file, mode) = if embedding {
+                ("qwen-embedding.gguf", "embedding")
+            } else {
+                ("yuanbao.gguf", "rank")
+            };
+            command.arg(dir.join(file)).arg(mode);
+        } else {
+            command.arg(dir.join(format!("{name}.pt")));
+        }
+        let mut child = command
             .env("PYTORCH_ENABLE_MPS_FALLBACK", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -97,10 +124,18 @@ impl Worker {
             child,
             legacy_prefix: None,
             grouped: false,
+            ragged: ggml,
+            q8: false,
         };
         let mut hello = [0; 4];
         worker.output.read_exact(&mut hello)?;
-        if embedding {
+        if ggml {
+            worker.q8 = embedding && &hello == b"GGEQ";
+            if !worker.q8 && hello != *(if embedding { b"GGE1" } else { b"GGR1" }) {
+                return Err(inference_error("invalid ggml-metal handshake"));
+            }
+            worker.grouped = true;
+        } else if embedding {
             worker.grouped = &hello == b"EMB2";
             if !worker.grouped && &hello != b"EMB1" {
                 return Err(inference_error("invalid Qwen embedding handshake"));

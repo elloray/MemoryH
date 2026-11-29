@@ -36,6 +36,17 @@ DEFAULT_SETTINGS = {
 }
 
 
+def ggml_assets(directory, weights):
+    marker = directory / "memoryh-ggml-static-v1"
+    if marker.is_file():
+        return [directory / "memoryh-ggml", directory / weights, marker]
+    libs = directory / "lib-b12779"
+    return [directory / "memoryh-ggml", directory / weights, *(
+        libs / f"lib{name}.1.dylib"
+        for name in ("llama", "ggml", "ggml-base", "ggml-blas", "ggml-cpu", "ggml-metal", "ggml-rpc")
+    )]
+
+
 def new_run_settings():
     settings = DEFAULT_SETTINGS.copy()
     for key, worker in (
@@ -46,6 +57,12 @@ def new_run_settings():
         if override is not None:
             if override:
                 settings[key] = str(Path(override).expanduser().resolve())
+            continue
+        model = "qwen-embedding.gguf" if key == "MEMORYH_ENCODER_MPS_DIR" else "yuanbao.gguf"
+        ggml = next((directory for directory in (ROOT / "target/qwen-ggml-q8", ROOT / "target/qwen-ggml")
+                     if all(path.is_file() for path in ggml_assets(directory, model))), None)
+        if ggml is not None:
+            settings[key] = str(ggml)
             continue
         prepared = ROOT / "target" / worker
         native = prepared / worker
@@ -263,6 +280,10 @@ def main(prepare_only):
         for p in [
             *sorted((ROOT / "src").rglob("*.rs")),
             ROOT / "examples/locomo_qwen.rs",
+            ROOT / "scripts/qwen-ggml.cpp",
+            ROOT / "scripts/qwen-ggml-b12779.patch",
+            ROOT / "scripts/prepare-qwen-ggml.py",
+            ROOT / "scripts/qwen_weights.py",
             ROOT / "scripts/yuanbao-mps.cpp",
             ROOT / "scripts/prepare-yuanbao-mps.py",
             ROOT / "scripts/benchmark-scann.py",
@@ -302,32 +323,43 @@ def main(prepare_only):
         "splitter_slots": 4,
         "cache_prompt": True,
     }
-    mps = Path(settings.get("MEMORYH_YUANBAO_MPS_DIR", ROOT / "target/yuanbao-mps"))
-    worker = "yuanbao-mps-v2" if (mps / "yuanbao-mps-v2").is_file() else "yuanbao-mps"
-    # Old frozen executables know only MPS1/2. New executables select SDPA
-    # when present, so installing it later must invalidate their frozen run.
-    knows_sdpa = not prior or prior.get("mps_protocol") == 3
-    if knows_sdpa:
-        manifest["mps_protocol"] = 3
-    if knows_sdpa and (mps / "yuanbao-mps-sdpa").is_file():
-        worker = "yuanbao-mps-sdpa"
     models = ROOT / "target/memoryh-models"
     paths = [
-        mps / worker, mps / f"{worker}.pt", models / "qwen/model_int8.onnx",
         models / "qwen/tokenizer.json", models / "yuanbao/tokenizer.json",
         models / "splitter" / bench.GGUF, bench.DEPS / "llama/llama-server",
         bench.DEPS / "build/libscann_core.dylib",
         ROOT / "target/ort-cpu/build/Release/libonnxruntime.1.32.0.dylib",
     ]
+    # Frozen binaries only select protocols they supported when first built.
+    knows_ggml = not prior or prior.get("ggml_protocol") == 1
+    if knows_ggml:
+        manifest["ggml_protocol"] = 1
+
+    mps = Path(settings.get("MEMORYH_YUANBAO_MPS_DIR", ROOT / "target/yuanbao-mps"))
+    if knows_ggml and (mps / "memoryh-ggml").is_file():
+        paths.extend(ggml_assets(mps, "yuanbao.gguf"))
+        manifest["reranker"] = "Yuanbao ggml-metal"
+    else:
+        worker = "yuanbao-mps-v2" if (mps / "yuanbao-mps-v2").is_file() else "yuanbao-mps"
+        if not prior or prior.get("mps_protocol") == 3:
+            manifest["mps_protocol"] = 3
+            if (mps / "yuanbao-mps-sdpa").is_file():
+                worker = "yuanbao-mps-sdpa"
+        paths.extend([mps / worker, mps / f"{worker}.pt"])
     if encoder := settings.get("MEMORYH_ENCODER_MPS_DIR"):
-        paths.remove(models / "qwen/model_int8.onnx")
-        encoder_worker = "qwen-embedding-mps"
-        if not prior or prior.get("embedding_protocol") == 2:
-            manifest["embedding_protocol"] = 2
-            if all((Path(encoder) / name).is_file() for name in (f"{encoder_worker}-v2", f"{encoder_worker}-v2.pt")):
-                encoder_worker += "-v2"
-        paths.extend(Path(encoder) / name for name in (encoder_worker, f"{encoder_worker}.pt"))
-    manifest["runtime_sha256"] = {os.path.relpath(p, ROOT): digest(p) for p in paths}
+        directory = Path(encoder)
+        if knows_ggml and (directory / "memoryh-ggml").is_file():
+            paths.extend(ggml_assets(directory, "qwen-embedding.gguf"))
+        else:
+            worker = "qwen-embedding-mps"
+            if not prior or prior.get("embedding_protocol") == 2:
+                manifest["embedding_protocol"] = 2
+                if all((directory / name).is_file() for name in (f"{worker}-v2", f"{worker}-v2.pt")):
+                    worker += "-v2"
+            paths.extend([directory / worker, directory / f"{worker}.pt"])
+    else:
+        paths.append(models / "qwen/model_int8.onnx")
+    manifest["runtime_sha256"] = {os.path.relpath(p, ROOT): digest(p) for p in dict.fromkeys(paths)}
     if prior is not None:
         if prior["runtime_sha256"] != manifest["runtime_sha256"]:
             raise RuntimeError(f"Model or runtime changed for frozen run {OUT}")

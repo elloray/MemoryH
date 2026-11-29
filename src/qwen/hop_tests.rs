@@ -147,3 +147,107 @@ fn local_model_searches_when_only_the_intermediate_person_is_known() {
     assert_eq!(step.anchor, "Bob");
     assert!(step.queries.iter().any(|q| q.contains("Bob")));
 }
+
+#[test]
+fn entity_proof_needs_a_scored_terminal_source_to_skip_followup() {
+    let view = views::ViewHits {
+        proof: ["anchor", "target"].map(String::from).to_vec(),
+        ..Default::default()
+    };
+    let ids = ["anchor", "noise", "target"].map(String::from);
+    assert!(view.supported_chain(&ids, &[-2., 4., 1.]));
+    assert!(!view.supported_chain(&ids, &[4., 4., f32::NEG_INFINITY]));
+    assert!(!view.supported_chain(&ids, &[4., 4., -1.]));
+    assert!(!view.supported_chain(&ids[..2], &[4., 4.]));
+}
+
+#[test]
+fn disjoint_sessions_proceed_while_an_overlapping_writer_waits() {
+    use std::sync::mpsc;
+    let writers = SessionWriters::default();
+    let writes = |key: &str| Mutation::Retract {
+        key: key.into(),
+        expected_id: key.into(),
+    };
+    let first = [writes("D2:1"), writes("D1:1")];
+    let held = writers.acquire(&first);
+    std::thread::scope(|scope| {
+        let (done, rx) = mpsc::channel();
+        let done2 = done.clone();
+        let writers = &writers;
+        scope.spawn(move || {
+            let overlapping = [writes("D1:7"), writes("D3:2")];
+            let _guard = writers.acquire(&overlapping);
+            done.send("overlap").unwrap();
+        });
+        scope.spawn(move || {
+            let independent = [writes("D4:8")];
+            let _guard = writers.acquire(&independent);
+            done2.send("independent").unwrap();
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "independent"
+        );
+        drop(held);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "overlap");
+    });
+}
+
+#[test]
+#[ignore = "requires both configured ggml-metal models and the native ScaNN library"]
+fn concurrent_session_writes_reopen_with_their_own_context_vectors() {
+    use std::sync::Barrier;
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = PathBuf::from(std::env::var_os("MEMORYH_TEST_GGML_DIR").unwrap());
+    let models = QwenModels::load(
+        bundle.join("qwen"),
+        bundle.join("yuanbao"),
+        Path::new(""),
+        2,
+    )
+    .unwrap();
+    let store = QwenStore::open(dir.path(), Options::default(), models.clone()).unwrap();
+    let gate = Barrier::new(2);
+    let branches = [("D2", "Bob"), ("D8", "Alice")];
+    let mutation = |key: String, body: String| {
+        Mutation::Put(Memory {
+            id: key.clone(),
+            key,
+            body,
+            source: String::new(),
+        })
+    };
+    std::thread::scope(|scope| {
+        for (session, person) in branches {
+            let gate = &gate;
+            let store = store.clone();
+            let mutation = &mutation;
+            scope.spawn(move || {
+                gate.wait();
+                store
+                    .apply(&[mutation(format!("{session}:1"), format!("I met {person}."))])
+                    .unwrap();
+                store
+                    .apply(&[mutation(
+                        format!("{session}:2"),
+                        "They moved to Hangzhou.".into(),
+                    )])
+                    .unwrap();
+            });
+        }
+    });
+    drop(store);
+    let store = QwenStore::open(dir.path(), Options::default(), models.clone()).unwrap();
+    let (snapshot, _, cursor) = store.store.retrieval_with_heads().unwrap();
+    assert_eq!(cursor.revision(), 4);
+    for (session, person) in branches {
+        let id = format!("{session}:2");
+        assert_eq!(snapshot.context.sessions.context(&id), [person]);
+        let text = format!("[Session context: {person}]\nThey moved to Hangzhou.");
+        let expected = models.encoder.embed(&[&text]).unwrap();
+        let actual = snapshot.embedding_of(&id).unwrap();
+        let cosine: f32 = actual.iter().zip(&expected[0]).map(|(a, b)| a * b).sum();
+        assert!(cosine > 0.99999, "{session}: {cosine}");
+    }
+}

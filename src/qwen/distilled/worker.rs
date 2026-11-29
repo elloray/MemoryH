@@ -1,0 +1,840 @@
+use super::{DistilledMeta, Snapshot, Summary};
+use crate::qwen::{
+    QwenModels, bind_model,
+    evidence::turn,
+    views::{decode, encode, upsert},
+};
+use crate::retrieval::scann::{ScannBase, ScannLibrary};
+use crate::{Error, Mutation, Options, Record, Result, RevisionCursor, SharedStore, Store};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const PROGRESS: &str = "__derived__/cursor";
+const TARGET: &str = "__derived__/target";
+const STRIDE: u64 = 20;
+const OVERLAP: u64 = 4;
+pub(super) const MAX_SUMMARIES: usize = 8;
+
+#[derive(Default)]
+pub(in crate::qwen) struct Activity {
+    queries: AtomicUsize,
+    background: [Mutex<()>; 2],
+}
+
+pub(in crate::qwen) static ACTIVITY: Activity = Activity {
+    queries: AtomicUsize::new(0),
+    background: [Mutex::new(()), Mutex::new(())],
+};
+
+impl Activity {
+    pub(in crate::qwen) fn enter(&self) -> Foreground<'_> {
+        self.queries.fetch_add(1, Ordering::SeqCst);
+        Foreground(self)
+    }
+
+    fn idle<T>(&self, stop: &AtomicBool, f: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+        while !stop.load(Ordering::Acquire) {
+            if self.queries.load(Ordering::SeqCst) == 0
+                && let Some(_permit) = self.background.iter().find_map(|lock| lock.try_lock().ok())
+                && self.queries.load(Ordering::SeqCst) == 0
+            {
+                return f().map(Some);
+            }
+            thread::park_timeout(Duration::from_millis(20));
+        }
+        Ok(None)
+    }
+}
+
+pub(in crate::qwen) struct Foreground<'a>(&'a Activity);
+impl Drop for Foreground<'_> {
+    fn drop(&mut self) {
+        self.0.queries.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+// Numeric turn keys share a stable 20-turn core with four preceding turns of context.
+// All other keys are independent sessions, including historical whole-session imports.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+struct Window {
+    session: String,
+    core: Option<u64>,
+}
+
+impl Window {
+    fn of(key: &str) -> (Self, u64) {
+        match turn(key) {
+            Some((prefix, n, _)) => (
+                Self {
+                    session: prefix.into(),
+                    core: Some(n / STRIDE),
+                },
+                n,
+            ),
+            None => (
+                Self {
+                    session: key.into(),
+                    core: None,
+                },
+                0,
+            ),
+        }
+    }
+    fn next_overlap(&self, n: u64) -> Option<Self> {
+        self.core
+            .filter(|_| n % STRIDE >= STRIDE - OVERLAP)
+            .map(|core| Self {
+                session: self.session.clone(),
+                core: Some(core + 1),
+            })
+    }
+    fn source_ids(
+        &self,
+        raw: &crate::RetrievalIndex,
+        heads: &im::HashMap<String, String>,
+    ) -> Vec<String> {
+        let Some(bucket) = self.core else {
+            return heads.get(&self.session).cloned().into_iter().collect();
+        };
+        let start = bucket * STRIDE;
+        let mut has_core = false;
+        let ids = raw
+            .context
+            .sessions
+            .keys_in_window(
+                &self.session,
+                start.saturating_sub(OVERLAP),
+                start.saturating_add(STRIDE - 1),
+            )
+            .filter_map(|(n, key)| {
+                has_core |= n >= start;
+                heads.get(key).cloned()
+            })
+            .collect();
+        if has_core { ids } else { Vec::new() }
+    }
+
+    fn prefix(&self) -> String {
+        let core = self.core.map_or_else(|| "single".into(), |n| n.to_string());
+        format!(
+            "__derived__/summary/{core}/{}/",
+            self.session.replace('%', "%25").replace('/', "%2F")
+        )
+    }
+}
+
+#[derive(Default)]
+struct Repairs {
+    revision: u64,
+    notified: BTreeSet<Window>,
+    pending: BTreeSet<Window>,
+}
+
+impl Repairs {
+    fn request(&mut self, revision: u64, keys: &[String]) -> bool {
+        if revision < self.revision {
+            return false;
+        }
+        if revision > self.revision {
+            self.notified.clear();
+            self.revision = revision;
+        }
+        let mut wake = false;
+        for key in keys {
+            let (window, n) = Window::of(key);
+            for w in window
+                .next_overlap(n)
+                .into_iter()
+                .chain(std::iter::once(window))
+            {
+                if self.notified.insert(w.clone()) {
+                    self.pending.insert(w);
+                    wake = true;
+                }
+            }
+        }
+        wake
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Pass {
+    #[serde(flatten)]
+    cursor: RevisionCursor,
+    after: Option<Window>,
+}
+impl Pass {
+    fn covers(&self, window: &Window, revision: u64) -> bool {
+        revision <= self.cursor.revision() && self.after.as_ref().is_some_and(|last| window <= last)
+    }
+}
+
+struct Extracted {
+    window: Window,
+    items: Vec<(String, DistilledMeta)>,
+}
+
+const WINDOWS_PER_COMMIT: usize = 8;
+
+struct State {
+    resume: Option<Pass>,
+    db: Store,
+    snapshot: Snapshot,
+    cursor: RevisionCursor,
+}
+
+impl State {
+    fn open(dir: &Path, source: &SharedStore, marker: &str) -> Result<Self> {
+        let side = dir.join(".memoryh-views-v2");
+        let mut db = Store::open(&side, Options::default())?;
+        bind_model(&side, &db, marker)?;
+        let read_cursor = |r: Option<Record>| {
+            r.map(|r| decode::<RevisionCursor>(&r.memory.source))
+                .transpose()
+        };
+        let mut cursor = read_cursor(db.get(PROGRESS)?)?.unwrap_or_default();
+        let mut resume = db
+            .get(TARGET)?
+            .map(|r| decode::<Pass>(&r.memory.source))
+            .transpose()?;
+        let target = resume.as_ref().map(|p| p.cursor);
+        let end = source.journal_end()?;
+        // Check the unfinished batch's WAL lineage as well as the published cursor.
+        for c in [Some(cursor), target].into_iter().flatten() {
+            let mut check = RevisionCursor::default();
+            let valid = c == end
+                || (c.position <= end.position
+                    && check.frames(dir, c.position, |_, _| Ok(())).is_ok()
+                    && check == c);
+            if !valid {
+                let mut stale: Vec<_> = db
+                    .visible_keys(db.revision())?
+                    .map(|(k, id)| Mutation::Retract {
+                        key: k.into(),
+                        expected_id: id.into(),
+                    })
+                    .collect();
+                stale.sort_by_key(|op| matches!(op, Mutation::Retract{key,..} if key == TARGET || key == PROGRESS));
+                for chunk in stale.chunks(128) {
+                    db.apply(chunk)?;
+                }
+                cursor = RevisionCursor::default();
+                resume = None;
+                break;
+            }
+        }
+        let keys: Vec<_> = db
+            .visible_keys(db.revision())?
+            .filter(|(k, _)| k.starts_with("__derived__/summary/"))
+            .map(|(k, _)| k.to_owned())
+            .collect();
+        let mut snapshot = Snapshot {
+            through_revision: cursor.revision(),
+            ..Default::default()
+        };
+        for batch in keys.chunks(128) {
+            let mut summaries = Vec::with_capacity(batch.len());
+            let mut missing = BTreeSet::new();
+            for key in batch {
+                let record = db.get(key)?.unwrap();
+                let mut meta: DistilledMeta = decode(&record.memory.source)?;
+                if meta.domain == super::FacetDomain::Other {
+                    meta.domain = super::FacetDomain::from_topics(&meta.topics);
+                }
+                if !meta.valid()
+                    || meta.through_revision > target.unwrap_or(cursor).revision()
+                    || record.memory.body.trim().is_empty()
+                    || record.memory.body.chars().count() > 240
+                {
+                    return Err(Error::Corrupt("invalid distilled memory".into()));
+                }
+                if meta.source_days.is_empty() {
+                    missing.extend(meta.source_ids.iter().map(|(_, id)| id.clone()));
+                }
+                summaries.push(Summary { record, meta });
+            }
+            let mut days = std::collections::HashMap::new();
+            if !missing.is_empty() {
+                for record in source.recalled_records(&missing.into_iter().collect::<Vec<_>>())? {
+                    days.insert(
+                        record.memory.id,
+                        crate::qwen::session_date(&record.memory.source).map(|d| d.to_julian_day()),
+                    );
+                }
+            }
+            for mut summary in summaries {
+                if summary.meta.source_days.is_empty() {
+                    summary.meta.source_days = summary
+                        .meta
+                        .source_ids
+                        .iter()
+                        .map(|(_, id)| days[id])
+                        .collect();
+                }
+                snapshot.insert(summary);
+            }
+        }
+        snapshot.index = db.index.retrieval.clone();
+        Ok(Self {
+            resume,
+            db,
+            snapshot,
+            cursor,
+        })
+    }
+
+    fn replace(
+        &mut self,
+        batch: Vec<Extracted>,
+        embeddings: &[Vec<f32>],
+        end: RevisionCursor,
+    ) -> Result<()> {
+        let mut changes = Vec::new();
+        let mut vectors = Vec::new();
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        let version = self.db.revision() + 1;
+        let after = batch.last().expect("nonempty window batch").window.clone();
+        let mut embeddings = embeddings.iter();
+        for Extracted { window, items } in batch {
+            let prefix = window.prefix();
+            let count = items.len();
+            for (slot, (body, meta)) in items.into_iter().enumerate() {
+                let key = format!("{prefix}{slot}");
+                let op = upsert(&mut self.db, &key, version, encode(&meta)?, body)?;
+                if let Mutation::Replace { expected_id, .. } = &op {
+                    removed.push(expected_id.clone());
+                }
+                added.push((key, meta));
+                changes.push(op);
+                vectors.push(Some(
+                    embeddings
+                        .next()
+                        .expect("one embedding per summary")
+                        .as_slice(),
+                ));
+            }
+            for slot in count..MAX_SUMMARIES {
+                let key = format!("{prefix}{slot}");
+                if let Some(r) = self.db.get(&key)? {
+                    removed.push(r.memory.id.clone());
+                    changes.push(Mutation::Retract {
+                        key,
+                        expected_id: r.memory.id,
+                    });
+                    vectors.push(None);
+                }
+            }
+        }
+        let pass = Pass {
+            cursor: end,
+            after: Some(after),
+        };
+        changes.push(upsert(
+            &mut self.db,
+            TARGET,
+            version,
+            encode(&pass)?,
+            String::new(),
+        )?);
+        vectors.push(None);
+        self.db.apply_with_embeddings(&changes, &vectors)?;
+        for id in removed {
+            self.snapshot.remove(&id);
+        }
+        for (key, meta) in added {
+            self.snapshot.insert(Summary {
+                record: self.db.get(&key)?.unwrap(),
+                meta,
+            });
+        }
+        self.snapshot.index = self.db.index.retrieval.clone();
+        Ok(())
+    }
+
+    fn catch_up(&mut self, worker: &Worker<'_>) -> Result<()> {
+        let (raw, heads, end) = worker.source.retrieval_with_heads()?;
+        let (repair_revision, repairs) = {
+            let queue = worker.repairs.lock().unwrap();
+            (queue.revision, queue.pending.clone())
+        };
+        let mut dirty = repairs.clone();
+        if self.cursor == end && dirty.is_empty() && self.resume.is_none() {
+            return Ok(());
+        }
+        let mut cursor = self.cursor;
+        cursor.visit(worker.dir, end.position, |revision, ops| {
+            for op in ops {
+                let key = match op {
+                    Mutation::Put(m) | Mutation::Replace { memory: m, .. } => &m.key,
+                    Mutation::Retract { key, .. } => key,
+                };
+                let (w, n) = Window::of(key);
+                for window in w.next_overlap(n).into_iter().chain(std::iter::once(w)) {
+                    if !self
+                        .resume
+                        .as_ref()
+                        .is_some_and(|pass| pass.covers(&window, revision))
+                    {
+                        dirty.insert(window);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if cursor != end {
+            return Err(Error::Corrupt("distillation cursor mismatch".into()));
+        }
+        let mut dirty = dirty.into_iter();
+        loop {
+            let windows: Vec<_> = dirty.by_ref().take(WINDOWS_PER_COMMIT).collect();
+            if windows.is_empty() {
+                break;
+            }
+            let Some(batch) = worker.extract_batch(&windows, &raw, &heads, end)? else {
+                return Ok(());
+            };
+            let texts: Vec<_> = batch
+                .iter()
+                .flat_map(|window| window.items.iter().map(|(s, _)| s.as_str()))
+                .collect();
+            let Some(vectors) =
+                ACTIVITY.idle(worker.stop, || worker.models.encoder.embed(&texts))?
+            else {
+                return Ok(());
+            };
+            self.replace(batch, &vectors, end)?;
+            *worker.published.write().unwrap() = self.snapshot.clone();
+        }
+        let version = self.db.revision() + 1;
+        let progress = upsert(
+            &mut self.db,
+            PROGRESS,
+            version,
+            encode(&end)?,
+            String::new(),
+        )?;
+        let mut finish = vec![progress];
+        if let Some(mark) = self.db.get(TARGET)? {
+            finish.push(Mutation::Retract {
+                key: TARGET.into(),
+                expected_id: mark.memory.id,
+            });
+        }
+        self.db.apply(&finish)?;
+        {
+            let mut queue = worker.repairs.lock().unwrap();
+            if queue.revision == repair_revision {
+                queue.pending.retain(|window| !repairs.contains(window));
+            }
+        }
+        self.resume = None;
+        self.cursor = end;
+        self.snapshot.through_revision = end.revision();
+        self.snapshot.base = Arc::new(
+            self.snapshot
+                .base
+                .updated(worker.library, &self.snapshot.index)?,
+        );
+        *worker.published.write().unwrap() = self.snapshot.clone();
+        Ok(())
+    }
+}
+
+struct Worker<'a> {
+    dir: &'a Path,
+    source: &'a SharedStore,
+    models: &'a QwenModels,
+    library: &'a Arc<ScannLibrary>,
+    stop: &'a AtomicBool,
+    repairs: &'a Mutex<Repairs>,
+    published: &'a RwLock<Snapshot>,
+}
+
+impl Worker<'_> {
+    fn extract_batch(
+        &self,
+        windows: &[Window],
+        raw: &crate::RetrievalIndex,
+        heads: &im::HashMap<String, String>,
+        end: RevisionCursor,
+    ) -> Result<Option<Vec<Extracted>>> {
+        // A fast lane can start the next request immediately. Indexing the results restores
+        // window order before the batch and its contiguous resume cursor become durable.
+        let next = AtomicUsize::new(0);
+        let lane = || -> Result<Vec<(usize, Extracted)>> {
+            let mut collected = Vec::new();
+            while !self.stop.load(Ordering::Acquire) {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(window) = windows.get(i) else { break };
+                let ids = window.source_ids(raw, heads);
+                let rows = self.source.recalled_records(&ids)?;
+                let mut items = Vec::new();
+                for chunk in rows.chunks((STRIDE + OVERLAP) as usize) {
+                    let Some(drafts) = ACTIVITY.idle(self.stop, || {
+                        self.models.splitter.distill(chunk, end.revision())
+                    })?
+                    else {
+                        return Ok(collected);
+                    };
+                    items.extend(drafts);
+                }
+                items.truncate(MAX_SUMMARIES);
+                collected.push((
+                    i,
+                    Extracted {
+                        window: window.clone(),
+                        items,
+                    },
+                ));
+            }
+            Ok(collected)
+        };
+        let mut results = thread::scope(|scope| -> Result<_> {
+            let other = (windows.len() > 1).then(|| scope.spawn(lane));
+            let mut results = lane()?;
+            if let Some(other) = other {
+                results.extend(other.join().expect("distillation lane panicked")?);
+            }
+            Ok(results)
+        })?;
+        if results.len() != windows.len() {
+            return Ok(None);
+        }
+        results.sort_unstable_by_key(|(i, _)| *i);
+        Ok(Some(results.into_iter().map(|(_, item)| item).collect()))
+    }
+}
+
+// A burst of single-turn commits belongs to the same conversation window.
+// Flush short/quiet sessions too. Bound the wait when writes are continuous.
+fn coalesce(rx: &mpsc::Receiver<()>) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(1));
+        if wait.is_zero() {
+            return true;
+        }
+        match rx.recv_timeout(wait) {
+            Ok(()) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => return true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+}
+
+pub(in crate::qwen) struct Distiller {
+    published: Arc<RwLock<Snapshot>>,
+    stop: Arc<AtomicBool>,
+    repairs: Arc<Mutex<Repairs>>,
+    signal: Option<mpsc::SyncSender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Distiller {
+    pub(in crate::qwen) fn open(
+        dir: &Path,
+        source: SharedStore,
+        models: QwenModels,
+        library: Arc<ScannLibrary>,
+    ) -> Result<Self> {
+        let dir = dir.canonicalize()?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let published = Arc::new(RwLock::new(Snapshot::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (state, stopping) = (published.clone(), stop.clone());
+        let repairs = Arc::new(Mutex::new(Repairs::default()));
+        let pending = repairs.clone();
+        let worker = thread::Builder::new()
+            .name("memoryh-distill".into())
+            .spawn(move || {
+                let mut active = None;
+                let worker = Worker {
+                    dir: &dir,
+                    source: &source,
+                    models: &models,
+                    library: &library,
+                    stop: &stopping,
+                    repairs: &pending,
+                    published: &state,
+                };
+                let mut retry = false;
+                loop {
+                    if retry {
+                        if matches!(
+                            rx.recv_timeout(Duration::from_secs(30)),
+                            Err(mpsc::RecvTimeoutError::Disconnected)
+                        ) {
+                            break;
+                        }
+                    } else if rx.recv().is_err() {
+                        break;
+                    }
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    retry = false;
+                    let result = (|| {
+                        if active.is_none() {
+                            let mut loaded = State::open(&dir, &source, models.encoder.marker())?;
+                            *state.write().unwrap() = loaded.snapshot.clone();
+                            loaded.snapshot.base =
+                                Arc::new(ScannBase::build(&library, &loaded.snapshot.index)?);
+                            *state.write().unwrap() = loaded.snapshot.clone();
+                            active = Some(loaded);
+                        }
+                        let state = active.as_mut().unwrap();
+                        if state.cursor != source.journal_end()? && !coalesce(&rx) {
+                            return Ok(());
+                        }
+                        state.catch_up(&worker)
+                    })();
+                    if let Err(e) = result {
+                        eprintln!("MemoryH distilled views: {e}");
+                        active = None;
+                        retry = true;
+                    }
+                }
+            })?;
+        let this = Self {
+            published,
+            stop,
+            repairs,
+            signal: Some(tx),
+            worker: Some(worker),
+        };
+        this.notify();
+        Ok(this)
+    }
+
+    pub(in crate::qwen) fn notify(&self) {
+        let _ = self.signal.as_ref().unwrap().try_send(());
+    }
+    pub(in crate::qwen) fn repair(&self, revision: u64, keys: &[String]) {
+        if !keys.is_empty() && self.repairs.lock().unwrap().request(revision, keys) {
+            self.notify();
+        }
+    }
+
+    pub(in crate::qwen) fn snapshot(&self) -> Snapshot {
+        self.published.read().unwrap().clone()
+    }
+}
+
+impl Drop for Distiller {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.signal.take();
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Memory;
+    #[test]
+    fn interrupted_generation_reopens_with_vectors_and_rejects_a_different_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let raw = |path: &Path, body: &str| {
+            let store = Store::open(path, Options::default()).unwrap().into_shared();
+            store
+                .apply(&[Mutation::Put(Memory {
+                    key: "D1:0".into(),
+                    id: "id0".into(),
+                    source: "2024-01-01".into(),
+                    body: body.into(),
+                })])
+                .unwrap();
+            store
+        };
+        let source = raw(dir.path(), "I play the oboe.");
+        let mut state = State::open(dir.path(), &source, crate::qwen::MODEL_MARKER).unwrap();
+        let end = source.journal_end().unwrap();
+        let target = upsert(
+            &mut state.db,
+            TARGET,
+            1,
+            encode(&end).unwrap(),
+            String::new(),
+        )
+        .unwrap();
+        state.db.apply(&[target]).unwrap();
+        let meta = DistilledMeta {
+            domain: crate::qwen::FacetDomain::Other,
+            kind: super::super::DistilledKind::Preference,
+            event_date: None,
+            valid_window: None,
+            topics: vec!["wind instruments".into()],
+            source_days: vec![], // exercise a legacy on-disk summary
+            source_ids: vec![("D1:0".into(), "id0".into())],
+            through_revision: 1,
+        };
+        let vector = vec![1.0; crate::qwen::encoder::DIMENSION];
+        state
+            .replace(
+                vec![
+                    Extracted {
+                        window: Window::of("D1:0").0,
+                        items: vec![("The user plays the oboe.".into(), meta)],
+                    },
+                    Extracted {
+                        window: Window::of("D1:20").0,
+                        items: vec![],
+                    },
+                ],
+                &[vector],
+                end,
+            )
+            .unwrap();
+        drop(state);
+        let reopened = State::open(dir.path(), &source, crate::qwen::MODEL_MARKER).unwrap();
+        let pass = reopened.resume.as_ref().unwrap();
+        assert!(pass.covers(&Window::of("D1:0").0, 1));
+        assert!(pass.covers(&Window::of("D1:20").0, 1));
+        assert_eq!(
+            reopened.db.revision(),
+            2,
+            "two windows share one commit after the initial checkpoint"
+        );
+        assert!(!pass.covers(&Window::of("D1:0").0, 2));
+        assert!(!pass.covers(&Window::of("D2:0").0, 1));
+        assert_eq!(reopened.cursor.revision(), 0);
+        let id = reopened.snapshot.index.lexical("oboe", 1).pop().unwrap();
+        assert_eq!(
+            reopened.snapshot.index.embedding_of(&id).unwrap().len(),
+            crate::qwen::encoder::DIMENSION
+        );
+        assert_eq!(reopened.snapshot.entries[&id].meta.source_ids[0].1, "id0");
+        assert_eq!(
+            reopened.snapshot.entries[&id].meta.source_days,
+            [crate::qwen::session_date("2024-01-01").map(|d| d.to_julian_day())]
+        );
+        drop(reopened);
+        let unrelated = raw(other.path(), "I play the lute.");
+        std::fs::rename(
+            dir.path().join(".memoryh-views-v2"),
+            other.path().join(".memoryh-views-v2"),
+        )
+        .unwrap();
+        let restored = State::open(other.path(), &unrelated, crate::qwen::MODEL_MARKER).unwrap();
+        assert!(restored.snapshot.entries.is_empty());
+        assert!(restored.snapshot.index.lexical("oboe", 1).is_empty());
+    }
+
+    #[test]
+    fn windows_follow_numeric_order_across_padding_and_retractions() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Store::open(dir.path(), Options::default())
+            .unwrap()
+            .into_shared();
+        let keys = ["D1:30", "D1:020", "D1:17", "D2:20", "D1:15", "legacy"];
+        let ops = keys.map(|key| {
+            Mutation::Put(Memory {
+                id: format!("id-{key}"),
+                key: key.into(),
+                source: String::new(),
+                body: "raw".into(),
+            })
+        });
+        source.apply(&ops).unwrap();
+        let (raw, heads, _) = source.retrieval_with_heads().unwrap();
+        let (window, _) = Window::of("D1:20");
+        assert_eq!(
+            window.source_ids(&raw, &heads),
+            ["id-D1:17", "id-D1:020", "id-D1:30"]
+        );
+        assert_eq!(
+            Window::of("legacy").0.source_ids(&raw, &heads),
+            ["id-legacy"]
+        );
+        let changes = ["D1:020", "D1:30"].map(|key| Mutation::Retract {
+            key: key.into(),
+            expected_id: format!("id-{key}"),
+        });
+        source.apply(&changes).unwrap();
+        let (raw, heads, _) = source.retrieval_with_heads().unwrap();
+        assert!(window.source_ids(&raw, &heads).is_empty());
+        let mut repairs = Repairs::default();
+        assert!(repairs.request(1, &["D1:17".into()]));
+        assert_eq!(repairs.pending.len(), 2);
+        assert!(!repairs.request(1, &["D1:17".into()]));
+        assert!(repairs.request(2, &["D1:17".into()]));
+    }
+
+    #[test]
+    fn concurrent_stores_share_two_idle_slots() {
+        let activity = Activity::default();
+        let stop = AtomicBool::default();
+        let (entered, rx) = mpsc::channel();
+        let release = std::sync::Barrier::new(3);
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    activity
+                        .idle(&stop, || {
+                            entered.send(()).unwrap();
+                            release.wait();
+                            Ok(())
+                        })
+                        .unwrap()
+                });
+            }
+            for _ in 0..2 {
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            scope.spawn(|| {
+                activity
+                    .idle(&stop, || {
+                        entered.send(()).unwrap();
+                        Ok(())
+                    })
+                    .unwrap()
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+            let query = activity.enter();
+            release.wait();
+            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+            drop(query);
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+    }
+
+    #[test]
+    fn online_queries_pause_new_window_submissions_and_resume_after_last_reader() {
+        let activity = Activity::default();
+        let stop = AtomicBool::default();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            let a = activity.enter();
+            let b = activity.enter();
+            s.spawn(|| {
+                activity
+                    .idle(&stop, || {
+                        tx.send(()).unwrap();
+                        Ok(())
+                    })
+                    .unwrap()
+            });
+            drop(a);
+            assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());
+            drop(b);
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+    }
+}

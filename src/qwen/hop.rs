@@ -1,6 +1,6 @@
 //! At most one evidence-conditioned search, against the original read snapshot.
 use super::*;
-use crate::retrieval::{RecallPool, RetrievalIndex, scann::ScannBase};
+use crate::retrieval::RecallPool;
 
 pub(super) fn structural_hint(q: &str) -> bool {
     let lower = q.to_lowercase();
@@ -182,6 +182,7 @@ pub(super) fn needed(
 #[derive(Default)]
 pub(super) struct Increment {
     pub records: Vec<Record>,
+    pub groups: HashMap<String, Vec<String>>,
     pub direct: Vec<f32>,
     pub aspects: Vec<Vec<f32>>,
     pub queries: Vec<String>,
@@ -195,19 +196,11 @@ pub(super) struct Increment {
 
 pub(super) struct HopSearch<'a> {
     pub store: &'a QwenStore,
-    pub snapshot: &'a RetrievalIndex,
-    pub heads: &'a im::HashMap<String, String>,
-    pub base: &'a ScannBase,
-    pub context: &'a QueryContext,
+    pub read: &'a distilled::ReadSnapshot<'a>,
+    pub intent: QueryIntent,
 }
 impl HopSearch<'_> {
-    pub fn run(
-        &self,
-        asked: &str,
-        follow: FollowUp,
-        original: &[Record],
-        order: &[usize],
-    ) -> Result<Increment> {
+    pub fn run(&self, asked: &str, follow: FollowUp, original: &[Record]) -> Result<Increment> {
         let mut out = Increment {
             queries: follow
                 .queries
@@ -233,76 +226,113 @@ impl HopSearch<'_> {
                 embedding: Some(v),
             })
             .collect();
-        let RecallPool {
-            ids,
-            lanes,
-            vector_time,
-        } = self
-            .snapshot
-            .candidates(&qs, &self.store.scann.library, self.base, None)?;
+        let (
+            RecallPool {
+                ids,
+                lanes,
+                vector_time,
+            },
+            expansion,
+        ) = self
+            .read
+            .recall(&qs, None, self.intent, distilled::Stage::FollowUp)?;
         let old: std::collections::HashSet<_> =
             original.iter().map(|r| r.memory.id.as_str()).collect();
+        // Admit complete groups. An original already scored in hop one costs no new pair.
         let mut selected = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut add = |id: &String| {
-            if selected.len() < 64 && !old.contains(id.as_str()) && seen.insert(id.clone()) {
-                selected.push(id.clone());
+        let mut seen = old.clone();
+        for id in &expansion.priority {
+            let mut group = vec![id];
+            if let Some(children) = expansion.groups.get(id) {
+                group.extend(children);
             }
-        };
+            let cost = group
+                .iter()
+                .filter(|id| !seen.contains(id.as_str()))
+                .count();
+            if selected.len() + cost > 32 {
+                continue;
+            }
+            for member in group {
+                if seen.insert(member) {
+                    selected.push(member.clone());
+                }
+            }
+        }
+        let mut raw_ids = Vec::new();
         for (rank, i) in fusion_order(&ids, &lanes).into_iter().enumerate() {
             let id = &ids[i];
-            add(id);
+            if seen.insert(id) {
+                raw_ids.push(id.clone());
+            }
             if rank < 8 {
-                for key in evidence::neighbor_keys(self.snapshot.key_of(id)) {
-                    if let Some(neighbor) = self.heads.get(&key) {
-                        add(neighbor);
+                for key in evidence::neighbor_keys(self.read.raw.key_of(id)) {
+                    if let Some(neighbor) = self.read.heads.get(&key)
+                        && seen.insert(neighbor)
+                    {
+                        raw_ids.push(neighbor.clone());
                     }
                 }
             }
         }
-        out.records = self.store.store.recalled_records(&selected)?;
+        out.records = self.read.records(&selected, &expansion)?;
+        let capacity = 48 - out.records.len();
+        for chunk in raw_ids.chunks(capacity.max(1)) {
+            if out.records.len() == 48 {
+                break;
+            }
+            out.records.extend(
+                self.read
+                    .records(chunk, &expansion)?
+                    .into_iter()
+                    .take(48 - out.records.len()),
+            );
+        }
+        for (id, children) in expansion.groups {
+            if old.contains(id.as_str()) || out.records.iter().any(|r| r.memory.id == id) {
+                out.groups.insert(id, children);
+            }
+        }
         out.vector = vector_time;
         out.lanes = lanes;
         out.recall = start.elapsed();
         let decorate = |r: &Record| {
-            let text = self.context.document(r);
+            if out.groups.contains_key(&r.memory.id) {
+                return evidence::summary_document(r);
+            }
+            let text = self.read.context.document(r);
             if evidence::acknowledgement(&r.memory.body) {
                 return text;
             }
-            let names = self.snapshot.context.sessions.context(&r.memory.key);
+            let names = self.read.raw.context.sessions.context(&r.memory.key);
             if names.is_empty() {
                 text
             } else {
                 format!("[Session context: {}]\n{text}", names.join(", "))
             }
         };
-        let keywords: Vec<_> = follow.keywords.iter().map(|s| s.to_lowercase()).collect();
-        let overlaps: Vec<_> = order
-            .iter()
-            .filter_map(|&i| {
-                let text = decorate(&original[i]);
-                let lower = text.to_lowercase();
-                keywords
-                    .iter()
-                    .any(|k| lower.contains(k))
-                    .then_some((i, text))
-            })
-            .take(32)
-            .collect();
         let delta: Vec<_> = out.records.iter().map(decorate).collect();
-        let direct: Vec<_> = delta.iter().map(|d| (asked, d.as_str())).collect();
-        let mut ranker = self.store.models.reranker.lock().unwrap();
-        out.direct = ranker.score_timed(&direct, &mut out.scoring, &mut out.pairs)?;
-        for q in &out.queries {
-            let q = self.context.query(q);
-            let docs = delta.iter().chain(overlaps.iter().map(|(_, s)| s));
-            let pairs: Vec<_> = docs.map(|d| (q.as_str(), d.as_str())).collect();
-            let scores = ranker.score_timed(&pairs, &mut out.scoring, &mut out.pairs)?;
+        let questions: Vec<_> = out
+            .queries
+            .iter()
+            .map(|q| self.read.context.query(q))
+            .collect();
+        let mut pairs: Vec<_> = delta.iter().map(|d| (asked, d.as_str())).collect();
+        for q in &questions {
+            pairs.extend(delta.iter().map(|d| (q.as_str(), d.as_str())));
+        }
+        let mut scores = self.store.models.reranker.lock().unwrap().score_timed(
+            &pairs,
+            &mut out.scoring,
+            &mut out.pairs,
+        )?;
+        let aspect_scores = scores.split_off(delta.len());
+        out.direct = scores;
+        let per_query = delta.len();
+        for (i, _) in questions.iter().enumerate() {
+            let scores = &aspect_scores[i * per_query..(i + 1) * per_query];
             let mut aligned = vec![f32::NEG_INFINITY; original.len()];
             aligned.extend_from_slice(&scores[..delta.len()]);
-            for ((i, _), score) in overlaps.iter().zip(&scores[delta.len()..]) {
-                aligned[*i] = *score;
-            }
             out.aspects.push(aligned);
         }
         Ok(out)

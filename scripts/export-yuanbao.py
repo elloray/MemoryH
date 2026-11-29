@@ -14,46 +14,9 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 import torch
-from huggingface_hub import hf_hub_download, try_to_load_from_cache
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-MODEL = "Yuanbao-Search/Yuanbao-Reranker-0.6B"
-REVISION = "0101299a7937a016848d8d55b092f6e31cfa312d"
-
-SOURCE_HASHES = {
-    "config.json": "48d60f3a8b44c23dc5fc76a247ccfc3876cf011472eda340bc5d1588620c5938",
-    "tokenizer_config.json": "397bdca5697f44ab70a567f196203e396fc904b1891bb79fc107e304fb3d8f2c",
-    "tokenizer.json": "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506",
-    "model.safetensors": "5518577ec411e854485f0424a67dd93729a17c1f9f500200f4ce3438ee3477e1",
-}
-
-
-def matches(path, digest):
-    if not path.is_file():
-        return False
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest() == digest
-
-
-def prepare_source(stage, preferred, model=MODEL, revision=REVISION, hashes=SOURCE_HASHES):
-    for name, digest in hashes.items():
-        local = preferred / name if preferred else None
-        if local is None or not matches(local, digest):
-            cached = try_to_load_from_cache(model, name, revision=revision)
-            if isinstance(cached, str) and matches(Path(cached), digest):
-                local = Path(cached)
-            else:
-                local = Path(
-                    hf_hub_download(
-                        model,
-                        name,
-                        revision=revision,
-                        force_download=isinstance(cached, str),
-                    )
-                )
-                if not matches(local, digest):
-                    raise ValueError(f"{name} does not match {model}@{revision}")
-        (stage / name).symlink_to(local.resolve())
+from qwen_weights import prepare_source
 
 
 class DecisionHead(torch.nn.Module):

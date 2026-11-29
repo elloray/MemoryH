@@ -32,7 +32,53 @@ pub struct Qwen3Embedding {
 
 enum Backend {
     Cpu(CpuPool),
-    Metal(Mutex<super::mps::Mps>),
+    Metal(MetalPool),
+}
+
+struct MetalPool {
+    dir: PathBuf,
+    workers: Vec<Mutex<Option<super::mps::Mps>>>,
+    ragged: bool,
+    grouped: bool,
+    q8: bool,
+}
+
+impl MetalPool {
+    fn open(dir: &Path, instances: usize) -> Result<Self> {
+        let dir = dir.canonicalize()?;
+        let first = super::mps::Mps::open_model(&dir, true)?;
+        let (ragged, grouped) = (first.ragged, first.grouped());
+        let q8 = first.q8;
+        let mut workers = vec![Mutex::new(Some(first))];
+        // A second ggml context is allocated only when requests overlap.
+        // Legacy Torch workers retain their single resident graph.
+        if ragged {
+            workers.resize_with(instances, || Mutex::new(None));
+        }
+        Ok(Self {
+            dir,
+            workers,
+            ragged,
+            grouped,
+            q8,
+        })
+    }
+
+    fn run(&self, f: impl FnOnce(&mut super::mps::Worker) -> Result<()>) -> Result<()> {
+        let mut slot = self
+            .workers
+            .iter()
+            .find_map(|worker| worker.try_lock().ok())
+            .unwrap_or_else(|| self.workers[0].lock().unwrap());
+        if slot.is_none() {
+            let worker = super::mps::Mps::open_model(&self.dir, true)?;
+            if worker.q8 != self.q8 || worker.ragged != self.ragged {
+                return Err(inference_error("Metal model changed while store was open"));
+            }
+            *slot = Some(worker);
+        }
+        slot.as_mut().unwrap().run(f)
+    }
 }
 
 struct CpuPool {
@@ -68,19 +114,16 @@ impl Qwen3Embedding {
         if threads == 0 {
             return Err(inference_error("thread count must be positive"));
         }
-        if let Some(path) = std::env::var_os("MEMORYH_ENCODER_MPS_DIR") {
-            return Ok(Self {
-                tokenizer,
-                backend: Backend::Metal(Mutex::new(super::mps::Mps::open_model(
-                    Path::new(&path),
-                    true,
-                )?)),
-            });
-        }
         let available = std::thread::available_parallelism().map_or(threads, usize::from);
         let instances = super::positive_setting("MEMORYH_ENCODER_INSTANCES", 2)?
             .min(threads.max(1))
             .min(available.max(1));
+        if let Some(path) = std::env::var_os("MEMORYH_ENCODER_MPS_DIR") {
+            return Ok(Self {
+                tokenizer,
+                backend: Backend::Metal(MetalPool::open(Path::new(&path), instances)?),
+            });
+        }
         let threads_per_worker = (threads.min(available) / instances).max(1);
         let model = dir.join("model_int8.onnx").canonicalize()?;
         let runtime = runtime.canonicalize()?;
@@ -97,6 +140,14 @@ impl Qwen3Embedding {
                 threads_per_worker,
             }),
         })
+    }
+
+    pub(super) fn marker(&self) -> &'static str {
+        match &self.backend {
+            Backend::Cpu(_) => super::MODEL_MARKER,
+            Backend::Metal(pool) if pool.q8 => super::Q8_MARKER,
+            Backend::Metal(_) => super::MPS_MARKER,
+        }
     }
 
     pub(super) fn metal(&self) -> bool {
@@ -120,14 +171,21 @@ impl Qwen3Embedding {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let grouped = matches!(&self.backend, Backend::Metal(mps) if mps.lock().unwrap().grouped());
         let enc = self
             .tokenizer
             .encode_batch(texts.to_vec(), true)
             .map_err(inference_error)?;
         let mut indices: Vec<_> = (0..texts.len()).collect();
-        indices.sort_by_key(|&i| enc[i].len());
-        let mut batches = if grouped {
+        let (ragged, grouped) = match &self.backend {
+            Backend::Metal(pool) => (pool.ragged, pool.grouped),
+            Backend::Cpu(_) => (false, false),
+        };
+        if !ragged {
+            indices.sort_by_key(|&i| enc[i].len());
+        }
+        let mut batches = if ragged {
+            ragged_batches(&mut indices, |i| enc[i].len())
+        } else if grouped {
             metal_batches(&indices, |i| enc[i].len())
         } else {
             let mut remaining = indices.as_slice();
@@ -147,13 +205,15 @@ impl Qwen3Embedding {
         };
         // Dispatch the expensive padded batches first. Keep each batch intact
         // so scheduling cannot change the dynamic INT8 ranges.
-        batches.sort_by_key(|batch| {
-            std::cmp::Reverse(batch.len() * enc[*batch.last().unwrap()].len())
-        });
+        if !ragged {
+            batches.sort_by_key(|batch| {
+                std::cmp::Reverse(batch.len() * enc[*batch.last().unwrap()].len())
+            });
+        }
         match &self.backend {
             Backend::Metal(worker) => {
                 let mut embeddings = vec![Vec::new(); enc.len()];
-                worker.lock().unwrap().run(|worker| {
+                worker.run(|worker| {
                     let mut pending = Vec::new();
                     for batch in batches {
                         if pending.len() + batch.len() > METAL_GROUP_ROWS {
@@ -180,6 +240,47 @@ impl Qwen3Embedding {
             Backend::Cpu(pool) => pool.embed(&enc, &batches),
         }
     }
+}
+
+// The native worker accepts at most 2,048 actual tokens and 32 sequences per decode.
+fn ragged_batches(order: &mut [usize], length: impl Fn(usize) -> usize) -> Vec<&[usize]> {
+    order.sort_by_key(|&i| length(i));
+    let mut packed = Vec::with_capacity(order.len());
+    let mut ends = Vec::new();
+    let (mut lo, mut hi) = (0, order.len());
+    while lo < hi {
+        let start = packed.len();
+        let mut room = CONTEXT;
+        while lo < hi && packed.len() - start < METAL_MAX_ROWS {
+            // Lead with long rows. Fill the remainder with short rows that fit
+            // instead of wasting the end of a decode on a frame boundary.
+            let id = if length(order[hi - 1]) <= room {
+                hi -= 1;
+                order[hi]
+            } else if length(order[lo]) <= room {
+                lo += 1;
+                order[lo - 1]
+            } else {
+                break;
+            };
+            room -= length(id);
+            packed.push(id);
+        }
+        assert!(
+            packed.len() > start,
+            "encoder tokenizer exceeded its context"
+        );
+        ends.push(packed.len());
+    }
+    order.copy_from_slice(&packed);
+    let mut start = 0;
+    ends.into_iter()
+        .map(|end| {
+            let batch = &order[start..end];
+            start = end;
+            batch
+        })
+        .collect()
 }
 
 // Minimize padded token work across the window. Adjacent width buckets can share
@@ -370,6 +471,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn overlapping_ggml_requests_can_use_independent_resident_contexts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("memoryh-ggml");
+        std::fs::write(&exe, "#!/bin/sh\nprintf GGE1\nexec cat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pool = MetalPool::open(dir.path(), 2).unwrap();
+        assert!(pool.workers[1].lock().unwrap().is_none());
+        let in_flight = pool.workers[0].lock().unwrap();
+        pool.run(|w| {
+            assert!(w.grouped);
+            Ok(())
+        })
+        .unwrap();
+        drop(in_flight);
+        assert!(pool.workers[1].lock().unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn grouped_worker_reads_one_window_and_restores_input_order() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -403,6 +524,18 @@ dd if=/dev/zero bs=1 count=4088 2>/dev/null
     #[test]
     #[ignore = "requires real EMB1 and EMB2 workers and FP16 model weights"]
     fn grouped_metal_matches_legacy_on_unsorted_mixed_lengths() {
+        let (cosine, error) = compare_embeddings("MEMORYH_TEST_EMB2_DIR");
+        assert!(cosine > 0.9999 && error < 0.003);
+    }
+
+    #[test]
+    #[ignore = "requires the native ggml-metal and EMB1 FP16 workers"]
+    fn ragged_ggml_embeddings_match_the_fp16_reference() {
+        let (cosine, error) = compare_embeddings("MEMORYH_TEST_GGML_DIR");
+        assert!(cosine > 0.999 && error < 0.02, "{cosine}, {error}");
+    }
+
+    fn compare_embeddings(grouped_dir: &str) -> (f32, f32) {
         let tokenizer = Tokenizer::from_file("target/memoryh-models/qwen/tokenizer.json").unwrap();
         let mut samples: Vec<_> = (0..70)
             .map(|n| format!("document {n} {}", " red".repeat((n * 17) % 67)))
@@ -411,16 +544,16 @@ dd if=/dev/zero bs=1 count=4088 2>/dev/null
         let texts: Vec<_> = samples.iter().map(String::as_str).collect();
         let encoded = |env_name: &str, grouped| {
             let dir = PathBuf::from(std::env::var_os(env_name).expect(env_name));
-            let mps = super::super::mps::Mps::open_model(&dir, true).unwrap();
-            assert_eq!(mps.grouped(), grouped);
+            let pool = MetalPool::open(&dir, 1).unwrap();
+            assert_eq!(pool.grouped, grouped);
             let encoder = Qwen3Embedding {
                 tokenizer: tokenizer.clone(),
-                backend: Backend::Metal(Mutex::new(mps)),
+                backend: Backend::Metal(pool),
             };
             encoder.embed(&texts).unwrap()
         };
         let old = encoded("MEMORYH_TEST_EMB1_DIR", false);
-        let new = encoded("MEMORYH_TEST_EMB2_DIR", true);
+        let new = encoded(grouped_dir, true);
         assert_eq!(old.len(), samples.len());
         assert_eq!(new.len(), old.len());
         let mut worst_dot = 1f32;
@@ -437,7 +570,7 @@ dd if=/dev/zero bs=1 count=4088 2>/dev/null
             "{} vectors: min cosine {worst_dot}, max coordinate change {largest_change}",
             old.len()
         );
-        assert!(worst_dot > 0.9999 && largest_change < 0.003);
+        (worst_dot, largest_change)
     }
     #[test]
     fn metal_windows_use_only_warmed_shapes_and_cover_each_real_row_once() {
@@ -463,6 +596,34 @@ dd if=/dev/zero bs=1 count=4088 2>/dev/null
         // 495 = 15*32 + 8 + 4 + 2 + 1. At this width one dummy row
         // costs more than the three extra dispatches.
         assert_eq!(batches.len(), 19);
+    }
+
+    #[test]
+    fn ragged_batches_fill_token_or_row_limit_and_preserve_row_ids() {
+        let lengths = [1000, 1048, 2048, 3, 1000, 1000, 46, 8];
+        let mut ids: Vec<_> = (0..lengths.len()).collect();
+        let frames = ragged_batches(&mut ids, |i| lengths[i]);
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0], [2]);
+        let mut seen: Vec<_> = frames
+            .iter()
+            .flat_map(|frame| frame.iter().copied())
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..lengths.len()).collect::<Vec<_>>());
+        assert!(
+            frames
+                .iter()
+                .all(|f| f.iter().map(|&i| lengths[i]).sum::<usize>() <= CONTEXT)
+        );
+        let mut short: Vec<_> = (0..67).collect();
+        assert_eq!(
+            ragged_batches(&mut short, |_| 1)
+                .iter()
+                .map(|b| b.len())
+                .collect::<Vec<_>>(),
+            [32, 32, 3]
+        );
     }
 
     #[test]

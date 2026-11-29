@@ -18,10 +18,7 @@ pub(crate) struct ScannBase {
 }
 
 impl ScannBase {
-    pub(in crate::retrieval) fn build(
-        lib: &Arc<ScannLibrary>,
-        snapshot: &RetrievalIndex,
-    ) -> Result<Self> {
+    pub(crate) fn build(lib: &Arc<ScannLibrary>, snapshot: &RetrievalIndex) -> Result<Self> {
         let main = match snapshot.dimension {
             Some(dim) if snapshot.vector_ids.len() > lib.options.exact_threshold as usize => {
                 ScannVectors::build(lib, snapshot.vector_entries(), dim)?.map(Arc::new)
@@ -36,7 +33,11 @@ impl ScannBase {
         })
     }
 
-    fn updated(&self, lib: &Arc<ScannLibrary>, snapshot: &RetrievalIndex) -> Result<Self> {
+    pub(crate) fn updated(
+        &self,
+        lib: &Arc<ScannLibrary>,
+        snapshot: &RetrievalIndex,
+    ) -> Result<Self> {
         let main_count = self.main.as_ref().map_or(0, |s| s.ids.len());
         let partitioned = |n: usize| n > lib.options.exact_threshold as usize;
         let edits = snapshot.vector_generation - self.main_through;
@@ -387,9 +388,21 @@ mod tests {
             .unwrap()
             .into_shared();
         let rebuilt = VectorIndex::open(store.clone(), lib.clone()).unwrap();
-        assert_eq!(
-            ids(&rebuilt.current(), &store.retrieval_snapshot().unwrap()),
-            ["f", "c", "d"]
-        );
+        let reopened = store.retrieval_snapshot().unwrap();
+        assert_eq!(ids(&rebuilt.current(), &reopened), ["f", "c", "d"]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let publication = rebuilt.current();
+            if publication.main.is_some() {
+                assert_eq!(publication.generation, reopened.vector_generation);
+                assert_eq!(ids(&publication, &reopened), ["f", "c", "d"]);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reopen did not schedule ScaNN training"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }

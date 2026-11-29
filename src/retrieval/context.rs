@@ -178,6 +178,20 @@ pub(crate) struct SessionAnchors(im::HashMap<String, Session>);
 
 impl SessionAnchors {
     #[cfg(feature = "qwen")]
+    pub(crate) fn keys_in_window(
+        &self,
+        session: &str,
+        start: u64,
+        end: u64,
+    ) -> impl Iterator<Item = (u64, &str)> {
+        self.0.get(session).into_iter().flat_map(move |rows| {
+            rows.range((start, String::new())..)
+                .take_while(move |((n, _), _)| *n <= end)
+                .map(|((n, key), _)| (*n, key.as_str()))
+        })
+    }
+
+    #[cfg(feature = "qwen")]
     pub(crate) fn envelope<'a>(
         &mut self,
         m: &'a crate::Mutation,
