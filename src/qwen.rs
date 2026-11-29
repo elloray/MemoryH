@@ -7,7 +7,9 @@ pub use adapters::{
     EmbeddingAdapter, FP16_MARKER, HttpEmbeddingAdapter, HttpRerankAdapter, RerankAdapter,
     RerankBatch, RerankDialect,
 };
+mod delivery;
 mod evidence;
+pub use delivery::DeliveryBlock;
 mod hop;
 #[cfg(test)]
 mod hop_tests;
@@ -45,17 +47,23 @@ enum Scorer {
     Local(Rankers),
     Adapter(Arc<dyn RerankAdapter>, String),
 }
+#[derive(Default)]
+struct ScoreStats {
+    elapsed: Duration,
+    pairs: usize,
+    extra_windows: usize,
+}
 impl Scorer {
     fn score_timed<'a>(
         &self,
         pairs: &[(&str, usize)],
         document: impl Fn(usize) -> &'a str,
         cache: Option<(&yuanbao::TokenCache, &[Option<yuanbao::DocKey>])>,
-        elapsed: &mut Duration,
-        count: &mut usize,
+        keywords: &[String],
+        stats: &mut ScoreStats,
     ) -> Result<Vec<f32>> {
         match self {
-            Self::Local(local) => local.score_timed(pairs, document, cache, elapsed, count),
+            Self::Local(local) => local.score_timed(pairs, document, cache, keywords, stats),
             Self::Adapter(adapter, instruction) => {
                 if pairs.is_empty() {
                     return Ok(vec![]);
@@ -63,20 +71,24 @@ impl Scorer {
                 let now = Instant::now();
                 let _active = (adapter.resource_kind() == llm::ResourceKind::LocalGpu)
                     .then(|| distilled::ACTIVITY.enter());
+                let extra_windows = std::cell::Cell::new(0);
                 let scores = adapter.score_batch(
                     instruction,
                     RerankBatch {
                         pairs,
                         document: &document,
                         cache,
+                        keywords,
+                        extra_windows: &extra_windows,
                     },
                     adapters::TIMEOUT,
                 )?;
                 if scores.len() != pairs.len() || scores.iter().any(|s| !s.is_finite()) {
                     return Err(inference_error("invalid rerank scores"));
                 }
-                *elapsed += now.elapsed();
-                *count += scores.len();
+                stats.elapsed += now.elapsed();
+                stats.pairs += pairs.len();
+                stats.extra_windows += extra_windows.get();
                 Ok(scores)
             }
         }
@@ -111,8 +123,8 @@ impl Rankers {
         pairs: &[(&str, usize)],
         document: impl Fn(usize) -> &'a str,
         cache: Option<(&yuanbao::TokenCache, &[Option<yuanbao::DocKey>])>,
-        elapsed: &mut Duration,
-        count: &mut usize,
+        keywords: &[String],
+        stats: &mut ScoreStats,
     ) -> Result<Vec<f32>> {
         if pairs.is_empty() {
             return Ok(Vec::new());
@@ -121,7 +133,7 @@ impl Rankers {
         let prepared = self
             .preparer
             .as_ref()
-            .map(|p| p.prepare(pairs, &document, cache))
+            .map(|p| p.prepare(&p.instruction, keywords, pairs, &document, cache))
             .transpose()?;
         let mut slot = self
             .slots
@@ -133,6 +145,7 @@ impl Rankers {
         }
         let _activity = matches!(slot.as_ref(),Some(Reranker::Yuanbao(y)) if y.local_gpu())
             .then(|| distilled::ACTIVITY.enter());
+        let extra_windows = prepared.as_ref().map_or(0, |p| p.extra_owners.len());
         let scores = match slot.as_mut().unwrap() {
             Reranker::Yuanbao(model) => model.forward(prepared.unwrap())?,
             Reranker::MiniLm(model) => model.score(
@@ -142,8 +155,9 @@ impl Rankers {
                     .collect::<Vec<_>>(),
             )?,
         };
-        *elapsed += now.elapsed();
-        *count += pairs.len();
+        stats.elapsed += now.elapsed();
+        stats.pairs += pairs.len();
+        stats.extra_windows += extra_windows;
         Ok(scores)
     }
 }
@@ -171,6 +185,7 @@ pub struct QwenModels {
     max_hops: usize,
     confidence: f32,
     inventory: InventoryOptions,
+    delivery_tokens: usize,
 }
 
 impl QwenModels {
@@ -368,6 +383,7 @@ impl QwenModels {
                 Err(std::env::VarError::NotPresent) => 2.0,
                 Err(e) => return Err(inference_error(e)),
             },
+            delivery_tokens: positive_setting("MEMORYH_DELIVERY_TOKENS", 4096)?,
             inventory: InventoryOptions {
                 window: positive_setting("MEMORYH_INVENTORY_WINDOW", 40)?,
                 budget: Duration::from_secs(
@@ -394,6 +410,9 @@ pub struct SearchProfile {
     /// Eligible rewritten candidates and their immutable original IDs across all hops.
     pub summary_sources: BTreeMap<String, Vec<String>>,
     pub records: Vec<Record>,
+    /// Reader evidence in anchor rank order, within the configured evidence budget.
+    pub delivery_blocks: Vec<DeliveryBlock>,
+    pub delivery_time: Duration,
     pub variants: Vec<String>,
     pub bm25_keywords: Vec<String>,
     pub neighbor_candidates: usize,
@@ -402,6 +421,8 @@ pub struct SearchProfile {
     /// Evidence order after provenance selection. The first k IDs match records.
     pub ranked_ids: Vec<String>,
     pub scored_pairs: usize,
+    /// Additional physical Yuanbao rows beyond the logical query/document pairs.
+    pub extra_window_pairs: usize,
     pub direct_pairs: usize,
     pub gate_time: Duration,
     /// Model submissions in the first retrieval pass, including an adaptive tail if used.
@@ -676,8 +697,7 @@ impl QwenStore {
                 let direct = encode_whole();
                 Ok((task.join().expect("splitter panicked")?, direct?))
             })?;
-        let mut model_scoring = Duration::ZERO;
-        let mut scored_pairs = 0;
+        let mut scoring = ScoreStats::default();
         let mut direct_pairs = 0;
         let mut variants = plan.variants;
         if plan.intent == QueryIntent::Recommendation {
@@ -718,7 +738,7 @@ impl QwenStore {
             read.recall(&queries, plan.intent, distilled::Stage::First)?;
         let asked = context.query(question);
         let rollup_start = Instant::now();
-        let rollups = if let Some(tokens) = &self.models.card_tokenizer {
+        let mut rollups = if let Some(tokens) = &self.models.card_tokenizer {
             let guaranteed = tokens.guaranteed_budget(&asked);
             let mut budget = None;
             read.side.rollups(
@@ -938,8 +958,8 @@ impl QwenStore {
                 document_keys
                     .as_deref()
                     .map(|keys| (self.token_cache.as_ref(), keys)),
-                &mut model_scoring,
-                &mut scored_pairs,
+                &plan.keywords,
+                &mut scoring,
             )?;
             direct_pairs += wave.len();
             if stage == 0 {
@@ -1103,10 +1123,11 @@ impl QwenStore {
                         variants.extend(next.queries.iter().cloned());
                         hop2_queries.extend(next.queries);
                         hop2_new_candidates += next.records.len();
-                        hop2_pairs += next.pairs;
+                        hop2_pairs += next.scoring.pairs;
                         direct_pairs += next.direct.len();
-                        scored_pairs += next.pairs;
-                        model_scoring += next.scoring;
+                        scoring.pairs += next.scoring.pairs;
+                        scoring.extra_windows += next.scoring.extra_windows;
+                        scoring.elapsed += next.scoring.elapsed;
                         hop_retrieval += next.encode + next.recall;
                         encode += next.encode;
                         recall += next.recall;
@@ -1216,6 +1237,9 @@ impl QwenStore {
         let total_candidates = order.len();
         order =
             evidence::select_with_rollups(order, &pool.ids, &groups, &rollups, &relevance, mode);
+        if mode == EvidenceMode::Hybrid {
+            distilled::merge_winning_pages(&mut order, &mut records, &mut rollups, &relevance)?;
+        }
         for (id, card) in rollups {
             groups.insert(id, card.sources);
         }
@@ -1230,6 +1254,23 @@ impl QwenStore {
             &groups,
         );
 
+        let delivery_start = Instant::now();
+        let delivery_blocks = delivery::Delivery {
+            heads: &heads,
+            context,
+            sources: &groups,
+            budget: self.models.delivery_tokens,
+        }
+        .build(
+            &records,
+            &order[..order.len().min(k)],
+            |ids| self.store.recalled_records(ids),
+            |s| match &self.models.card_tokenizer {
+                Some(t) => t.reader_length(s),
+                None => Ok(s.len()),
+            },
+        )?;
+        let delivery_time = delivery_start.elapsed();
         let ranked_ids = order
             .iter()
             .map(|&i| std::mem::take(&mut pool.ids[i]))
@@ -1247,12 +1288,15 @@ impl QwenStore {
             distilled_through_revision: side.through_revision,
             summary_sources: groups.into_iter().collect(),
             records,
+            delivery_blocks,
+            delivery_time,
             variants,
             bm25_keywords: plan.keywords,
             neighbor_candidates,
             candidate_count: total_candidates,
             ranked_ids,
-            scored_pairs,
+            scored_pairs: scoring.pairs,
+            extra_window_pairs: scoring.extra_windows,
             direct_pairs,
             gate_time,
             first_pass_rerank_calls,
@@ -1279,8 +1323,8 @@ impl QwenStore {
             vector: pool.vector_time,
             rerank: start
                 .elapsed()
-                .saturating_sub(bridge_read + follow_up_time + hop_retrieval),
-            model_scoring,
+                .saturating_sub(bridge_read + follow_up_time + hop_retrieval + delivery_time),
+            model_scoring: scoring.elapsed,
         })
     }
 }

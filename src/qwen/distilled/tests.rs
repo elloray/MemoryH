@@ -384,7 +384,10 @@ fn native_followup_recalls_target_summary_and_scores_only_the_new_records() {
     let ids: HashSet<_> = next.records.iter().map(|r| r.memory.id.as_str()).collect();
     assert_eq!(ids, HashSet::from(["summary", "name", "district"]));
     assert_eq!(next.groups["summary"], ["name", "district"]);
-    assert_eq!(next.pairs, next.records.len() * (1 + next.queries.len()));
+    assert_eq!(
+        next.scoring.pairs,
+        next.records.len() * (1 + next.queries.len())
+    );
     assert!(
         next.aspects
             .iter()

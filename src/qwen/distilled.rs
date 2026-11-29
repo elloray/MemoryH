@@ -2,7 +2,7 @@
 mod rollup;
 mod worker;
 pub use rollup::FacetDomain;
-pub(super) use rollup::Rollup;
+pub(super) use rollup::{Rollup, merge_winning_pages};
 pub(super) use worker::{ACTIVITY, Distiller, validate_originals};
 
 use super::{QueryContext, QueryIntent, fusion_order, session_date};

@@ -168,8 +168,7 @@ pub(super) struct Increment {
     pub encode: Duration,
     pub recall: Duration,
     pub vector: Duration,
-    pub scoring: Duration,
-    pub pairs: usize,
+    pub scoring: super::ScoreStats,
 }
 
 pub(super) struct HopSearch<'a> {
@@ -323,8 +322,8 @@ impl HopSearch<'_> {
             &pairs,
             |i| docs[i].as_str(),
             None,
+            &follow.keywords,
             &mut out.scoring,
-            &mut out.pairs,
         )?;
         let aspect_scores = scores.split_off(new.len());
         out.direct = scores;

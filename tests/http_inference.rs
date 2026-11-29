@@ -64,7 +64,7 @@ fn server(
 fn tokenizer(dir: &Path) {
     let data = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,
         "pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,
-        "model":{"type":"WordLevel","vocab":{"[UNK]":0,"no":1,"yes":2,"<|endoftext|>":3,"needle":4},"unk_token":"[UNK]"}});
+        "model":{"type":"WordLevel","vocab":{"[UNK]":0,"no":1,"yes":2,"<|endoftext|>":3,"needle":4,"TailMarker":5},"unk_token":"[UNK]"}});
     std::fs::write(dir.join("tokenizer.json"), data.to_string()).unwrap();
 }
 fn vector(index: usize) -> Vec<f32> {
@@ -97,7 +97,7 @@ fn embedding_batches_restore_indices_and_normalize() {
 fn completions_and_probability_endpoints_agree_on_decision_scale() {
     let dir = tempfile::tempdir().unwrap();
     tokenizer(dir.path());
-    let long = "needle ".repeat(800);
+    let long = "needle ".repeat(800) + "TailMarker";
     let pairs = [("question", long.as_str()), ("question", "two")];
     for dialect in [
         RerankDialect::VllmCompletions,
@@ -109,15 +109,18 @@ fn completions_and_probability_endpoints_agree_on_decision_scale() {
             let (base, task) = server(1, move |path, v| {
                 if prob {
                     let p = 1. / (1. + (-4.75_f64).exp());
-                    if score_endpoint {
+                    let docs = if score_endpoint {
                         assert_eq!(path, "/v1/score");
-                        assert_eq!(v["text_2"].as_array().unwrap().len(), 2);
-                        json!({"data":[{"index":1,"score":1.-p},{"index":0,"score":p}]})
+                        &v["text_2"]
                     } else {
                         assert_eq!(path, "/v1/rerank");
-                        assert_eq!(v["documents"].as_array().unwrap().len(), 2);
-                        json!({"results":[{"index":1,"relevance_score":1.-p},{"index":0,"relevance_score":p}]})
-                    }
+                        &v["documents"]
+                    };
+                    assert_eq!(docs.as_array().unwrap().len(), 3);
+                    assert!(!docs[0].as_str().unwrap().contains("TailMarker"));
+                    assert_eq!(docs[1], "two");
+                    assert!(docs[2].as_str().unwrap().ends_with("TailMarker"));
+                    json!({"results":[{"index":2,"relevance_score":p},{"index":1,"relevance_score":1.-p},{"index":0,"relevance_score":0.5}]})
                 } else {
                     assert_eq!(path, "/v1/completions");
                     assert_eq!(v["max_tokens"], 1);
@@ -131,9 +134,14 @@ fn completions_and_probability_endpoints_agree_on_decision_scale() {
                     }
                     let rows = v["prompt"].as_array().unwrap();
                     assert_eq!(rows[0].as_array().unwrap().len(), 512);
+                    assert_eq!(rows.len(), 3);
+                    assert!(rows.iter().all(|r| r.as_array().unwrap().len() <= 512));
+                    assert!(!rows[0].as_array().unwrap().contains(&json!(5)));
+                    assert!(rows[2].as_array().unwrap().contains(&json!(5)));
                     assert_ne!(rows[0].as_array().unwrap().last(), Some(&json!(4)));
                     json!({"choices":[{"index":1,"logprobs":{"top_logprobs":[{"token_id:2":-5.0,"token_id:1":-0.25}]}},
-                        {"index":0,"logprobs":{"top_logprobs":[{"yes":-0.25,"no":-5.0}]}}]})
+                        {"index":0,"logprobs":{"top_logprobs":[{"yes":-1.0,"no":-1.0}]}},
+                        {"index":2,"logprobs":{"top_logprobs":[{"yes":-0.25,"no":-5.0}]}}]})
                 }
             });
             let url = if score_endpoint {

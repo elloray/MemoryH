@@ -110,8 +110,9 @@ def grade(key, unit, row):
     if search_error and row["results"]:
         raise ValueError("failed search contains evidence")
     answer_path = OUT / "answers" / f"{index:03}.json"
+    evidence = row.get("delivery_blocks", row["results"])
     source_hash = hashlib.sha256(
-        json.dumps(row["results"], sort_keys=True).encode()
+        json.dumps(evidence, sort_keys=True).encode()
     ).hexdigest()
     if answer_path.exists():
         answer = read(answer_path)
@@ -124,13 +125,15 @@ def grade(key, unit, row):
         if answer.get("search_error") != search_error:
             raise ValueError("incompatible search error in answer checkpoint")
     else:
-        hits = row["results"]
         usage, fingerprint, prompt_hash = {}, None, None
-        if hits:
+        if evidence:
             a, b = adapter.speakers_of(unit)
-            episodes = "\n\n".join(
-                f"{h['created_at']}: {h['memory']}\n---" for h in hits
-            )
+            if "delivery_blocks" in row:
+                episodes = "\n\n".join(block["text"] for block in evidence)
+            else:
+                episodes = "\n\n".join(
+                    f"{h['created_at']}: {h['memory']}\n---" for h in evidence
+                )
             context = adapter.CONTEXT_TEMPLATE.format(
                 speaker_a=a, speaker_b=b, episodes=episodes
             )

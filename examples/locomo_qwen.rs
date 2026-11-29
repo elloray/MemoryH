@@ -95,7 +95,7 @@ fn handle(
                 "candidates":profile.candidate_count, "gate_ms": profile.gate_time.as_secs_f64()*1000.,
                 "variants":profile.variants.len(),
                 "intent":format!("{:?}",profile.intent),
-                "scored_pairs":profile.scored_pairs, "first_pass_rerank_calls":profile.first_pass_rerank_calls,
+                "extra_window_pairs":profile.extra_window_pairs,"scored_pairs":profile.scored_pairs, "first_pass_rerank_calls":profile.first_pass_rerank_calls,
                 "direct_pairs":profile.direct_pairs, "lookup_pairs_skipped":profile.lookup_pairs_skipped,
                 "follow_up_ms":profile.follow_up_time.as_secs_f64()*1000.,
                 "follow_up_hops":profile.follow_up_hops,"hop2_queries":profile.hop2_queries,"hop2_new_candidates":profile.hop2_new_candidates,"hop2_pairs":profile.hop2_pairs,"hop2_error":profile.hop2_error,
@@ -110,6 +110,7 @@ fn handle(
                 "split_ms":profile.split.as_secs_f64()*1000.0,
                 "encode_ms":profile.encode.as_secs_f64()*1000.0,
                 "recall_ms":profile.recall.as_secs_f64()*1000.0,
+                "delivery_ms":profile.delivery_time.as_secs_f64()*1000.0,
                 "rollup_ms":profile.rollup_time.as_secs_f64()*1000.0,
                 "vector_ms":profile.vector.as_secs_f64()*1000.0,
                 "rerank_ms":profile.rerank.as_secs_f64()*1000.0,
@@ -136,7 +137,9 @@ fn handle(
                 "id": hit.memory.id, "memory": hit.memory.body, "created_at": hit.memory.source,
                 "score": 1.0 / (1 + rank) as f64
             })).collect();
-            Ok(json!({"results": records,"profile":timings}))
+            Ok(
+                json!({"results": records,"delivery_blocks":profile.delivery_blocks,"profile":timings}),
+            )
         }
     }
 }

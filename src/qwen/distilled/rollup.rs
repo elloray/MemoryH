@@ -111,9 +111,20 @@ impl FacetDomain {
 
 #[derive(Default)]
 pub(in crate::qwen) struct Rollup {
+    bucket: String,
+    title: String,
+    rows: Vec<CardRow>,
     pub sources: Vec<String>,
     pub clusters: Vec<Vec<String>>,
     pub members: Vec<String>,
+}
+
+struct CardRow {
+    date: String,
+    id: String,
+    text: String,
+    // Immutable original ID -> logical key.
+    origins: BTreeMap<String, String>,
 }
 
 fn topic(s: &str) -> String {
@@ -370,31 +381,35 @@ fn chronological_lines(mut atoms: Vec<Atom<'_>>) -> Vec<Line<'_>> {
 }
 
 fn timeline(bucket: &Bucket, lines: &[&Line]) -> String {
-    fn label(date: &str) -> &str {
-        if date.is_empty() { "undated" } else { date }
-    }
-
-    let mut text = format!(
-        "[{} | {}..{}]",
-        bucket.title(),
-        label(&lines.first().unwrap().latest.date),
-        label(&lines.last().unwrap().latest.date)
+    let mut text = header(
+        &bucket.title(),
+        &lines.first().unwrap().latest.date,
+        &lines.last().unwrap().latest.date,
     );
     for line in lines {
-        let meta = &line.latest.summary.meta;
-        let date = label(&line.latest.date);
-        let stamp = match (bucket, &meta.valid_window, &meta.event_date) {
-            (Bucket::Preference(_), _, _) => date.to_owned(),
-            (_, Some((from, until)), _) => format!("plan {from}..{until}"),
-            (_, _, None) => format!("recorded {date}"),
-            _ => date.to_owned(),
-        };
-        text.push_str(&format!(
-            "\n- [{stamp}] {}",
-            line.latest.summary.record.memory.body
-        ));
+        text.push_str(&line_text(bucket, line));
     }
     text
+}
+
+fn label(date: &str) -> &str {
+    if date.is_empty() { "undated" } else { date }
+}
+
+fn header(title: &str, from: &str, to: &str) -> String {
+    format!("[{title} | {}..{}]", label(from), label(to))
+}
+
+fn line_text(bucket: &Bucket, line: &Line) -> String {
+    let meta = &line.latest.summary.meta;
+    let date = label(&line.latest.date);
+    let stamp = match (bucket, &meta.valid_window, &meta.event_date) {
+        (Bucket::Preference(_), _, _) => date.to_owned(),
+        (_, Some((from, until)), _) => format!("plan {from}..{until}"),
+        (_, _, None) => format!("recorded {date}"),
+        _ => date.to_owned(),
+    };
+    format!("\n- [{stamp}] {}", line.latest.summary.record.memory.body)
 }
 
 fn pack<'a>(
@@ -455,8 +470,12 @@ fn pack<'a>(
     Ok(cards)
 }
 
-fn provenance(lines: &[&Line]) -> (Rollup, serde_json::Value) {
-    let mut info = Rollup::default();
+fn provenance(bucket: &Bucket, lines: &[&Line]) -> (Rollup, serde_json::Value) {
+    let mut info = Rollup {
+        bucket: bucket.key(),
+        title: bucket.title(),
+        ..Default::default()
+    };
     let mut clusters = BTreeMap::<usize, Vec<String>>::new();
     let mut source_refs = BTreeMap::new();
     let mut line_sources = Vec::new();
@@ -474,6 +493,15 @@ fn provenance(lines: &[&Line]) -> (Rollup, serde_json::Value) {
                 source_refs.insert(id.as_str(), key.as_str());
             }
         }
+        info.rows.push(CardRow {
+            date: line.latest.date.clone(),
+            id: line.latest.summary.record.memory.id.clone(),
+            text: line_text(bucket, line),
+            origins: refs
+                .iter()
+                .map(|id| (id.to_string(), source_refs[id].to_owned()))
+                .collect(),
+        });
         line_sources.push(refs);
     }
     line_sources.reverse();
@@ -484,6 +512,70 @@ fn provenance(lines: &[&Line]) -> (Rollup, serde_json::Value) {
         info,
         json!({"source_ids":pairs,"line_sources":line_sources}),
     )
+}
+
+/// The order passed here contains only pages that independently beat their members.
+pub(in crate::qwen) fn merge_winning_pages(
+    order: &mut Vec<usize>,
+    records: &mut [Record],
+    cards: &mut HashMap<String, Rollup>,
+    scores: &[f32],
+) -> Result<()> {
+    let mut buckets = BTreeMap::<String, Vec<usize>>::new();
+    for &i in order.iter() {
+        if let Some(card) = cards.get(&records[i].memory.id) {
+            buckets.entry(card.bucket.clone()).or_default().push(i);
+        }
+    }
+    let mut removed = BTreeSet::new();
+    for pages in buckets.into_values().filter(|pages| pages.len() > 1) {
+        let best = pages
+            .iter()
+            .copied()
+            .reduce(|a, b| if scores[b] > scores[a] { b } else { a })
+            .unwrap();
+        let mut rows = BTreeMap::<(String, String), CardRow>::new();
+        for i in pages {
+            if i != best {
+                removed.insert(i);
+            }
+            for row in cards.get_mut(&records[i].memory.id).unwrap().rows.drain(..) {
+                rows.entry((row.date.clone(), row.id.clone()))
+                    .and_modify(|existing| {
+                        existing.origins.extend(row.origins.clone());
+                    })
+                    .or_insert(row);
+            }
+        }
+        let record = &mut records[best].memory;
+        let card = cards.get_mut(&record.id).unwrap();
+        let mut body = header(
+            &card.title,
+            &rows.first_key_value().unwrap().0.0,
+            &rows.last_key_value().unwrap().0.0,
+        );
+        let mut origins = BTreeMap::new();
+        let mut line_sources = Vec::new();
+        for row in rows.into_values() {
+            body.push_str(&row.text);
+            line_sources.push(row.origins.keys().cloned().collect::<Vec<_>>());
+            origins.extend(row.origins);
+        }
+        let mut meta: serde_json::Value =
+            serde_json::from_str(&record.source).map_err(crate::inference::inference_error)?;
+        card.sources = origins.keys().cloned().collect();
+        meta["source_ids"] = json!(
+            origins
+                .into_iter()
+                .map(|(id, key)| (key, id))
+                .collect::<Vec<_>>()
+        );
+        meta["line_sources"] = json!(line_sources);
+        record.body = body;
+        record.source = meta.to_string();
+    }
+    order.retain(|i| !removed.contains(i));
+    Ok(())
 }
 
 impl Snapshot {
@@ -668,7 +760,7 @@ impl Snapshot {
             };
             let mut packed = Vec::new();
             for (body, lines) in pack(&bucket, &lines, &mut fits)? {
-                let (card, mut meta) = provenance(&lines);
+                let (card, mut meta) = provenance(&bucket, &lines);
                 if card.members.len() < 2 && matches!(bucket, Bucket::Preference(_)) {
                     continue;
                 }
@@ -764,6 +856,89 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_winning_siblings_share_the_best_pages_slot_and_sorted_provenance() {
+        use crate::qwen::{EvidenceMode, evidence::select_with_rollups};
+        let ids: Vec<String> = ["p0", "other", "p1", "p2", "s0", "s1", "s2"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut records: Vec<_> = ids
+            .iter()
+            .map(|id| Record {
+                memory: crate::Memory {
+                    id: id.clone(),
+                    key: id.clone(),
+                    body: id.clone(),
+                    source: "{}".into(),
+                },
+                revision: 1,
+                supersedes: None,
+            })
+            .collect();
+        let make = |atom: &str, date: &str, source: &str| CardRow {
+            id: atom.to_owned(),
+            date: date.into(),
+            text: format!("\n- [{date}] {atom}"),
+            origins: BTreeMap::from([(source.to_owned(), format!("key-{source}"))]),
+        };
+        let page = |n: usize, rows: Vec<CardRow>| Rollup {
+            bucket: "work".into(),
+            title: "Event Timeline: work".into(),
+            members: vec![format!("s{n}")],
+            rows,
+            ..Default::default()
+        };
+        let mut cards = HashMap::from([
+            (
+                "p0".into(),
+                page(
+                    0,
+                    vec![make("a", "2025-02-01", "v1"), make("b", "2025-02-01", "v2")],
+                ),
+            ),
+            (
+                "p1".into(),
+                page(
+                    1,
+                    vec![make("b", "2025-02-01", "v3"), make("c", "2024-01-01", "v0")],
+                ),
+            ),
+            (
+                "p2".into(),
+                page(2, vec![make("noise", "2027-01-01", "v9")]),
+            ),
+        ]);
+        let scores = [3., 4., 6., -1., 1., 1., -2.];
+        let mut order = select_with_rollups(
+            (0..7).collect(),
+            &ids,
+            &HashMap::new(),
+            &cards,
+            &scores,
+            EvidenceMode::Hybrid,
+        );
+        merge_winning_pages(&mut order, &mut records, &mut cards, &scores).unwrap();
+        assert_eq!(&order[..2], &[1, 2]); // keep p1's own position, even if p0 ranked first
+        assert!(!order.contains(&0) && !order.contains(&3));
+        assert_eq!(
+            records[2].memory.body,
+            "[Event Timeline: work | 2024-01-01..2025-02-01]\n- [2024-01-01] c\n- [2025-02-01] a\n- [2025-02-01] b"
+        );
+        let meta: serde_json::Value = serde_json::from_str(&records[2].memory.source).unwrap();
+        assert_eq!(meta["line_sources"], json!([["v0"], ["v1"], ["v2", "v3"]]));
+        assert_eq!(
+            meta["source_ids"],
+            json!([
+                ["key-v0", "v0"],
+                ["key-v1", "v1"],
+                ["key-v2", "v2"],
+                ["key-v3", "v3"]
+            ])
+        );
+        assert_eq!(cards["p1"].sources, ["v0", "v1", "v2", "v3"]);
+    }
 
     #[test]
     fn paging_never_truncates_a_line_and_allocates_at_most_three_cards() {
