@@ -1,5 +1,7 @@
 //! Keep inference models resident while serving isolated conversation stores.
-use memoryh::qwen::{QueryContext, QwenModels, QwenStore, RecallOptions, session_date};
+use memoryh::qwen::{
+    EvidenceMode, QueryContext, QwenModels, QwenStore, RecallOptions, session_date,
+};
 use memoryh::{Memory, Mutation, Options};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,6 +34,8 @@ enum Request {
         top_k: Option<usize>,
         #[serde(default)]
         debug_recall: bool,
+        #[serde(default)]
+        evidence_mode: EvidenceMode,
     },
 }
 
@@ -74,16 +78,18 @@ fn handle(
             date,
             top_k,
             debug_recall,
+            evidence_mode,
         } => {
             let store = store.as_ref().ok_or("no active store, reset required")?;
             let context = QueryContext {
                 question_date: Some(session_date(&date).ok_or("invalid question date")?),
                 ..Default::default()
             };
-            let profile = store.retrieve_profiled_with_context(
+            let profile = store.retrieve_with_options(
                 &question,
                 Some(top_k.unwrap_or(200)),
                 &context,
+                evidence_mode,
             )?;
             let mut timings = json!({
                 "candidates":profile.candidate_count,
@@ -95,7 +101,7 @@ fn handle(
                 "split_fallback":profile.split_fallback,
                 "follow_up_ms":profile.follow_up_time.as_secs_f64()*1000.,
                 "hop2_queries":profile.hop2_queries,"hop2_new_candidates":profile.hop2_new_candidates,"hop2_pairs":profile.hop2_pairs,"hop2_error":profile.hop2_error,
-                "derived_sources":profile.derived_sources,
+                "derived_sources":profile.derived_sources,"summary_candidates":profile.summary_sources.len(),"distilled_through_revision":profile.distilled_through_revision,"evidence_mode":profile.evidence_mode,
                 "inventory_skipped_chunks":profile.inventory_skipped_chunks,
                 "inventory_fallback":profile.inventory_fallback,
                 "inventory_skipped_matches":profile.inventory_skipped_matches,
@@ -105,11 +111,13 @@ fn handle(
                 "split_ms":profile.split.as_secs_f64()*1000.0,
                 "encode_ms":profile.encode.as_secs_f64()*1000.0,
                 "recall_ms":profile.recall.as_secs_f64()*1000.0,
+                "rollup_ms":profile.rollup_time.as_secs_f64()*1000.0,
                 "vector_ms":profile.vector.as_secs_f64()*1000.0,
                 "rerank_ms":profile.rerank.as_secs_f64()*1000.0,
                 "yuanbao_ms":profile.model_scoring.as_secs_f64()*1000.0
             });
             if debug_recall {
+                timings["summary_sources"] = json!(profile.summary_sources);
                 timings["bm25_keywords"] = json!(profile.bm25_keywords);
                 let hits = |lane: &[memoryh::qwen::RecallHit]| {
                     lane.iter()

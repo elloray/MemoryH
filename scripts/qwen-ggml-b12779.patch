@@ -1,0 +1,24 @@
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2181,5 +2181,6 @@
+     // when computing embeddings, all tokens are output
+-    const bool output_all   = cparams.embeddings;
++    const bool masked_qwen = model.arch == LLM_ARCH_QWEN3 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE;
++    const bool output_all   = cparams.embeddings && !masked_qwen;
+     // non-causal attention needs the whole sequence in one ubatch
+     const bool embd_all     = output_all || !cparams.causal_attn;
+     const bool has_samplers = !sampling.samplers.empty();
+--- a/src/models/qwen3.cpp
++++ b/src/models/qwen3.cpp
+@@ -57,5 +57,10 @@
+ llama_model_qwen3::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+     ggml_tensor * cur = build_backbone();
+-
++
++    // MemoryH requests only the marked, post-RMSNorm hidden states.
++    if (cparams.embeddings && pooling_type == LLAMA_POOLING_TYPE_NONE) {
++        return;
++    }
++
+     // lm_head
+     cur = build_lora_mm(model.output, cur, model.output_s);

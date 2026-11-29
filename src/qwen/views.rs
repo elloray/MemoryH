@@ -6,7 +6,7 @@ use crate::{Error, Memory, Mutation, Options, Result, RevisionCursor, SharedStor
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock, mpsc},
     thread::{self, JoinHandle},
 };
@@ -28,6 +28,7 @@ pub(super) fn validate_originals(batch: &[Mutation]) -> Result<()> {
     }
     Ok(())
 }
+const REBUILD: &str = "__derived__/rebuilding";
 const PROGRESS: &str = "__derived__/cursor";
 const VIEW_DIR: &str = ".memoryh-views-v1";
 
@@ -51,15 +52,15 @@ struct Card {
     facts: im::OrdMap<(String, String), Arc<Fact>>,
 }
 #[derive(Default, Clone)]
-struct Catalog {
+pub(super) struct Catalog {
     cards: im::HashMap<String, Arc<Card>>,
     cursor: RevisionCursor,
 }
 
-fn encode<T: Serialize>(v: &T) -> Result<String> {
+pub(super) fn encode<T: Serialize>(v: &T) -> Result<String> {
     serde_json::to_string(v).map_err(|e| Error::Corrupt(e.to_string()))
 }
-fn decode<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
     serde_json::from_str(s).map_err(|e| Error::Corrupt(e.to_string()))
 }
 
@@ -209,6 +210,15 @@ pub(super) struct ViewHits {
 }
 
 impl ViewHits {
+    pub fn supported_chain(&self, ids: &[String], direct: &[f32]) -> bool {
+        self.proof.len() >= 2
+            && self
+                .proof
+                .last()
+                .and_then(|last| ids.binary_search(last).ok())
+                .is_some_and(|i| direct[i] > 0.)
+    }
+
     pub fn promote(
         &self,
         order: &mut [usize],
@@ -309,7 +319,12 @@ impl Catalog {
 
     fn restore(dir: &Path, source: &SharedStore) -> Result<(Store, Self)> {
         let mut db = Store::open(dir.join(VIEW_DIR), Options::default())?;
-        let mut view = Catalog::open(&mut db)?;
+        let interrupted = db.get(REBUILD)?.is_some();
+        let mut view = if interrupted {
+            Catalog::default()
+        } else {
+            Catalog::open(&mut db)?
+        };
         let end = source.journal_end()?;
         // Verify the persisted prefix on open; catch rollback, replacement and a copied older WAL.
         let valid = if view.cursor.revision == end.revision {
@@ -323,7 +338,7 @@ impl Catalog {
         } else {
             false
         };
-        if !valid {
+        if interrupted || !valid {
             let mut stale: Vec<_> = db
                 .visible_keys(db.revision())?
                 .map(|(k, id)| Mutation::Retract {
@@ -332,7 +347,11 @@ impl Catalog {
                 })
                 .collect();
             // Keep the invalid cursor until the last transaction, so interrupted cleanup resumes.
-            stale.sort_by_key(|m| matches!(m, Mutation::Retract {key, ..} if key == PROGRESS));
+            stale.sort_by_key(|m| match m {
+                Mutation::Retract { key, .. } if key == REBUILD => 2,
+                Mutation::Retract { key, .. } if key == PROGRESS => 1,
+                _ => 0,
+            });
             for batch in stale.chunks(128) {
                 db.apply(batch)?;
             }
@@ -341,37 +360,60 @@ impl Catalog {
         Ok((db, view))
     }
 
-    fn advance(
+    // Scan a fixed committed WAL prefix. Repeated changes to a fragment retain
+    // just its final value and the source revision that last touched it.
+    fn catch_up(
         &mut self,
-        db: &mut Store,
+        dir: &Path,
         source: &SharedStore,
-        next: RevisionCursor,
-        batch: &[Mutation],
-    ) -> Result<()> {
+        end: RevisionCursor,
+    ) -> Result<Fragments> {
         let mut fragments = BTreeMap::new();
-        let mut updated = self.clone();
+        let mut cursor = self.cursor;
+        cursor.frames(dir, end.position, |next, payload| {
+            let (_, batch) = crate::owned_mutations(payload)?;
+            self.install_batch(source, next.revision, &batch, &mut fragments)
+        })?;
+        if cursor != end {
+            return Err(Error::Corrupt("derived-view cursor mismatch".into()));
+        }
+        self.cursor = end;
+        Ok(fragments)
+    }
+
+    fn install_batch(
+        &mut self,
+        source: &SharedStore,
+        revision: u64,
+        batch: &[Mutation],
+        fragments: &mut Fragments,
+    ) -> Result<()> {
         for m in batch {
             if let Mutation::Replace { expected_id, .. } | Mutation::Retract { expected_id, .. } = m
                 && let Some(r) = source.get_by_id(expected_id)?
                 && let Some(old) = extract(&r.memory)
             {
-                updated.remove_fact(&old, next.revision);
+                self.remove_fact(&old, revision);
                 fragments.insert(old.fragment_key(), None);
             }
             if let Mutation::Put(m) | Mutation::Replace { memory: m, .. } = m
                 && let Some(fact) = extract(m)
             {
                 let fact = Arc::new(fact);
-                updated.install_fact(fact.clone(), next.revision);
-                fragments.insert(fact.fragment_key(), Some(fact));
+                self.install_fact(fact.clone(), revision);
+                fragments.insert(fact.fragment_key(), Some((fact, revision)));
             }
         }
+        Ok(())
+    }
+
+    fn persist(&self, db: &mut Store, fragments: Fragments) -> Result<()> {
         let mut changes = Vec::new();
         let version = db.revision() + 1;
         for (key, fact) in fragments {
-            if let Some(fact) = fact {
+            if let Some((fact, revision)) = fact {
                 let source = encode(&Provenance {
-                    through_revision: next.revision,
+                    through_revision: revision,
                     source_ids: [fact.id.clone()],
                 })?;
                 changes.push(upsert(db, &key, version, source, encode(fact.as_ref())?)?);
@@ -386,13 +428,26 @@ impl Catalog {
             db,
             PROGRESS,
             version,
-            encode(&next)?,
+            encode(&self.cursor)?,
             String::new(),
         )?);
-        db.apply(&changes)?;
-        updated.cursor = next;
-        *self = updated;
-        Ok(())
+        match db.apply(&changes) {
+            Ok(_) => Ok(()),
+            Err(Error::BatchTooLarge) => {
+                // A whole catch-up can exceed the WAL frame limit. Mark this
+                // exceptional multi-commit update so reopening after a crash
+                // rebuilds from the source before publishing partial state.
+                let mark = upsert(db, REBUILD, version, String::new(), String::new())?;
+                db.apply(&[mark])?;
+                persist_chunks(db, &changes)?;
+                db.apply(&[Mutation::Retract {
+                    key: REBUILD.into(),
+                    expected_id: format!("{REBUILD}@{version}"),
+                }])?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn sources(
@@ -585,7 +640,21 @@ impl Catalog {
     }
 }
 
-fn upsert(
+type Fragments = BTreeMap<String, Option<(Arc<Fact>, u64)>>;
+
+fn persist_chunks(db: &mut Store, changes: &[Mutation]) -> Result<()> {
+    match db.apply(changes) {
+        Ok(_) => Ok(()),
+        Err(Error::BatchTooLarge) if changes.len() > 1 => {
+            let (left, right) = changes.split_at(changes.len() / 2);
+            persist_chunks(db, left)?;
+            persist_chunks(db, right)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn upsert(
     db: &mut Store,
     key: &str,
     version: u64,
@@ -607,7 +676,16 @@ fn upsert(
     })
 }
 
+fn publish(catalog: &RwLock<Catalog>, view: &Catalog) {
+    let mut current = catalog.write().unwrap();
+    if current.cursor.revision < view.cursor.revision {
+        *current = view.clone();
+    }
+}
+
 pub(super) struct Views {
+    dir: PathBuf,
+    source: SharedStore,
     catalog: Arc<RwLock<Catalog>>,
     signal: Option<mpsc::SyncSender<()>>,
     worker: Option<JoinHandle<()>>,
@@ -618,9 +696,12 @@ impl Views {
         let (tx, rx) = mpsc::sync_channel(1);
         let catalog = Arc::new(RwLock::new(Catalog::default()));
         let published = catalog.clone();
+        let worker_dir = dir.clone();
+        let worker_source = source.clone();
         let worker = thread::Builder::new()
             .name("memoryh-views".into())
             .spawn(move || {
+                let (dir, source) = (worker_dir, worker_source);
                 let mut active = None;
                 while rx.recv().is_ok() {
                     let result = (|| -> Result<()> {
@@ -628,15 +709,14 @@ impl Views {
                             active = Some(Catalog::restore(&dir, &source)?);
                         }
                         let (db, view) = active.as_mut().unwrap();
-                        *published.write().unwrap() = view.clone();
                         let end = source.journal_end()?;
-                        let mut cursor = view.cursor;
-                        cursor.frames(&dir, end.position, |next, payload| {
-                            let (_, batch) = crate::owned_mutations(payload)?;
-                            view.advance(db, &source, next, &batch)?;
-                            *published.write().unwrap() = view.clone();
-                            Ok(())
-                        })
+                        let changed = view.cursor != end;
+                        let fragments = view.catch_up(&dir, &source, end)?;
+                        publish(&published, view);
+                        if changed {
+                            view.persist(db, fragments)?;
+                        }
+                        Ok(())
                     })();
                     if let Err(error) = result {
                         // Reopen from the durable sidecar cursor at the next notification.
@@ -646,6 +726,8 @@ impl Views {
                 }
             })?;
         let views = Self {
+            dir,
+            source,
             catalog,
             signal: Some(tx),
             worker: Some(worker),
@@ -658,16 +740,34 @@ impl Views {
             let _ = tx.try_send(());
         }
     }
+    pub fn snapshot(&self) -> Catalog {
+        self.catalog.read().unwrap().clone()
+    }
+
     pub fn sources(
         &self,
+        baseline: &Catalog,
         question: &str,
         keywords: &[String],
-        revision: u64,
+        end: RevisionCursor,
         heads: &im::HashMap<String, String>,
         context: &QueryContext,
-    ) -> ViewHits {
-        let view = self.catalog.read().unwrap().clone();
-        view.sources(question, keywords, revision, heads, context)
+    ) -> Result<ViewHits> {
+        let latest = self.snapshot();
+        // The caller captured baseline before its store snapshot. Prefer a
+        // newer publication only if it still belongs to that read snapshot.
+        let mut view = if latest.cursor.revision <= end.revision
+            && latest.cursor.revision >= baseline.cursor.revision
+        {
+            latest
+        } else {
+            baseline.clone()
+        };
+        if view.cursor != end {
+            view.catch_up(&self.dir, &self.source, end)?;
+            publish(&self.catalog, &view);
+        }
+        Ok(view.sources(question, keywords, end.revision, heads, context))
     }
 }
 impl Drop for Views {

@@ -42,6 +42,21 @@ class ResidentRunTest(unittest.TestCase):
             self.assertEqual(runner.new_run_settings()[key], str(prepared))
             os.environ["MEMORYH_DERIVED_VIEWS"] = "0"
             self.assertEqual(runner.new_run_settings()["MEMORYH_DERIVED_VIEWS"], "0")
+            ggml = Path(tmp) / "target/qwen-ggml"
+            ggml.mkdir()
+            (ggml / "memoryh-ggml").touch()
+            self.assertEqual(runner.new_run_settings()[key], str(prepared))
+            for path in runner.ggml_assets(ggml, "qwen-embedding.gguf"):
+                path.parent.mkdir(exist_ok=True)
+                path.touch()
+            self.assertEqual(runner.new_run_settings()[key], str(ggml))
+            quantized = Path(tmp) / "target/qwen-ggml-q8"
+            quantized.mkdir()
+            (quantized / "memoryh-ggml-static-v1").write_text("q8_0\n")
+            (quantized / "memoryh-ggml").touch()
+            self.assertEqual(runner.new_run_settings()[key], str(ggml))
+            (quantized / "qwen-embedding.gguf").touch()
+            self.assertEqual(runner.new_run_settings()[key], str(quantized))
             os.environ[key] = ""
             self.assertNotIn(key, runner.new_run_settings())
             os.environ[key] = str(Path(tmp) / "custom")
@@ -138,8 +153,12 @@ class ResidentRunTest(unittest.TestCase):
             thread.start()
             base = Path(tmp)
             addr = f"127.0.0.1:{server.server_port}"
+            ggml = os.environ.get("MEMORYH_TEST_GGML_DIR")
+            settings = runner.DEFAULT_SETTINGS.copy()
+            if ggml:
+                settings.update(MEMORYH_ENCODER_MPS_DIR=ggml, MEMORYH_YUANBAO_MPS_DIR=ggml)
             try:
-                with runner.start_worker(binary, base / "initial", addr, runner.DEFAULT_SETTINGS, None) as proc:
+                with runner.start_worker(binary, base / "initial", addr, settings, None) as proc:
                     def send(op, **fields):
                         return runner.request(proc, {"op": op, **fields})
 
@@ -150,10 +169,11 @@ class ResidentRunTest(unittest.TestCase):
                         pids = []
                         for line in children:
                             pid, parent, exe = line.split(None, 2)
-                            if parent == str(proc.pid) and Path(exe).name in {"yuanbao-mps-v2", "yuanbao-mps-sdpa"}:
+                            names = {"memoryh-ggml"} if ggml else {"yuanbao-mps-v2", "yuanbao-mps-sdpa"}
+                            if parent == str(proc.pid) and Path(exe).name in names:
                                 pids.append(pid)
-                        self.assertEqual(len(pids), 1)
-                        return pids[0]
+                        self.assertEqual(len(pids), 2 if ggml else 1)
+                        return sorted(pids)
 
                     def search(question="What is my notebook token?"):
                         return send("search", question=question, date="2026-11-29", top_k=20)
@@ -210,9 +230,7 @@ class ResidentRunTest(unittest.TestCase):
                     )
                 else:
                     requests.append("follow_up")
-                    snippets = json.loads(msg["messages"][-1]["content"])[
-                        "original_evidence"
-                    ]
+                    snippets = json.loads(msg["messages"][-1]["content"])["evidence"]
                     self.server.seen_anchor = any("Bob" in s for s in snippets)
                     answer = dict(
                         status="need_hop2",
@@ -241,9 +259,9 @@ class ResidentRunTest(unittest.TestCase):
                 pass
 
         settings = dict(runner.DEFAULT_SETTINGS, MEMORYH_DERIVED_VIEWS="0")
-        if encoder := os.environ.get("MEMORYH_TEST_EMB1_DIR"):
+        if encoder := os.environ.get("MEMORYH_TEST_GGML_DIR") or os.environ.get("MEMORYH_TEST_EMB1_DIR"):
             settings["MEMORYH_ENCODER_MPS_DIR"] = str(Path(encoder).resolve())
-        if ranker := os.environ.get("MEMORYH_TEST_MPS_DIR"):
+        if ranker := os.environ.get("MEMORYH_TEST_GGML_DIR") or os.environ.get("MEMORYH_TEST_MPS_DIR"):
             settings["MEMORYH_YUANBAO_MPS_DIR"] = str(Path(ranker).resolve())
         rows = {
             "D1:1": "Bob is the colleague who introduced me to Alice.",

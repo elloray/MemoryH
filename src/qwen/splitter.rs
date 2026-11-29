@@ -185,14 +185,61 @@ impl Plan {
     }
 }
 
-/// Only unambiguous, short factual interrogatives bypass the model planner.
+/// Separate the owner of a measurement from an event that only supplies its date.
+/// The model sees the original measurement clause in isolation when finding its baseline.
+fn temporal_operands(query: &str) -> Option<(&str, &str)> {
+    let q = query.trim().trim_end_matches(['?', '？']).trim_end();
+    let lower = q.to_ascii_lowercase();
+    if ["how old ", "how long ", "how many years "]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        for separator in [" when ", " by the time "] {
+            if let Some(i) = lower.find(separator) {
+                let (measure, event) = (q[..i].trim(), q[i + separator.len()..].trim());
+                if !event.is_empty()
+                    && lower[..i].split_ascii_whitespace().any(|w| {
+                        matches!(
+                            w,
+                            "will" | "would" | "was" | "were" | "had" | "did" | "have" | "has"
+                        )
+                    })
+                    && measure.split_ascii_whitespace().any(|w| {
+                        ["i", "my", "we", "our"]
+                            .iter()
+                            .any(|p| w.eq_ignore_ascii_case(p))
+                    })
+                {
+                    return Some((measure, event));
+                }
+            }
+        }
+    }
+    for separator in ["的时候", "那一年", "那年"] {
+        if let Some((event, measure)) = q.split_once(separator) {
+            let measure = measure.trim_start_matches(['，', ',', ' ']);
+            if !event.is_empty()
+                && measure.contains('我')
+                && ["多少岁", "几岁", "多大", "多久", "几年"]
+                    .iter()
+                    .any(|unit| measure.contains(unit))
+            {
+                return Some((measure, event));
+            }
+        }
+    }
+    None
+}
+
+/// Try short, single-clause factual questions before paying for a model plan.
 pub(super) fn simple_lookup(query: &str) -> bool {
     let q = query
         .trim()
         .trim_end_matches(['?', '？'])
         .trim_end()
         .to_lowercase();
-    if q.is_empty()
+    if temporal_operands(query).is_some()
+        || q.is_empty()
         || q.chars().count() > 140
         || q.contains([
             '?', '？', '.', '。', ',', '，', ':', '：', ';', '；', '、', '\n',
@@ -211,10 +258,7 @@ pub(super) fn simple_lookup(query: &str) -> bool {
         "between",
         "before",
         "after",
-        "since",
         "until",
-        "first",
-        "last",
         "earlier",
         "later",
         "most",
@@ -222,7 +266,12 @@ pub(super) fn simple_lookup(query: &str) -> bool {
         "more",
         "less",
         "many",
-        "much",
+        "average",
+        "averaging",
+        "combined",
+        "than",
+        "compared",
+        "altogether",
         "often",
         "all",
         "each",
@@ -241,8 +290,6 @@ pub(super) fn simple_lookup(query: &str) -> bool {
         "suggest",
         "suggestions",
         "advice",
-        "best",
-        "prefer",
     ];
     if words.iter().any(|w| COMPLEX.contains(w))
         || q.contains("number of ")
@@ -250,22 +297,62 @@ pub(super) fn simple_lookup(query: &str) -> bool {
     {
         return false;
     }
-    if words
-        .first()
-        .is_some_and(|w| matches!(*w, "what" | "who" | "when" | "where"))
+    if let Some(i) = words.iter().position(|w| *w == "since")
+        && words.get(i + 1).is_none_or(|w| {
+            !w.chars().any(|c| c.is_ascii_digit())
+                && !matches!(
+                    *w,
+                    "last"
+                        | "yesterday"
+                        | "monday"
+                        | "tuesday"
+                        | "wednesday"
+                        | "thursday"
+                        | "friday"
+                        | "saturday"
+                        | "sunday"
+                )
+        })
     {
-        return words.len() <= 20
-            && (matches!(words.first(), Some(&"who" | &"when" | &"where"))
-                || [
-                    "what is ",
-                    "what was ",
-                    "what did ",
-                    "what color ",
-                    "what time ",
-                    "what date ",
-                ]
-                .iter()
-                .any(|p| q.starts_with(p)));
+        return false;
+    }
+    if q.is_ascii() || words.first().is_some_and(|w| w.is_ascii()) {
+        if words.contains(&"best")
+            && (q.contains(" for me")
+                || q.contains(" to buy")
+                || !words
+                    .iter()
+                    .any(|w| matches!(*w, "my" | "i" | "was" | "did" | "had")))
+        {
+            return false;
+        }
+        if let ["how", measure, rest @ ..] = words.as_slice() {
+            return matches!(*measure, "long" | "much" | "far" | "old" | "tall" | "heavy")
+                && !rest.contains(&"when")
+                && words.len() <= 24;
+        }
+        return words.len() <= 24
+            && words.first().is_some_and(|w| {
+                matches!(
+                    *w,
+                    "what"
+                        | "which"
+                        | "who"
+                        | "whose"
+                        | "when"
+                        | "where"
+                        | "did"
+                        | "do"
+                        | "does"
+                        | "is"
+                        | "was"
+                        | "were"
+                        | "are"
+                        | "have"
+                        | "has"
+                        | "had"
+                )
+            });
     }
     ["是谁", "什么时候", "在哪", "叫什么", "是什么颜色", "几点"]
         .iter()
@@ -314,6 +401,39 @@ impl Splitter {
         })
     }
     pub(super) fn plan(&self, query: &str) -> Result<Plan> {
+        if let Some((measure, event)) = temporal_operands(query) {
+            let schema = json!({"type":"object","properties":{"baseline":{"type":"string"},
+                "keywords":{"type":"array","items":{"type":"string"},"maxItems":4}},
+                "required":["baseline","keywords"],"additionalProperties":false});
+            let prompt = concat!(
+                "The speaker wants to compute a value at another time. Write ONE question that retrieves ",
+                "the independent starting fact from their past statements (age or birth date for an age, ",
+                "start date for an elapsed duration). Preserve the owner and the object exactly. Do not ",
+                "calculate or invent a value. Use the speaker's language and first person. Include two short retrieval keywords."
+            );
+            let reply = self.complete(prompt, measure, schema, 128, None)?;
+            let event_query = if query.trim_start().to_ascii_lowercase().starts_with("how ") {
+                format!("What is the date or timing of this event: {event}?")
+            } else {
+                format!("这件事发生或计划在什么时间？{event}")
+            };
+            let baseline = reply["baseline"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 240)
+                .unwrap_or(measure);
+            let mut plan = parse(
+                query,
+                &json!({"intent":"lookup","keywords":reply["keywords"],
+                "subquestions":[baseline,event_query]}),
+            )?;
+            // A terse rewrite may repeat the original unit ("years"). Carry the
+            // independent datum (e.g. age, birth date) into this aspect's vector and score.
+            if !plan.keywords.is_empty() && plan.variants.len() > 1 {
+                plan.variants[1] = format!("{baseline} ({})", plan.keywords.join(", "));
+            }
+            return Ok(plan);
+        }
         let schema = json!({"type":"object","properties":{
             "bridge_needed":{"type":"boolean"},
             "intent":{"type":"string","enum":["lookup","recommendation","inventory"]},
@@ -369,6 +489,61 @@ impl Splitter {
         parse(query, &output)
     }
 
+    pub(super) fn distill(
+        &self,
+        rows: &[crate::Record],
+        revision: u64,
+    ) -> Result<Vec<(String, super::DistilledMeta)>> {
+        use super::distilled::{Draft, lines};
+        let lines = lines(rows);
+        if lines.is_empty() {
+            return Ok(Vec::new());
+        }
+        let turns: Vec<_> = lines.iter().enumerate().map(|(i,line)| json!({
+            "line":i+1,"turn":line.turn+1,"session_date":session_date(&line.record.memory.source).map(|d| d.to_string()),"text":line.text
+        })).collect();
+        let source = json!({"type":"integer","minimum":1,"maximum":lines.len()});
+        let schema = json!({"type":"object","properties":{"memories":{"type":"array","maxItems":4,"items":{
+            "type":"object","properties":{"sources":{"type":"array","minItems":1,"maxItems":6,"items":source},
+            "kind":{"enum":["episodic","relation","preference","foresight"]},"domain":{"enum":["diet","health","work","tech","travel","home","social","finance","hobby","other"]},"body":{"type":"string"},
+            "topics":{"type":"array","items":{"type":"string"},"maxItems":6},"event_date":{"type":"string"},"valid_from":{"type":"string"},"valid_until":{"type":"string"},"limit_quote":{"type":"string"}},
+            "required":["sources","kind","domain","body","topics"],"additionalProperties":false}}},
+            "required":["memories"],"additionalProperties":false});
+        let prompt = r#"You write standalone memory sentences from conversations. Each body must state what happened or what the person prefers, in the dialogue's language. Produce up to four different memories. List the numeric line IDs supporting every detail, including the lines that supply names for pronouns. Use only the displayed lines. Keep negation and tentative plans. Classify a repeated choice or avoidance as a preference. Choose the domain of the choice itself: food, drink and fasting belong to diet even at work or when motivated by health. Use health for symptoms or treatment. Use specific topics for the details. Skip greetings and generic advice.
+One supported statement is sufficient, including in a one-line window. Example: 1 "I avoid peanuts." -> {"memories":[{"body":"The user avoids peanuts.","domain":"diet","kind":"preference","sources":[1],"topics":["peanuts"]}]}.
+When a fact spans turns, cite each required line. Example: 1 "Mia is my cousin." 2 "She joined Acme on 2025-03-10." -> {"memories":[{"body":"Mia, the user's cousin, joined Acme on 2025-03-10.","domain":"work","kind":"episodic","event_date":"2025-03-10","sources":[1,2],"topics":["employment"]}]}.
+Assign kind and domain independently for each fact.
+Use episodic for events, relation for entity links, preference for preferences/habits, foresight for explicitly time-limited plans. Use an event_date (YYYY-MM-DD or YYYY-MM) only for a dated event. Interpret relative dates using the session date. Omit date fields and limit_quote when they do not apply. A temporary constraint requires a verbatim limit_quote and both inclusive ISO days. Keep each entry brief. A recurring time of day or day of the week is a habit, not a validity window. The session timestamp alone never limits a preference. Return {"memories":[]} if no supported fact exists."#;
+        let timeout = Duration::from_secs(30);
+        let input = serde_json::to_string(&turns).map_err(split_error)?;
+        let request = |schema| {
+            self.complete(
+                prompt,
+                &input,
+                schema,
+                640,
+                Some((Instant::now() + timeout, timeout)),
+            )
+        };
+        let response = match request(schema.clone()) {
+            Err(CompletionError::Truncated) => {
+                // A long generation must not strand the durable cursor at this window.
+                let mut single = schema;
+                single["properties"]["memories"]["maxItems"] = json!(1);
+                request(single)?
+            }
+            result => result?,
+        };
+        let entries = response["memories"]
+            .as_array()
+            .ok_or_else(|| split_error("missing memories"))?;
+        Ok(entries
+            .iter()
+            .filter_map(|entry| serde_json::from_value::<Draft>(entry.clone()).ok())
+            .filter_map(|draft| draft.ground(&lines, revision))
+            .collect())
+    }
+
     pub(super) fn follow_up(
         &self,
         question: &str,
@@ -384,13 +559,13 @@ impl Splitter {
             {"type":"object","properties":{"anchor":{"const":""},"status":{"const":"sufficient"}},
              "required":["anchor","status"],"additionalProperties":false}
         ]});
-        let input = json!({"question":question,"original_evidence":evidence});
+        let input = json!({"question":question,"evidence":evidence});
         let timeout = Duration::from_secs(8);
         let instruction = r#"Resolve a serial memory question from quoted evidence. Read the missing attribute separately from the clue that identifies its owner. If a passage identifies the owner but gives no value for that attribute, copy the owner's name as anchor and search for the attribute. Use a session date only for a time question.
 Example question: Which instrument does the teacher who hired Jo play?
 Evidence: Mara hired Jo. Some teachers play music.
 Return: {"anchor":"Mara","keywords":["Mara"],"queries":["Which instrument does Mara play?"],"status":"need_hop2"}
-If another passage says Mara plays the harp, return {"anchor":"","status":"sufficient"}. Use the same empty response when no evidence identifies the referenced person or event. Check the direction of the relationship. Respond in the question's language."#;
+If another passage says Mara plays the harp, return {"anchor":"","status":"sufficient"}. Use the same empty response when no evidence identifies the referenced person or event. Check the direction of the relationship and which person owns the missing fact. Preserve first-person references when another person only supplies an event date. Respond in the question's language."#;
         let reply = self.complete(
             instruction,
             &input.to_string(),
@@ -1032,6 +1207,27 @@ fn parse(query: &str, decoded: &Value) -> Result<Plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn time_anchored_measurements_keep_the_original_owners_in_separate_clauses() {
+        for (q, measurement, event) in [
+            (
+                "How long had I worked at the clinic when Mira opened her studio?",
+                "How long had I worked at the clinic",
+                "Mira opened her studio",
+            ),
+            (
+                "How old will my dog be by the time Pat graduates?",
+                "How old will my dog be",
+                "Pat graduates",
+            ),
+            ("小林毕业的时候，我工作了几年？", "我工作了几年", "小林毕业"),
+        ] {
+            assert_eq!(temporal_operands(q), Some((measurement, event)));
+            assert!(!simple_lookup(q));
+        }
+        assert!(temporal_operands("When did my friend move?").is_none());
+    }
+
     #[test]
     fn compound_lookup_keeps_explicit_questions_when_the_model_returns_no_clauses() {
         let output = json!({"intent":"lookup","subquestions":[],"keywords":["coat","notebook"]});

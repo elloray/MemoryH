@@ -67,7 +67,7 @@ fn revision_worker_resolves_three_sources_and_drops_a_stale_bridge_before_rebuil
         v.sources(
             "我姐推荐的人在哪儿坐诊？",
             &[],
-            revision,
+            revision.revision(),
             &heads,
             &QueryContext::default(),
         )
@@ -135,30 +135,32 @@ fn extending_a_timeline_appends_only_the_new_source_and_watermark() {
     let store = Store::open(dir.path(), Options::default())
         .unwrap()
         .into_shared();
-    let views = Views::open(dir.path(), store.clone()).unwrap();
     for (id, date) in [("first", "2021-05-12"), ("second", "2023-08-10")] {
         store
             .apply(&[put(id, id, date, "I joined a gym.")])
             .unwrap();
-        views.notify();
     }
+    let views = Views::open(dir.path(), store.clone()).unwrap();
     caught_up(&views, 2);
     drop(views);
     let sidecar = Store::open(dir.path().join(VIEW_DIR), Options::default()).unwrap();
+    // Both source frames were available on open, so they share a durable cursor.
+    assert_eq!(sidecar.revision(), 1);
     let mut seen = Vec::new();
     sidecar
-        .visit_mutations_since(&mut RevisionCursor::default(), |revision, ops| {
-            assert_eq!(ops.len(), 2);
-            let Mutation::Put(original) = &ops[0] else {
-                panic!("expected a new source fragment")
-            };
-            let p: Provenance = decode(&original.source)?;
-            assert_eq!(p.through_revision, revision);
-            seen.push(p.source_ids[0].clone());
+        .visit_mutations_since(&mut RevisionCursor::default(), |_, ops| {
+            assert_eq!(ops.len(), 3);
+            for op in &ops[..2] {
+                let Mutation::Put(original) = op else {
+                    panic!("expected source fragment")
+                };
+                let p: Provenance = decode(&original.source)?;
+                seen.push((p.source_ids[0].clone(), p.through_revision));
+            }
             Ok(())
         })
         .unwrap();
-    assert_eq!(seen, ["first", "second"]);
+    assert_eq!(seen, [("first".to_owned(), 1), ("second".to_owned(), 2)]);
 }
 
 #[test]
@@ -224,13 +226,17 @@ fn timeline_uses_event_dates_and_as_of_snapshot_not_revision_order() {
     views.notify();
     caught_up(&views, 1);
     let (_, heads, rev) = store.retrieval_with_heads().unwrap();
-    let hits = views.sources(
-        "Which gym did I use before I moved into my current apartment?",
-        &[],
-        rev,
-        &heads,
-        &QueryContext::default(),
-    );
+    let baseline = views.snapshot();
+    let hits = views
+        .sources(
+            &baseline,
+            "Which gym did I use before I moved into my current apartment?",
+            &[],
+            rev,
+            &heads,
+            &QueryContext::default(),
+        )
+        .unwrap();
     assert_eq!(hits.proof, ["move", "prior"]);
     assert!(hits.resolved_interval);
     let past = QueryContext {
@@ -239,8 +245,88 @@ fn timeline_uses_event_dates_and_as_of_snapshot_not_revision_order() {
     };
     assert_eq!(
         views
-            .sources("Which gym did I use?", &[], rev, &heads, &past)
+            .sources(&baseline, "Which gym did I use?", &[], rev, &heads, &past)
+            .unwrap()
             .candidates,
         ["older"]
     );
+}
+
+#[test]
+fn immediate_lookup_overlays_committed_frames_and_respects_the_pinned_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), Options::default())
+        .unwrap()
+        .into_shared();
+    // Keep the sidecar unavailable for the entire test, including both reads.
+    let _busy = Store::open(dir.path().join(VIEW_DIR), Options::default()).unwrap();
+    let views = Views::open(dir.path(), store.clone()).unwrap();
+    let baseline = views.snapshot();
+    for m in [
+        put("name", "D1:2", "", "我姐叫王琳。"),
+        put("ref", "D2:1", "", "王琳推荐张医生。"),
+        put("clinic", "D3:1", "", "张医生在西湖医院坐诊。"),
+    ] {
+        store.apply(&[m]).unwrap();
+    }
+    let (_, heads, end) = store.retrieval_with_heads().unwrap();
+    store
+        .apply(&[Mutation::Retract {
+            key: "D2:1".into(),
+            expected_id: "ref".into(),
+        }])
+        .unwrap();
+    let lookup = |heads: &_, cursor| {
+        views
+            .sources(
+                &baseline,
+                "我姐推荐的人在哪儿坐诊？",
+                &[],
+                cursor,
+                heads,
+                &QueryContext::default(),
+            )
+            .unwrap()
+    };
+    assert_eq!(lookup(&heads, end).proof, ["name", "ref", "clinic"]);
+    let (_, heads, latest) = store.retrieval_with_heads().unwrap();
+    assert!(
+        !lookup(&heads, latest)
+            .candidates
+            .iter()
+            .any(|id| id == "clinic")
+    );
+}
+
+#[test]
+fn interrupted_large_sidecar_commit_rebuilds_before_publishing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), Options::default())
+        .unwrap()
+        .into_shared();
+    store
+        .apply(&[put("live", "D1:1", "", "My sister is Alice.")])
+        .unwrap();
+    {
+        let mut db = Store::open(dir.path().join(VIEW_DIR), Options::default()).unwrap();
+        // A crash left the first slice on disk, before its new source cursor.
+        db.apply(&[
+            put("mark", REBUILD, "", ""),
+            put("partial", "__derived__/entity/bob/D2", "", "partial"),
+        ])
+        .unwrap();
+    }
+    let views = Views::open(dir.path(), store).unwrap();
+    caught_up(&views, 1);
+    assert!(
+        views
+            .snapshot()
+            .cards
+            .contains_key("__derived__/entity/alice")
+    );
+    drop(views);
+    let mut db = Store::open(dir.path().join(VIEW_DIR), Options::default()).unwrap();
+    assert!(db.get(REBUILD).unwrap().is_none());
+    assert!(db.get("__derived__/entity/bob/D2").unwrap().is_none());
+    assert_eq!(Catalog::open(&mut db).unwrap().cursor.revision, 1);
 }

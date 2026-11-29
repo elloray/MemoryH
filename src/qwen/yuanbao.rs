@@ -1,7 +1,8 @@
 //! Pointwise Yuanbao decision scoring with its trained chat template.
 use super::mps;
 
-use std::{collections::HashMap, path::Path};
+use lru::LruCache;
+use std::{collections::HashMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 use ort::{session::Session, value::Tensor};
 use tokenizers::{Encoding, Tokenizer, TruncationParams};
@@ -20,20 +21,84 @@ enum Backend {
 }
 
 pub(super) struct Yuanbao {
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     backend: Backend,
     suffix: Vec<u32>,
     pad: u32,
     batch_size: usize,
     instruction: String,
+    documents: LruCache<String, Arc<[u32]>>,
+}
+
+#[derive(Clone)]
+pub(super) struct CardTokenizer {
+    tokenizer: Arc<Tokenizer>,
+    instruction: String,
+    suffix: usize,
+    lengths: Arc<std::sync::Mutex<LruCache<String, usize>>>,
+}
+
+impl CardTokenizer {
+    fn length(&self, input: String) -> Result<usize> {
+        if let Some(&len) = self.lengths.lock().unwrap().get(&input) {
+            return Ok(len);
+        }
+        let len = self
+            .tokenizer
+            .encode(input.as_str(), false)
+            .map_err(inference_error)?
+            .len();
+        // A long query can have a tiny remaining document budget. Limit its cache footprint.
+        if input.len() <= 32 * 1024 {
+            self.lengths.lock().unwrap().put(input, len);
+        }
+        Ok(len)
+    }
+
+    pub(super) fn budget(&self, question: &str) -> Result<usize> {
+        let prefix = self.length(prefix_text(&self.instruction, question))?;
+        Ok((CONTEXT - self.suffix - prefix).min(320))
+    }
+
+    pub(super) fn fits(&self, body: &str, budget: usize) -> Result<bool> {
+        Ok(self.length(format!(">: {body}"))? <= budget)
+    }
 }
 
 impl Yuanbao {
+    pub(super) fn card_tokenizer(&self) -> CardTokenizer {
+        CardTokenizer {
+            tokenizer: self.tokenizer.clone(),
+            instruction: self.instruction.clone(),
+            suffix: self.suffix.len(),
+            lengths: Arc::new(std::sync::Mutex::new(LruCache::new(
+                NonZeroUsize::new(256).unwrap(),
+            ))),
+        }
+    }
+
     pub(super) fn load(
         dir: &Path,
         runtime: &Path,
         threads: usize,
         instruction: &str,
+    ) -> Result<Self> {
+        let native = std::env::var_os("MEMORYH_YUANBAO_MPS_DIR");
+        Self::load_backend(
+            dir,
+            runtime,
+            threads,
+            instruction,
+            native.as_deref().map(Path::new),
+        )
+    }
+
+    fn load_backend(
+        dir: &Path,
+        runtime: &Path,
+        threads: usize,
+        instruction: &str,
+        native: Option<&Path>,
     ) -> Result<Self> {
         if instruction.trim().is_empty() {
             return Err(inference_error("empty Yuanbao task instruction"));
@@ -57,9 +122,8 @@ impl Yuanbao {
                 ..Default::default()
             }))
             .map_err(inference_error)?;
-        let mps_dir = std::env::var_os("MEMORYH_YUANBAO_MPS_DIR");
-        let backend = match mps_dir {
-            Some(path) => Backend::Mps(mps::Mps::open(Path::new(&path))?),
+        let backend = match native {
+            Some(path) => Backend::Mps(mps::Mps::open(path)?),
             None => Backend::Cpu(cpu_session(&dir.join("yuanbao.onnx"), runtime, threads)?),
         };
         let batch_size = match std::env::var_os("MEMORYH_YUANBAO_BATCH_SIZE") {
@@ -74,12 +138,13 @@ impl Yuanbao {
             },
         };
         Ok(Self {
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             backend,
             suffix,
             pad,
             batch_size,
             instruction: instruction.to_owned(),
+            documents: LruCache::new(NonZeroUsize::new(2048).unwrap()),
         })
     }
 
@@ -99,32 +164,84 @@ impl Yuanbao {
             let doc_id = *document_ids.entry(doc).or_insert_with(|| {
                 // Split after the letters in "<Document". The punctuation and
                 // space before the document must be tokenized with its first bytes.
-                documents.push(format!(">: {doc}"));
+                documents.push(doc);
                 documents.len() - 1
             });
             by_pair.push(doc_id);
         }
-        let enc = self
-            .tokenizer
-            .encode_batch(documents, false)
-            .map_err(inference_error)?;
-        for (query, mut indices) in groups {
-            let prefix = encode_prefix(&self.tokenizer, &self.instruction, query)?;
+        let mut missing = Vec::new();
+        let mut enc: Vec<_> = documents
+            .iter()
+            .enumerate()
+            .map(|(i, &doc)| {
+                let cached = self.documents.get(doc).cloned();
+                if cached.is_none() {
+                    missing.push(i);
+                }
+                cached
+            })
+            .collect();
+        let texts: Vec<_> = missing
+            .iter()
+            .map(|&i| format!(">: {}", documents[i]))
+            .collect();
+        if !texts.is_empty() {
+            for (i, encoding) in missing.into_iter().zip(
+                self.tokenizer
+                    .encode_batch(texts, false)
+                    .map_err(inference_error)?,
+            ) {
+                let ids: Arc<[u32]> = encoding.get_ids().into();
+                // Very large originals can dwarf their 512-token truncated value.
+                if documents[i].len() <= 32 * 1024 {
+                    self.documents.put(documents[i].to_owned(), ids.clone());
+                }
+                enc[i] = Some(ids);
+            }
+        }
+        let enc: Vec<_> = enc.into_iter().map(Option::unwrap).collect();
+        let groups = groups
+            .into_iter()
+            .map(|(query, mut indices)| {
+                let prefix = encode_prefix(&self.tokenizer, &self.instruction, query)?;
+                let available = CONTEXT - prefix.len() - self.suffix.len();
+                indices.sort_by_key(|&i| enc[by_pair[i]].len().min(available));
+                Ok((prefix, indices, available))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let tails = |batch: &[usize], available| {
+            batch
+                .iter()
+                .map(|&i| {
+                    let tokens = &enc[by_pair[i]];
+                    let mut tail = tokens[..tokens.len().min(available)].to_vec();
+                    tail.extend_from_slice(&self.suffix);
+                    tail
+                })
+                .collect::<Vec<_>>()
+        };
+        if let Backend::Mps(mps) = &mut self.backend
+            && mps.ragged
+            && !groups.is_empty()
+        {
+            mps.run(|worker| {
+                let mut order = Vec::with_capacity(pairs.len());
+                for (prefix, indices, available) in &groups {
+                    worker.prefix(prefix.get_ids())?;
+                    for batch in indices.chunks(self.batch_size) {
+                        worker.send(&tails(batch, *available))?;
+                    }
+                    order.extend_from_slice(indices);
+                }
+                scatter(&mut scores, &order, &worker.receive(order.len())?)
+            })?;
+            return Ok(scores);
+        }
+        for (prefix, indices, available) in groups {
             let prefix = prefix.get_ids();
-            let available = CONTEXT - prefix.len() - self.suffix.len();
-            indices.sort_by_key(|&i| enc[by_pair[i]].len().min(available));
-            let batches = indices.chunks(self.batch_size).map(|batch| {
-                let tails: Vec<Vec<u32>> = batch
-                    .iter()
-                    .map(|&i| {
-                        let tokens = enc[by_pair[i]].get_ids();
-                        let mut tail = tokens[..tokens.len().min(available)].to_vec();
-                        tail.extend_from_slice(&self.suffix);
-                        tail
-                    })
-                    .collect();
-                (batch, tails)
-            });
+            let batches = indices
+                .chunks(self.batch_size)
+                .map(|batch| (batch, tails(batch, available)));
             match &mut self.backend {
                 Backend::Cpu(session) => {
                     for (batch, tails) in batches {
@@ -180,12 +297,13 @@ impl Yuanbao {
     }
 }
 
+fn prefix_text(instruction: &str, query: &str) -> String {
+    format!("{PREFIX}<Instruct>: {instruction}\n\n<Query>: {query}\n\n<Document")
+}
+
 fn encode_prefix(tokenizer: &Tokenizer, instruction: &str, query: &str) -> Result<Encoding> {
     tokenizer
-        .encode(
-            format!("{PREFIX}<Instruct>: {instruction}\n\n<Query>: {query}\n\n<Document"),
-            false,
-        )
+        .encode(prefix_text(instruction, query), false)
         .map_err(inference_error)
 }
 
@@ -205,6 +323,45 @@ pub(super) fn scatter(scores: &mut [f32], indices: &[usize], logits: &[f32]) -> 
 mod tests {
     use super::*;
     use std::{env, path::PathBuf};
+
+    #[test]
+    #[ignore = "requires the native ggml-metal and legacy Yuanbao workers"]
+    fn multi_prefix_ggml_scores_match_sdpa_and_reuse_document_tokens() {
+        let dir = PathBuf::from(env::var_os("YUANBAO_DIR").unwrap());
+        let legacy = PathBuf::from(env::var_os("MEMORYH_TEST_MPS_DIR").unwrap());
+        let native = PathBuf::from(env::var_os("MEMORYH_TEST_GGML_DIR").unwrap());
+        let docs = [
+            "Bob lives in Hangzhou.".to_owned(),
+            "王琳推荐张医生。".to_owned(),
+            "coffee ".repeat(620),
+        ];
+        let questions = [
+            "Where does Bob live?",
+            "我姐推荐哪位医生？",
+            &"long question ".repeat(600),
+        ];
+        let pairs: Vec<_> = questions
+            .iter()
+            .flat_map(|q| docs.iter().map(move |d| (*q, d.as_str())))
+            .collect();
+        let mut model =
+            Yuanbao::load_backend(&dir, Path::new(""), 2, MEMORY_INSTRUCTION, Some(&legacy))
+                .unwrap();
+        let reference = model.score(&pairs).unwrap();
+        model.backend = Backend::Mps(mps::Mps::open(&native).unwrap());
+        let cached = model.documents.peek(docs[0].as_str()).unwrap().clone();
+        let scores = model.score(&pairs).unwrap();
+        assert!(Arc::ptr_eq(
+            &cached,
+            model.documents.peek(docs[0].as_str()).unwrap()
+        ));
+        let error = reference
+            .iter()
+            .zip(scores)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(error < 0.15, "max logit difference {error}");
+    }
 
     #[test]
     #[ignore = "requires the pinned Yuanbao tokenizer"]

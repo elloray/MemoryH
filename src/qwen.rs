@@ -1,4 +1,6 @@
 //! Local Qwen semantic recall, independent keyword recall and cross-encoder reranking.
+mod distilled;
+pub use distilled::{DistilledKind, DistilledMeta, FacetDomain};
 mod encoder;
 mod evidence;
 mod hop;
@@ -31,8 +33,8 @@ pub use encoder::Qwen3Embedding;
 use rerank::CrossEncoder;
 
 enum Reranker {
-    MiniLm(CrossEncoder),
-    Yuanbao(yuanbao::Yuanbao),
+    MiniLm(Box<CrossEncoder>),
+    Yuanbao(Box<yuanbao::Yuanbao>),
 }
 
 impl Reranker {
@@ -62,6 +64,8 @@ impl Reranker {
 
 pub use crate::retrieval::scann::RecallOptions;
 const TOP_K: usize = 3;
+const MPS_MARKER: &str = "QWEN3_EMBEDDING_06B_MPS_FP16_V2";
+const Q8_MARKER: &str = "QWEN3_EMBEDDING_06B_GGML_Q8_0_V1";
 const MODEL_MARKER: &str = "QWEN3_EMBEDDING_06B_INT8_V2";
 
 /// Resident models can be shared by multiple store handles.
@@ -74,6 +78,7 @@ pub struct QwenModels {
     recall: RecallOptions,
     aspect_limit: usize,
     yuanbao: bool,
+    card_tokenizer: Option<yuanbao::CardTokenizer>,
     main_limit: usize,
     fast_lookup: bool,
     confidence: f32,
@@ -122,21 +127,25 @@ impl QwenModels {
         let ranker = if std::env::var_os("MEMORYH_YUANBAO_MPS_DIR").is_some()
             || dir.join("yuanbao.onnx").try_exists()?
         {
-            Reranker::Yuanbao(yuanbao::Yuanbao::load(
+            Reranker::Yuanbao(Box::new(yuanbao::Yuanbao::load(
                 dir,
                 runtime,
                 threads,
                 instruction.unwrap_or(MEMORY_INSTRUCTION),
-            )?)
+            )?))
         } else if instruction.is_some() {
             return Err(inference_error(
                 "custom instruction requires a Yuanbao reranker",
             ));
         } else {
-            Reranker::MiniLm(CrossEncoder::load(dir, runtime, threads)?)
+            Reranker::MiniLm(Box::new(CrossEncoder::load(dir, runtime, threads)?))
         };
         Ok(Self {
             encoder: Arc::new(Qwen3Embedding::load(encoder.as_ref(), runtime, threads)?),
+            card_tokenizer: match &ranker {
+                Reranker::Yuanbao(model) => Some(model.card_tokenizer()),
+                _ => None,
+            },
             yuanbao: matches!(&ranker, Reranker::Yuanbao(_)),
             reranker: Arc::new(Mutex::new(ranker)),
             splitter,
@@ -168,14 +177,28 @@ impl QwenModels {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceMode {
+    #[default]
+    OriginalsOnly,
+    Hybrid,
+}
+
 #[derive(Default)]
 pub struct SearchProfile {
+    pub evidence_mode: EvidenceMode,
+    /// Last fully processed source revision in the pinned v2 sidecar.
+    pub distilled_through_revision: u64,
+    /// Eligible rewritten candidates and their immutable original IDs across both hops.
+    pub summary_sources: BTreeMap<String, Vec<String>>,
     pub records: Vec<Record>,
     pub variants: Vec<String>,
     pub bm25_keywords: Vec<String>,
     pub neighbor_candidates: usize,
+    /// Number of eligible records before same-source summaries and originals compete.
     pub candidate_count: usize,
-    /// Full candidate order for the requested k, including selected originals first.
+    /// Evidence order after provenance selection. The first k IDs match records.
     pub ranked_ids: Vec<String>,
     pub scored_pairs: usize,
     pub direct_pairs: usize,
@@ -201,6 +224,8 @@ pub struct SearchProfile {
     pub split: Duration,
     pub encode: Duration,
     pub recall: Duration,
+    /// Wall time to assemble query-local, as-of preference cards. Included in recall.
+    pub rollup_time: Duration,
     /// Wall time for vector search across all variants, included in recall.
     pub vector: Duration,
     pub rerank: Duration,
@@ -208,13 +233,66 @@ pub struct SearchProfile {
     pub model_scoring: Duration,
 }
 
+// Reserve the entire set at once: multi-session imports cannot deadlock or
+// observe a session's anchors between another writer's encoding and commit.
+#[derive(Default)]
+struct SessionWriters {
+    active: Mutex<BTreeSet<String>>,
+    released: std::sync::Condvar,
+}
+
+struct WritingSessions<'a> {
+    writers: &'a SessionWriters,
+    prefixes: BTreeSet<&'a str>,
+}
+
+impl SessionWriters {
+    fn acquire<'a>(&'a self, mutations: &'a [Mutation]) -> WritingSessions<'a> {
+        let prefixes: BTreeSet<_> = mutations
+            .iter()
+            .filter_map(|m| {
+                let key = match m {
+                    Mutation::Put(m) | Mutation::Replace { memory: m, .. } => &m.key,
+                    Mutation::Retract { key, .. } => key,
+                };
+                crate::retrieval::context::turn(key).map(|(prefix, _, _)| prefix)
+            })
+            .collect();
+        let mut active = self
+            .released
+            .wait_while(self.active.lock().unwrap(), |set| {
+                prefixes.iter().any(|prefix| set.contains(*prefix))
+            })
+            .unwrap();
+        active.extend(prefixes.iter().map(|prefix| prefix.to_string()));
+        WritingSessions {
+            writers: self,
+            prefixes,
+        }
+    }
+}
+
+impl Drop for WritingSessions<'_> {
+    fn drop(&mut self) {
+        if self.prefixes.is_empty() {
+            return;
+        }
+        let mut active = self.writers.active.lock().unwrap();
+        for prefix in &self.prefixes {
+            active.remove(*prefix);
+        }
+        self.writers.released.notify_all();
+    }
+}
+
 #[derive(Clone)]
 pub struct QwenStore {
     store: SharedStore,
     scann: Arc<VectorIndex>,
     models: QwenModels,
-    writer: Arc<Mutex<()>>,
+    writers: Arc<SessionWriters>,
     views: Option<Arc<views::Views>>,
+    distilled: Option<Arc<distilled::Distiller>>,
 }
 
 impl QwenStore {
@@ -222,7 +300,7 @@ impl QwenStore {
         let path = path.as_ref();
         let scann = ScannLibrary::load(&models.scann_library, models.recall)?;
         let store = Store::open(path, options)?;
-        bind_model(path, &store, models.encoder.metal())?;
+        bind_model(path, &store, models.encoder.marker())?;
         let store = store.into_shared();
         let scann = Arc::new(VectorIndex::open(store.clone(), scann)?);
         let views = match std::env::var("MEMORYH_DERIVED_VIEWS").as_deref() {
@@ -232,10 +310,23 @@ impl QwenStore {
             }
             _ => return Err(inference_error("MEMORYH_DERIVED_VIEWS must be 0 or 1")),
         };
+        let distilled = views
+            .as_ref()
+            .map(|_| {
+                distilled::Distiller::open(
+                    path,
+                    store.clone(),
+                    models.clone(),
+                    scann.library.clone(),
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
         Ok(Self {
             store,
+            distilled,
             scann,
-            writer: Arc::default(),
+            writers: Arc::default(),
             views,
             models,
         })
@@ -243,7 +334,7 @@ impl QwenStore {
 
     pub fn apply(&self, mutations: &[Mutation]) -> Result<u64> {
         views::validate_originals(mutations)?;
-        let _writer = self.writer.lock().unwrap();
+        let _sessions = self.writers.acquire(mutations);
         let mut sessions = self.store.retrieval_snapshot()?.context.sessions.clone();
         let batch = self.encode_turns(&mut sessions, mutations)?;
         let revision = batch.commit(&self.store, mutations, mutations.len().max(1))?;
@@ -257,7 +348,7 @@ impl QwenStore {
     /// An error can leave a committed prefix. Use apply for a single atomic transaction.
     pub fn ingest(&self, mutations: &[Mutation]) -> Result<u64> {
         views::validate_originals(mutations)?;
-        let _writer = self.writer.lock().unwrap();
+        let _sessions = self.writers.acquire(mutations);
         let mut sessions = self.store.retrieval_snapshot()?.context.sessions.clone();
         crate::inference::ingest_encoded(
             &self.store,
@@ -269,6 +360,9 @@ impl QwenStore {
 
     fn after_commit(&self) {
         self.scann.after_commit();
+        if let Some(d) = &self.distilled {
+            d.notify();
+        }
         if let Some(views) = &self.views {
             views.notify();
         }
@@ -314,11 +408,42 @@ impl QwenStore {
         k: Option<usize>,
         context: &QueryContext,
     ) -> Result<SearchProfile> {
+        self.retrieve_with_options(question, k, context, EvidenceMode::OriginalsOnly)
+    }
+
+    pub fn retrieve_with_options(
+        &self,
+        question: &str,
+        k: Option<usize>,
+        context: &QueryContext,
+        mode: EvidenceMode,
+    ) -> Result<SearchProfile> {
+        let _query = distilled::ACTIVITY.enter();
         if k == Some(0) || question.trim().is_empty() {
-            return Ok(SearchProfile::default());
+            return Ok(SearchProfile {
+                evidence_mode: mode,
+                ..Default::default()
+            });
         }
+        let view_snapshot = self.views.as_ref().map(|v| (v, v.snapshot()));
+        let side = self
+            .distilled
+            .as_ref()
+            .map(|d| d.snapshot())
+            .unwrap_or_default();
         let (snapshot, heads, revision) = self.store.retrieval_with_heads()?;
         let base = self.scann.current();
+        let read = distilled::ReadSnapshot {
+            distiller: self.distilled.as_deref(),
+            raw: &snapshot,
+            source: &self.store,
+            side: &side,
+            library: &self.scann.library,
+            base: &base,
+            heads: &heads,
+            revision: revision.revision(),
+            context,
+        };
         let mut fast = self.models.fast_lookup
             && splitter::simple_lookup(question)
             && !hop::structural_hint(question)
@@ -354,6 +479,7 @@ impl QwenStore {
         let mut direct_pairs = 0;
         let mut previous_recall = Duration::ZERO;
         let mut previous_vector = Duration::ZERO;
+        let mut rollup_time = Duration::ZERO;
         let mut previous_rerank = Duration::ZERO;
         let mut prior_query = None;
         let mut prior = HashMap::<String, f32>::new();
@@ -404,16 +530,44 @@ impl QwenStore {
                     embedding: Some(embedding),
                 })
                 .collect();
-            let mut pool =
-                snapshot.candidates(&queries, &self.scann.library, &base, category_lane)?;
-            let whole = &pool.lanes[0];
-            let whole_head: BTreeSet<_> = whole
-                .vector
-                .iter()
-                .take(8)
-                .chain(whole.keyword.iter().take(8))
-                .map(|h| h.id.as_str())
-                .collect();
+            let (mut pool, mut expansion) = read.recall(
+                &queries,
+                category_lane,
+                plan.intent,
+                distilled::Stage::First,
+            )?;
+            let rollup_start = Instant::now();
+            let rollups = if let Some(tokens) = &self.models.card_tokenizer {
+                let asked = if personal {
+                    context.query(&format!(
+                        "Which {}",
+                        &question.trim_start()["how many ".len()..]
+                    ))
+                } else {
+                    context.query(question)
+                };
+                let mut budget = None;
+                read.side.rollups(
+                    &read.as_of(),
+                    &mut expansion,
+                    question,
+                    plan.intent,
+                    |body| {
+                        let limit = match budget {
+                            Some(n) => n,
+                            None => {
+                                let n = tokens.budget(&asked)?;
+                                budget = Some(n);
+                                n
+                            }
+                        };
+                        tokens.fits(body, limit)
+                    },
+                )?
+            } else {
+                HashMap::new()
+            };
+            rollup_time += rollup_start.elapsed();
             let original_count = pool.ids.len();
             let anchor_count = k.clamp(4, 12);
             for lane in &pool.lanes {
@@ -433,10 +587,20 @@ impl QwenStore {
             pool.ids.sort_unstable();
             pool.ids.dedup();
             let mut neighbor_candidates = pool.ids.len() - original_count;
-            let view = if plan.bridge_needed || plan.intent == QueryIntent::Inventory {
-                self.views
+            let mut view = if plan.bridge_needed || plan.intent == QueryIntent::Inventory {
+                view_snapshot
                     .as_ref()
-                    .map(|v| v.sources(question, &plan.keywords, revision, &heads, context))
+                    .map(|(v, baseline)| {
+                        v.sources(
+                            baseline,
+                            question,
+                            &plan.keywords,
+                            revision,
+                            &heads,
+                            context,
+                        )
+                    })
+                    .transpose()?
                     .unwrap_or_default()
             } else {
                 views::ViewHits::default()
@@ -446,16 +610,52 @@ impl QwenStore {
                 pool.ids.sort_unstable();
                 pool.ids.dedup();
             }
+            pool.ids.extend(expansion.priority.iter().cloned());
+            pool.ids.sort_unstable();
+            pool.ids.dedup();
+            let mut records = read.records(&pool.ids, &expansion)?;
+            pool.ids = records.iter().map(|r| r.memory.id.clone()).collect();
+            if context.question_date.is_some() {
+                let live: std::collections::HashSet<_> =
+                    pool.ids.iter().map(String::as_str).collect();
+                for lane in &mut pool.lanes {
+                    lane.vector.retain(|h| live.contains(h.id.as_str()));
+                    lane.keyword.retain(|h| live.contains(h.id.as_str()));
+                }
+                view.candidates.retain(|id| live.contains(id.as_str()));
+                if view.proof.iter().any(|id| !live.contains(id.as_str())) {
+                    view.proof.clear();
+                    view.resolved_interval = false;
+                }
+            }
+            let mut groups = expansion.groups;
+            let whole = &pool.lanes[0];
+            let whole_head: BTreeSet<_> = whole
+                .vector
+                .iter()
+                .take(8)
+                .chain(whole.keyword.iter().take(8))
+                .map(|h| h.id.as_str())
+                .collect();
             let scopes: Vec<_> = pool.lanes[1..rerank_queries]
                 .iter()
-                .map(|lane| {
-                    aspect_candidates(&pool.ids, lane, &whole_head, self.models.aspect_limit)
+                .enumerate()
+                .map(|(a, lane)| {
+                    let limit = self.models.aspect_limit;
+                    let mut scope = aspect_candidates(&pool.ids, lane, &whole_head, limit);
+                    if pool.ids.len() > limit
+                        && let Some(priority) = expansion.aspect_priority.get(a)
+                    {
+                        prioritize_expansion(&mut scope, &pool.ids, priority, &groups, limit);
+                        scope.truncate(limit);
+                    }
+                    scope.retain(|&i| !rollups.contains_key(&pool.ids[i]));
+                    scope
                 })
                 .collect();
             let lookup_heads = (plan.intent == QueryIntent::Lookup).then_some(&heads);
 
             let inventory_index = personal.then_some(&snapshot);
-            let mut records = self.store.recalled_records(&pool.ids)?;
             let mut recall = start.elapsed();
             let candidate_count = records.len();
             let start = Instant::now();
@@ -466,6 +666,14 @@ impl QwenStore {
                 Some(passages) => passages.documents(context, &records),
                 None => evidence::documents(context, &records, plan.bridge_needed),
             };
+            let mut documents = documents;
+            for (i, r) in records.iter().enumerate() {
+                if rollups.contains_key(&r.memory.id) {
+                    documents[i] = r.memory.body.clone();
+                } else if groups.contains_key(&r.memory.id) {
+                    documents[i] = evidence::summary_document(r);
+                }
+            }
             let mut questions: Vec<_> = variants.iter().map(|q| context.query(q)).collect();
             let asked = context.query(question);
             if personal {
@@ -485,6 +693,9 @@ impl QwenStore {
             };
             if candidate_count > limit && !view.candidates.is_empty() {
                 coarse.sort_by_key(|&i| !view.candidates.contains(&pool.ids[i]));
+            }
+            if candidate_count > limit {
+                prioritize_expansion(&mut coarse, &pool.ids, &expansion.priority, &groups, limit);
             }
             let mut direct = vec![f32::NEG_INFINITY; candidate_count];
             let mut pairs = Vec::new();
@@ -582,7 +793,12 @@ impl QwenStore {
                 let relevant = |i: usize| {
                     !yuanbao || direct[i] >= 0. || aspects.iter().any(|scores| scores[i] >= 0.)
                 };
-                let mut window = self.models.inventory.select(&order, k, |i| {
+                let originals_and_atoms: Vec<_> = order
+                    .iter()
+                    .copied()
+                    .filter(|&i| !rollups.contains_key(&pool.ids[i]))
+                    .collect();
+                let mut window = self.models.inventory.select(&originals_and_atoms, k, |i| {
                     relevant(i) || focus.as_ref().is_some_and(|p| p.supports(i))
                 });
                 let extraction_focus = focus.as_ref().filter(|p| {
@@ -624,6 +840,7 @@ impl QwenStore {
             let mut pinned = None;
             if yuanbao
                 && !(plan.intent == QueryIntent::Lookup && view.resolved_interval)
+                && !view.supported_chain(&pool.ids, &direct)
                 && let Some(&anchor) = order.first()
                 && hop::needed(
                     plan.intent,
@@ -635,7 +852,27 @@ impl QwenStore {
                     &records[anchor].memory.body,
                 )
             {
-                let snippets = hop::snippets(&order, &records, &documents, &view.proof, context);
+                let mut clues = Vec::new();
+                if let Some((parent, children)) = order
+                    .iter()
+                    .take(4)
+                    .filter(|&&i| relevance[i] >= 0.)
+                    .find_map(|&i| groups.get_key_value(&records[i].memory.id))
+                {
+                    clues.push(parent.clone());
+                    if let Some(source) = children.iter().max_by(|a, b| {
+                        let score = |id: &String| {
+                            pool.ids
+                                .binary_search(id)
+                                .map_or(f32::NEG_INFINITY, |i| relevance[i])
+                        };
+                        score(a).total_cmp(&score(b))
+                    }) {
+                        clues.push(source.clone());
+                    }
+                }
+                clues.extend(view.proof.iter().cloned());
+                let snippets = hop::snippets(&order, &records, &documents, &clues, context);
                 let since = Instant::now();
                 let follow = self.models.splitter.follow_up(question, &snippets);
                 follow_up_time = since.elapsed();
@@ -643,17 +880,16 @@ impl QwenStore {
                     f.map(|f| {
                         hop::HopSearch {
                             store: self,
-                            snapshot: &snapshot,
-                            heads: &heads,
-                            base: &base,
-                            context,
+                            read: &read,
+                            intent: plan.intent,
                         }
-                        .run(&asked, f, &records, &order)
+                        .run(&asked, f, &records)
                     })
                     .transpose()
                 });
                 match result {
                     Ok(Some(next)) => {
+                        groups.extend(next.groups);
                         hop2_queries = next.queries;
                         hop2_new_candidates = next.records.len();
                         hop2_pairs = next.pairs;
@@ -715,7 +951,35 @@ impl QwenStore {
             if plan.intent != QueryIntent::Inventory {
                 view.promote(&mut order, &records, k, pinned);
             }
-            let total_candidates = records.len();
+            let mut relevance = effective_scores(&direct, &aspects);
+            relevance.resize(records.len(), f32::NEG_INFINITY);
+            order.retain(|&i| groups.contains_key(&pool.ids[i]) || context.visible(&records[i]));
+            if mode == EvidenceMode::OriginalsOnly && !rollups.is_empty() {
+                let since = Instant::now();
+                let missing = evidence::missing_rollup_originals(&rollups, &pool.ids, &relevance);
+                if !missing.is_empty() {
+                    // Only winning cards need a materialized representative for clusters
+                    // with no original in the scoring pool. These incur zero new model pairs.
+                    for r in self.store.recalled_records(&missing)? {
+                        if context.visible(&r) {
+                            pool.ids.push(r.memory.id.clone());
+                            records.push(r);
+                            relevance.push(f32::NEG_INFINITY);
+                        }
+                    }
+                }
+                let elapsed = since.elapsed();
+                recall += elapsed;
+                bridge_read += elapsed;
+            }
+            let total_candidates = order.len();
+            order = evidence::select_with_rollups(
+                order, &pool.ids, &groups, &rollups, &relevance, mode,
+            );
+            for (id, card) in rollups {
+                groups.insert(id, card.sources);
+            }
+
             let ranked_ids = order
                 .iter()
                 .map(|&i| std::mem::take(&mut pool.ids[i]))
@@ -728,6 +992,10 @@ impl QwenStore {
                 .map(|i| records[i].take().unwrap())
                 .collect();
             return Ok(SearchProfile {
+                evidence_mode: mode,
+                rollup_time,
+                distilled_through_revision: side.through_revision,
+                summary_sources: groups.into_iter().collect(),
                 records,
                 variants,
                 bm25_keywords: plan.keywords,
@@ -979,6 +1247,38 @@ fn positive_setting(name: &str, default: usize) -> Result<usize> {
     }
 }
 
+/// Admit complete provenance groups so a rewrite competes against scored
+/// originals. Reserve at least a third of the batch for the original recall lanes.
+fn prioritize_expansion(
+    order: &mut Vec<usize>,
+    ids: &[String],
+    priority: &[String],
+    groups: &HashMap<String, Vec<String>>,
+    budget: usize,
+) {
+    if priority.is_empty() {
+        return;
+    }
+    let capacity = budget - budget.div_ceil(3);
+    let mut selected = BTreeSet::<usize>::new();
+    let mut promoted = Vec::new();
+    for id in priority {
+        let group = std::iter::once(id).chain(groups.get(id).into_iter().flatten());
+        let additions: Vec<_> = group
+            .filter_map(|id| ids.binary_search(id).ok())
+            .filter(|i| !selected.contains(i))
+            .collect();
+        if promoted.len() + additions.len() <= capacity {
+            selected.extend(&additions);
+            promoted.extend(additions);
+        }
+    }
+    let remaining = order.iter().copied().filter(|i| !selected.contains(i));
+    promoted.extend(remaining.clone().filter(|&i| !groups.contains_key(&ids[i])));
+    promoted.extend(remaining.filter(|&i| groups.contains_key(&ids[i])));
+    *order = promoted;
+}
+
 fn effective_scores(direct: &[f32], aspects: &[Vec<f32>]) -> Vec<f32> {
     direct
         .iter()
@@ -1061,20 +1361,20 @@ fn aspect_candidates(
     selected.into_iter().collect()
 }
 
-fn bind_model(path: &Path, store: &Store, metal: bool) -> Result<()> {
-    const MPS_MARKER: &str = "QWEN3_EMBEDDING_06B_MPS_FP16_V2";
-    let (selected, other) = if metal {
-        (MPS_MARKER, MODEL_MARKER)
-    } else {
-        (MODEL_MARKER, MPS_MARKER)
-    };
+fn bind_model(path: &Path, store: &Store, selected: &str) -> Result<()> {
+    for marker in [MPS_MARKER, Q8_MARKER, MODEL_MARKER] {
+        if marker != selected && path.join(marker).try_exists()? {
+            return Err(inference_error(
+                "existing store uses a different encoder precision; open it with its original model or re-encode in a new store",
+            ));
+        }
+    }
     let marker = path.join(selected);
     if store
         .index
         .retrieval
         .dimension
         .is_some_and(|d| d != encoder::DIMENSION)
-        || path.join(other).try_exists()?
         || path.join("QWEN3_EMBEDDING_06B_INT8_V1").try_exists()?
         || path.join("QWEN3_EMBEDDING_06B_MPS_FP16_V1").try_exists()?
         || (store.revision() > 0 && !marker.is_file())
@@ -1102,6 +1402,23 @@ fn bind_model(path: &Path, store: &Store, metal: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::Memory;
+
+    #[test]
+    fn bounded_main_batch_scores_the_whole_admitted_source_group() {
+        let ids = ["a", "b", "c", "d", "e", "f", "s", "t"].map(str::to_owned);
+        let groups = HashMap::from([
+            ("s".into(), vec!["a".into(), "b".into()]),
+            ("t".into(), vec!["c".into(), "d".into()]),
+        ]);
+        let priority = ["s", "t", "a", "c", "b", "d"].map(str::to_owned);
+        let mut order = vec![5, 4, 2, 3, 0, 1, 6, 7];
+        prioritize_expansion(&mut order, &ids, &priority, &groups, 6);
+        assert_eq!(&order[..3], &[6, 0, 1]);
+        assert!(order[..6].contains(&5) && order[..6].contains(&4));
+        assert!(!order[..6].contains(&7));
+        order.sort_unstable();
+        assert_eq!(order, (0..8).collect::<Vec<_>>());
+    }
 
     #[test]
     fn inventory_extracts_supported_candidates_without_losing_slots_or_emptying_weak_pools() {
@@ -1141,6 +1458,12 @@ mod tests {
     fn router_and_fusion_keep_complex_queries_and_cross_channel_winners() {
         for text in [
             "When did I move?",
+            "When did I first visit?",
+            "Which cafe did I visit last Tuesday?",
+            "What brand of laptop did I buy?",
+            "Did I prefer the window seat?",
+            "Where have I lived since 2022?",
+            "What was my best time?",
             "我的钥匙在哪里？",
             "What color was my coat?",
         ] {
@@ -1150,7 +1473,9 @@ mod tests {
             "When did I move and where did I work?",
             "How many coats did I buy?",
             "Where should I go?",
-            "When did I first visit?",
+            "Which cafe is best for me?",
+            "Where have I worked since I moved?",
+            "Which city did I visit more often?",
             "我的钥匙和电脑在哪里？",
             "比较两个班次分别几点到？",
             "推荐我去哪？",
@@ -1178,8 +1503,9 @@ mod tests {
     fn different_encoder_cannot_claim_even_an_empty_marked_store() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), Options::default()).unwrap();
-        bind_model(dir.path(), &store, true).unwrap();
-        assert!(bind_model(dir.path(), &store, false).is_err());
+        bind_model(dir.path(), &store, MPS_MARKER).unwrap();
+        assert!(bind_model(dir.path(), &store, MODEL_MARKER).is_err());
+        assert!(bind_model(dir.path(), &store, Q8_MARKER).is_err());
         assert!(!dir.path().join(MODEL_MARKER).exists());
     }
 
@@ -1199,7 +1525,7 @@ mod tests {
                 &[Some(&[1.0; encoder::DIMENSION])],
             )
             .unwrap();
-        assert!(bind_model(dir.path(), &store, false).is_err());
+        assert!(bind_model(dir.path(), &store, MODEL_MARKER).is_err());
         assert!(!dir.path().join(MODEL_MARKER).exists());
     }
 }

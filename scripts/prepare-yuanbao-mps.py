@@ -14,6 +14,8 @@ from pathlib import Path
 # Unsupported model ops must fail visibly.
 os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "0"
 
+from qwen_weights import EMBEDDING
+
 import torch
 from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer, DynamicCache
 
@@ -81,12 +83,8 @@ def trace_embedding(exporter, source, preferred, destination):
     exporter.prepare_source(
         source,
         preferred,
-        "Qwen/Qwen3-Embedding-0.6B",
-        "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
-        {
-            "config.json": "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
-            "model.safetensors": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
-        },
+        *EMBEDDING[:2],
+        {name: EMBEDDING[2][name] for name in ("config.json", "model.safetensors")},
     )
     backbone = (
         AutoModel.from_pretrained(

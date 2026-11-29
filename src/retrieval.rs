@@ -378,6 +378,11 @@ impl RetrievalIndex {
     }
 
     #[cfg(feature = "qwen")]
+    pub(crate) fn contains_id(&self, id: &str) -> bool {
+        self.documents.contains_key(id)
+    }
+
+    #[cfg(feature = "qwen")]
     pub(crate) fn key_of(&self, id: &str) -> &str {
         &self.documents[id].key
     }
