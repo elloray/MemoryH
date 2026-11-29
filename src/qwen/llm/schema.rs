@@ -8,6 +8,13 @@ pub enum SchemaSpec {
         grammar: String,
         fields: &'static [&'static str],
     },
+    // Disjoint native branches can also use a compact grammar while hosted
+    // strict decoders receive an object-rooted schema.
+    GrammarAlternatives {
+        native: Value,
+        portable: Value,
+        grammar: &'static str,
+    },
     Alternatives {
         native: Value,
         portable: Value,
@@ -25,12 +32,14 @@ impl SchemaSpec {
         match self {
             Self::Schema(s)
             | Self::Compact { schema: s, .. }
-            | Self::Alternatives { native: s, .. } => s,
+            | Self::Alternatives { native: s, .. }
+            | Self::GrammarAlternatives { native: s, .. } => s,
         }
     }
     pub fn grammar(&self) -> Option<&str> {
         match self {
             Self::Compact { grammar, .. } => Some(grammar),
+            Self::GrammarAlternatives { grammar, .. } => Some(grammar),
             _ => None,
         }
     }
@@ -42,7 +51,9 @@ impl SchemaSpec {
     }
     pub fn portable(&self) -> Value {
         let source = match self {
-            Self::Alternatives { portable, .. } => portable,
+            Self::Alternatives { portable, .. } | Self::GrammarAlternatives { portable, .. } => {
+                portable
+            }
             _ => self.native(),
         };
         portable(source, self.fields())

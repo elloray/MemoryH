@@ -47,7 +47,7 @@ pub(in crate::qwen) struct Filter {
 }
 
 pub(super) fn filter_schema() -> Value {
-    json!({"type":"array","maxItems":4,"items":{"type":"object","additionalProperties":false,
+    json!({"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","additionalProperties":false,
         "required":["topics","states","subject","time_quote","from","until"],"properties":{
         "topics":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string"}},
         "states":{"type":"array","minItems":1,"maxItems":5,"items":{"enum":STATES}},
@@ -77,20 +77,148 @@ fn is_assistant(role: &str) -> bool {
     role.eq_ignore_ascii_case("assistant") || role == "助手"
 }
 
+fn has_word(text: &str, terms: &[&str]) -> bool {
+    text.split(|c: char| !c.is_alphabetic())
+        .any(|w| terms.iter().any(|term| w.eq_ignore_ascii_case(term)))
+}
+
+fn addressed(text: &str) -> bool {
+    text.contains(['你', '您'])
+        || text.contains("用户")
+        || has_word(text, &["you", "your", "yours", "user"])
+}
+
+// Category tags are English common nouns. Accept a regular plural even if
+// the planner ignored the singular instruction (camera/cameras, lens/lenses).
+fn same_category(a: &str, b: &str) -> bool {
+    let (plural, singular) = if a.len() > b.len() { (a, b) } else { (b, a) };
+    if plural.eq_ignore_ascii_case(singular) {
+        return true;
+    }
+    if singular.len() < 3 || !singular.is_ascii() || !plural.is_ascii() {
+        return false;
+    }
+    let (base, suffix) = plural.split_at(singular.len());
+    base.eq_ignore_ascii_case(singular)
+        && (suffix.eq_ignore_ascii_case("s")
+            || suffix.eq_ignore_ascii_case("es")
+                && ["s", "x", "z", "ch", "sh"]
+                    .iter()
+                    .any(|ending| singular.to_ascii_lowercase().ends_with(ending)))
+}
+
+// A category at the end of an English item name also grounds a narrower
+// phrase such as "rangefinder camera". "Camera bag" has a different head.
+fn named_category(name: &str, topic: &str, allow_model_suffix: bool) -> bool {
+    let mut terms = topic.split_whitespace().rev();
+    let Some(head) = terms.next() else {
+        return false;
+    };
+    let mut words = name.split_whitespace().rev().skip_while(|word| {
+        allow_model_suffix
+            && !same_category(word, head)
+            && (word.bytes().any(|b| b.is_ascii_digit())
+                || word.bytes().all(|b| b.is_ascii_uppercase()))
+    });
+    words.next().is_some_and(|word| same_category(word, head))
+        && terms.all(|t| words.next().is_some_and(|w| w.eq_ignore_ascii_case(t)))
+}
+
+// Attribution is state- and subject-dependent. An unaddressed sentence can
+// still describe a named person, and a modal can introduce an outstanding task.
+// Skip simple impersonal instructions and headings, leaving ambiguous prose
+// (including scripts without case) for the selector.
+fn assistant_candidate(text: &str) -> bool {
+    if addressed(text) {
+        return true;
+    }
+    let body = text
+        .split_once([':', '：'])
+        .filter(|(role, _)| is_assistant(role.trim()))
+        .map_or(text, |(_, body)| body.trim());
+    let mut words = body
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty());
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let generic_lead = [
+        "try", "consider", "use", "check", "avoid", "choose", "ensure", "look", "remember", "here",
+        "these", "this", "the", "it",
+    ];
+    let simple = !body.contains([',', ';', '(', '—'])
+        && !has_word(
+            body,
+            &[
+                "who", "whose", "that", "when", "while", "and", "but", "since", "after", "before",
+                "for", "with",
+            ],
+        );
+    !(simple
+        && generic_lead.iter().any(|w| first.eq_ignore_ascii_case(w))
+        && words.all(|w| w.bytes().all(|b| b.is_ascii_lowercase())))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::qwen) enum TopicSupport {
+    Tags,
+    // The reranker scores the whole original. For mixed inventories,
+    // ground the category in this particular item's name.
+    StrongMixed,
+    StrongSingle,
+}
+
 impl Atom {
     // An assistant listing a product supplies its name, but no link to the participant.
     // Require that link in the very same sentence, even when the model selected the row.
     fn attributed(&self, role: &str) -> bool {
+        // A request to describe or compare named products does not establish ownership.
+        // Apply this on reads too, since older snapshots can contain such model labels.
+        if self.subject.eq_ignore_ascii_case("user")
+            && matches!(self.state, State::Owned | State::Purchased)
+            && self.quote.trim_end().ends_with('?')
+            && has_word(
+                &self.quote,
+                &[
+                    "information",
+                    "compare",
+                    "comparison",
+                    "differences",
+                    "recommend",
+                ],
+            )
+            && !has_word(
+                &self.quote,
+                &[
+                    "i",
+                    "we",
+                    "my",
+                    "mine",
+                    "our",
+                    "ours",
+                    "your",
+                    "yours",
+                    "own",
+                    "owned",
+                    "bought",
+                    "purchased",
+                    "acquired",
+                    "ordered",
+                    "received",
+                    "got",
+                    "have",
+                ],
+            )
+        {
+            return false;
+        }
         if !is_assistant(role) || !self.subject.eq_ignore_ascii_case("user") {
             return true;
         }
-        let words = || self.quote.split(|c: char| !c.is_alphabetic());
-        let has_word =
-            |terms: &[&str]| words().any(|w| terms.iter().any(|v| w.eq_ignore_ascii_case(v)));
         let quote = self.quote.to_ascii_lowercase();
         // A compatible product on a list needs a quoted acquisition, not just its name.
         if self.state == State::Purchased
-            && !has_word(&["bought", "purchased", "acquired", "ordered"])
+            && !has_word(&self.quote, &["bought", "purchased", "acquired", "ordered"])
             && ![
                 "did buy",
                 "paid for",
@@ -109,14 +237,11 @@ impl Atom {
         {
             return false;
         }
-        let addressed = self.quote.contains(['你', '您'])
-            || self.quote.contains("用户")
-            || has_word(&["you", "your", "yours", "user"]);
-        addressed
+        addressed(&self.quote)
             && !(matches!(
                 self.state,
                 State::Owned | State::Purchased | State::Completed
-            ) && (has_word(&["if", "could", "should", "might"])
+            ) && (has_word(&self.quote, &["if", "could", "should", "might"])
                 || ["如果", "假如", "不妨", "可以考虑"]
                     .iter()
                     .any(|s| self.quote.contains(s))))
@@ -127,6 +252,7 @@ impl Atom {
         record: &Record,
         context: &QueryContext,
         filters: &[Filter],
+        support: TopicSupport,
     ) -> Option<InventoryFact> {
         if !self.attributed(speaker(&record.memory.body)) {
             return None;
@@ -146,8 +272,9 @@ impl Atom {
                     && (f.until.is_empty() || iso.as_ref().is_some_and(|d| d <= &f.until))
                     && f.topics.iter().any(|t| {
                         t == "*"
-                            || self.name.eq_ignore_ascii_case(t)
-                            || self.topics.iter().any(|a| a.eq_ignore_ascii_case(t))
+                            || named_category(&self.name, t, support == TopicSupport::StrongMixed)
+                            || self.topics.iter().any(|a| same_category(a, t))
+                            || (!t.trim().is_empty() && support == TopicSupport::StrongSingle)
                     })
             })
         {
@@ -208,9 +335,60 @@ impl Passage<'_> {
     }
 }
 
-const INSTRUCTION: &str = r#"List EVERYTHING each speaker actually owns, bought, did or has left to do. Read each numbered statement and copy each qualifying item name exactly from that statement. Include facts given as background to a question. Ignore recommendations and negated or hypothetical choices. A possession acquired from a shop counts as purchased. Identify the person as "user" for the user, otherwise copy the named person's name. Provide one or two common English category nouns in topics. For events copy an occurrence date phrase if given. The subject of an event is the person who did it. Copy the event as a short verb phrase. Example input: 0 user: I picked up a red oak desk at the flea market. 1 user: My colleague Asha won the relay on Tuesday. Example output: {"atoms":[{"source":0,"subject":"user","state":"purchased","name":"red oak desk","topics":["desk","furniture"],"day":""},{"source":1,"subject":"Asha","state":"completed","name":"won the relay","topics":["race","sport"],"day":"Tuesday"}]}"#;
+const INSTRUCTION: &str = r#"Extract inventory facts. Each numbered sentence is independent, possibly from another conversation. Return {"atoms":[]} if there are no facts. Include actual possessions and purchases, completed events, and specific pending or planned tasks. Ignore suggestions, instructions, hypothetical or negated choices, and generic descriptions. Require a literal item name or short event phrase and evidence linking it to its subject in the same source. A user's question may state a qualifying fact as background. Use "user" for the user and copy a named person's name for another actor. Use one or two English category nouns. For events copy the occurrence date phrase if present, otherwise use an empty string. Write each supported item once, in source order, as [source,subject,state,name,topics,day].
+Input: 0 user: I picked up a red oak desk at the flea market. 1 assistant: Consider a standing desk. 2 user: My colleague Asha won the relay on Tuesday.
+Output: {"atoms":[[0,"user","purchased","red oak desk",["desk","furniture"],""],[2,"Asha","completed","won the relay",["race","sport"],"Tuesday"]]}"#;
 
-fn batches<'a, 'p>(mut passages: &'a [Passage<'p>]) -> impl Iterator<Item = &'a [Passage<'p>]> {
+const ROWS_PER_SOURCE: usize = 3;
+
+// Each source gets a bounded run in a mixed batch. A source that fills its
+// run is revisited on its own, without spending the other sources' budget.
+fn atom_grammar(sources: usize, single_row: bool) -> String {
+    use std::fmt::Write;
+    let mut rules = if sources == 1 {
+        let tail = if single_row { "" } else { r#" ("," atom)*"# };
+        format!(
+            r#"root ::= "{{\"atoms\":[" (atom{tail})? "]}}"
+atom ::= "[0" fields
+"#
+        )
+    } else {
+        let mut rules = String::from(
+            r#"root ::= "{\"atoms\":[" rows0? "]}"
+"#,
+        );
+        for i in 0..sources {
+            writeln!(rules, r#"atom{i} ::= "[{i}" fields"#).unwrap();
+            write!(
+                rules,
+                r#"rows{i} ::= atom{i} ("," atom{i}){{0,{}}}"#,
+                ROWS_PER_SOURCE - 1
+            )
+            .unwrap();
+            let next = i + 1;
+            if next < sources {
+                write!(rules, r#" ("," rows{next})? | rows{next}"#).unwrap();
+            }
+            rules.push('\n');
+        }
+        rules
+    };
+    let states = STATES
+        .iter()
+        .map(|v| format!("{:?}", format!("{v:?}")))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    writeln!(rules, r#"fields ::= "," string "," ({states}) "," string ",[" string ("," string){{0,3}} "]," day "]"
+char ::= [^"\\\x00-\x1F] | "\\" ["\\/bfnrt]
+string ::= "\"" char{{1,128}} "\""
+day ::= "\"" char{{0,40}} "\"""#).unwrap();
+    rules
+}
+
+fn batches<'a, 'p>(
+    mut passages: &'a [Passage<'p>],
+    max_rows: usize,
+) -> impl Iterator<Item = &'a [Passage<'p>]> {
     std::iter::from_fn(move || {
         if passages.is_empty() {
             return None;
@@ -218,7 +396,7 @@ fn batches<'a, 'p>(mut passages: &'a [Passage<'p>]) -> impl Iterator<Item = &'a 
         let mut bytes = 0;
         let n = passages
             .iter()
-            .take(36)
+            .take(max_rows)
             .take_while(|p| {
                 bytes += p.text.len() + p.speaker.len() + 20;
                 bytes <= 3200
@@ -241,14 +419,12 @@ impl Splitter {
         let mut assistant = Vec::new();
         for &r in records {
             let speaker = speaker(&r.memory.body);
-            let out = if is_assistant(speaker) {
-                &mut assistant
-            } else {
-                &mut personal
-            };
+            let reply = is_assistant(speaker);
+            let out = if reply { &mut assistant } else { &mut personal };
             out.extend(
                 chunks(&r.memory.body)
                     .flat_map(evidence_sentences)
+                    .filter(|text| !reply || assistant_candidate(text))
                     .map(|text| Passage {
                         id: &r.memory.id,
                         speaker,
@@ -258,7 +434,7 @@ impl Splitter {
         }
         // Long assistant replies contain lists of recommendations and historical examples.
         // Select explicit personal evidence by sentence ID before naming any of those items.
-        for batch in batches(&assistant) {
+        for batch in batches(&assistant, 36) {
             let rows: Vec<_> = batch
                 .iter()
                 .enumerate()
@@ -274,7 +450,7 @@ impl Splitter {
             personal.extend(selected.into_iter().filter_map(|i| batch.get(i).copied()));
         }
         let mut result = WindowAtoms::new();
-        for batch in batches(&personal) {
+        for batch in batches(&personal, 12) {
             self.atom_batch(batch, stop, &mut result)?;
         }
         Ok(result)
@@ -297,34 +473,30 @@ impl Splitter {
             writeln!(input, "{i} {}: {body}", p.speaker).unwrap();
         }
         let schema = json!({"type":"object","required":["atoms"],"additionalProperties":false,"properties":{
-            "atoms":{"type":"array","items":{"type":"object","additionalProperties":false,
-                "required":["source","subject","state","name","topics","day"],"properties":{
-                "source":{"type":"integer","minimum":0,"maximum":batch.len()-1},"subject":{"type":"string"},
-                "state":{"enum":STATES},"name":{"type":"string"},"topics":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string"}},"day":{"type":"string"}}}}}});
-        let literals = |v: Vec<String>| {
-            v.iter()
-                .map(|s| format!("{s:?}"))
-                .collect::<Vec<_>>()
-                .join(" | ")
-        };
-        let ids = literals((0..batch.len()).map(|n| n.to_string()).collect());
-        let states = literals(STATES.iter().map(|s| format!("{s:?}")).collect());
+            "atoms":{"type":"array","items":{"type":"array","minItems":6,"maxItems":6,"items":[
+                {"type":"integer","minimum":0,"maximum":batch.len()-1},{"type":"string"},
+                {"enum":STATES},{"type":"string"},{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string"}},{"type":"string"}]}}}});
+        if let [p] = batch {
+            let known: Vec<_> = result
+                .get(p.id)
+                .into_iter()
+                .flatten()
+                .filter(|a| a.quote == p.text)
+                .map(|a| (&a.subject, a.state, &a.name, &a.day))
+                .collect();
+            if !known.is_empty() {
+                input.push_str(&format!(
+                    "Already recorded: {}. Return only additional facts.\n",
+                    json!(known)
+                ));
+            }
+        }
         let request = |single: bool| {
             let mut schema = schema.clone();
-            let tail = if single {
+            if single {
                 schema["properties"]["atoms"]["maxItems"] = json!(1);
-                ""
-            } else {
-                r#" ("," atom)*"#
-            };
-            let grammar = format!(
-                r#"root ::= "{{\"atoms\":[" (atom{tail})? "]}}"
-atom ::= "{{\"source\":" ({ids}) ",\"subject\":" string ",\"state\":" ({states}) ",\"name\":" string ",\"topics\":[" string ("," string){{0,3}} "],\"day\":" day "}}"
-char ::= [^"\\\x00-\x1F] | "\\" ["\\/bfnrt]
-string ::= "\"" char{{1,128}} "\""
-day ::= "\"" char{{0,40}} "\""
-"#
-            );
+            }
+            let grammar = atom_grammar(batch.len(), single);
             self.router.background(stop, || {
                 let cap = Duration::from_secs(45);
                 self.complete(
@@ -334,7 +506,7 @@ day ::= "\"" char{{0,40}} "\""
                     SchemaSpec::Compact {
                         schema,
                         grammar,
-                        fields: &[],
+                        fields: &["source", "subject", "state", "name", "topics", "day"],
                     },
                     768,
                     Some((Instant::now() + cap, cap)),
@@ -353,28 +525,32 @@ day ::= "\"" char{{0,40}} "\""
             outcome => outcome,
         };
         let value = response?.ok_or_else(|| split_error("distiller stopped"))?;
+        let mut emitted = vec![0; batch.len()];
         for row in value["atoms"]
             .as_array()
             .ok_or_else(|| split_error("missing inventory atoms"))?
         {
+            // Serde also accepts a sequence in declaration order. Older
+            // callbacks can continue returning the equivalent named object.
             #[derive(Deserialize)]
             struct Entry {
                 source: usize,
-                name: String,
-                state: State,
                 subject: String,
+                state: State,
+                name: String,
                 topics: Vec<String>,
                 day: String,
             }
             let Entry {
                 source,
-                name,
-                state,
                 subject,
+                state,
+                name,
                 topics,
                 day,
             } = serde_json::from_value(row.clone()).map_err(split_error)?;
             let Some(p) = batch.get(source) else { continue };
+            emitted[source] += 1;
             if name.trim().is_empty()
                 || name.len() > 512
                 || !p.text.contains(&name)
@@ -403,6 +579,13 @@ day ::= "\"" char{{0,40}} "\""
                 }
             }
         }
+        if batch.len() > 1 {
+            for (p, count) in batch.iter().zip(emitted) {
+                if count == ROWS_PER_SOURCE {
+                    self.atom_batch(std::slice::from_ref(p), stop, result)?;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -423,6 +606,88 @@ mod tests {
             "Mia"
         );
         assert_eq!(p.subject("user".into(), State::Owned, "desk"), "Caroline");
+    }
+
+    #[test]
+    fn plural_categories_still_match_on_weak_or_unscored_originals() {
+        assert!(same_category("cameras", "camera"));
+        assert!(named_category(
+            "Canon rangefinder camera",
+            "rangefinder cameras",
+            false
+        ));
+        assert!(!named_category("camera bag", "camera", false));
+        assert!(!named_category("camera bag", "camera", true));
+        assert!(named_category("Canon camera M6", "camera", true));
+        assert!(named_category("Canon DSLR", "DSLR", true));
+        assert!(same_category("Lens", "LENSES"));
+        assert!(!same_category("camera", "camera bag"));
+        assert!(!same_category("lens", "license"));
+        assert!(!same_category("相机", "相机包"));
+    }
+
+    #[test]
+    fn asking_about_a_named_product_does_not_attribute_it_to_the_user() {
+        let mut atom = Atom {
+            name: "Canon 7".into(),
+            quote: "Can you provide more information about the Canon 7 and Canon 7s?".into(),
+            subject: "user".into(),
+            state: State::Purchased,
+            topics: vec!["camera".into()],
+            day: String::new(),
+        };
+        assert!(!atom.attributed("user"));
+        atom.quote = "Can you provide more information about the Canon 7 I bought?".into();
+        assert!(atom.attributed("user"));
+    }
+
+    #[test]
+    fn strong_topic_support_preserves_subject_state_and_date_constraints() {
+        let record = Record {
+            memory: crate::Memory {
+                id: "r".into(),
+                key: "D1:2".into(),
+                source: "2025-03-10".into(),
+                body: "user: I bought a Leica M6 yesterday.".into(),
+            },
+            revision: 1,
+            supersedes: None,
+        };
+        let atom = Atom {
+            name: "Leica M6".into(),
+            quote: record.memory.body.clone(),
+            subject: "user".into(),
+            state: State::Purchased,
+            topics: vec!["photography".into()],
+            day: "yesterday".into(),
+        };
+        let f = Filter {
+            topics: vec!["camera".into()],
+            states: vec![State::Owned],
+            subject: "user".into(),
+            time_quote: String::new(),
+            from: "2025-03-09".into(),
+            until: "2025-03-09".into(),
+        };
+        let mut filters = [f];
+        let mut context = QueryContext::default();
+        let matches = |ctx: &QueryContext, filters: &[Filter], mode| {
+            atom.fact(&record, ctx, filters, mode).is_some()
+        };
+        assert!(!matches(&context, &filters, TopicSupport::Tags));
+        assert!(!matches(&context, &filters, TopicSupport::StrongMixed));
+        assert!(matches(&context, &filters, TopicSupport::StrongSingle));
+        context.question_date = crate::qwen::session_date("2025-03-08");
+        assert!(!matches(&context, &filters, TopicSupport::StrongSingle));
+        context.question_date = None;
+        filters[0].subject = "Asha".into();
+        assert!(!matches(&context, &filters, TopicSupport::StrongSingle));
+        filters[0].subject = "*".into();
+        filters[0].from = "2025-03-10".into();
+        assert!(!matches(&context, &filters, TopicSupport::StrongSingle));
+        filters[0].from.clear();
+        filters[0].states = vec![State::Planned];
+        assert!(!matches(&context, &filters, TopicSupport::StrongSingle));
     }
 
     #[test]

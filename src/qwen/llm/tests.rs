@@ -220,6 +220,63 @@ fn strict_distill_objects_and_json_object_followups_reach_the_grounding_core() {
 }
 
 #[test]
+fn hosted_plans_omit_ordinary_filters_and_named_atom_rows_decode_as_tuples() {
+    let (url, calls) = endpoint(vec![
+        answer(
+            r#"{"plan":{"intent":"lookup","subquestions":[],"keywords":["desk","wood"],"bridge_needed":false}}"#,
+        ),
+        answer(
+            r#"{"atoms":[{"source":0,"subject":"user","state":"owned","name":"oak desk","topics":["furniture"],"day":""}]}"#,
+        ),
+    ]);
+    let cfg = ProviderConfig::new(url, "fixture", Dialect::CloudOpenAiCompat).unwrap();
+    let splitter = Splitter::with_router(ModelRouter::new(HttpAdapter::new(cfg).unwrap()));
+    assert!(
+        splitter
+            .plan("What wood is my desk?", None)
+            .unwrap()
+            .inventory
+            .is_empty()
+    );
+    let record = Record {
+        revision: 1,
+        supersedes: None,
+        memory: Memory {
+            id: "r".into(),
+            key: "D0:0".into(),
+            source: String::new(),
+            body: "user: I own an oak desk.".into(),
+        },
+    };
+    let atoms = splitter
+        .distill_atoms(&[&record], &AtomicBool::default())
+        .unwrap();
+    assert_eq!(atoms["r"].len(), 1);
+    let calls = calls.join().unwrap();
+    let branches = &calls[0].payload["response_format"]["json_schema"]["schema"]["properties"]["plan"]
+        ["anyOf"];
+    assert!(branches[0]["properties"].get("inventory_filters").is_none());
+    assert!(
+        branches[1]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("inventory_filters"))
+    );
+    assert!(
+        !calls[0].payload["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("For sufficient evidence")
+    );
+    let row = &calls[1].payload["response_format"]["json_schema"]["schema"]["properties"]["atoms"]
+        ["items"];
+    assert_eq!(
+        row["required"],
+        json!(["source", "subject", "state", "name", "topics", "day"])
+    );
+}
+
+#[test]
 fn retry_transient_errors_within_the_original_deadline() {
     let (url, calls) = endpoint(vec![
         (429, "Retry-After: 0\r\n", String::new()),

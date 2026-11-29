@@ -311,12 +311,17 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
             Ok(pairs
                 .iter()
                 .map(|&(q, d)| {
+                    if q == "needle shop" && d.contains("needle shop") {
+                        return 8.;
+                    }
                     let hit = if q.contains("Known clue: Zhou") {
                         d.contains("cousin")
                     } else if q.contains("Known clue: Ming") {
                         d.contains("Suzhou")
                     } else {
-                        q == "all positive" || q.contains("gift") && d.contains("gift")
+                        q == "all positive"
+                            || q == "sparse" && d.contains("sparse")
+                            || q.contains("gift") && d.contains("gift")
                     };
                     if hit { 2. } else { -2. }
                 })
@@ -332,8 +337,13 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
         ResourceKind::RemoteApi,
         move |req: StructuredRequest<'_>| {
             if req.role == LlmRole::Plan {
+                let keywords = if req.input == "needle shop" {
+                    ["needle", "shop"]
+                } else {
+                    ["gift", "shop"]
+                };
                 return Ok(
-                    json!({"intent":"lookup","keywords":["gift","shop"],"subquestions":[],"bridge_needed":req.input.contains("gift")}),
+                    json!({"intent":"lookup","keywords":keywords,"subquestions":[],"bridge_needed":req.input.contains("gift")}),
                 );
             }
             assert_eq!(req.role, LlmRole::FollowUp);
@@ -378,7 +388,20 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
     )
     .unwrap();
     remote
-        .apply(&(0..80).map(|i| make(i, "row")).collect::<Vec<_>>())
+        .apply(
+            &(0..80)
+                .map(|i| {
+                    make(
+                        i,
+                        match i {
+                            0 => "sparse needle shop",
+                            1..=3 => "sparse",
+                            _ => "row",
+                        },
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
         .unwrap();
     assert_eq!(
         remote
@@ -395,10 +418,24 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
         .with_max_hops(1)
         .unwrap();
     let local = QwenStore::open(&path, Options::default(), local).unwrap();
-    for (q, pairs, calls) in [("all positive", 24, 1), ("no positives", 64, 2)] {
+    for (q, pairs, calls) in [
+        ("all positive", 24, 1),
+        ("sparse", 24, 1),
+        ("needle shop", 24, 1),
+        ("no positives", 64, 2),
+    ] {
         let p = local.retrieve_profiled(q, 20).unwrap();
-        assert_eq!((p.direct_pairs, p.first_pass_rerank_calls), (pairs, calls));
+        assert_eq!(
+            (p.direct_pairs, p.first_pass_rerank_calls),
+            (pairs, calls),
+            "{q}"
+        );
+        assert_eq!(p.records.len(), 20);
     }
+    let probe = local.retrieve_profiled("needle shop", 3).unwrap();
+    assert_eq!(probe.direct_pairs, 16);
+    assert_eq!(probe.lookup_pairs_skipped, 48);
+    assert_eq!(probe.records[0].memory.id, "r000");
     let chain = dir.path().join("chain");
     let store = QwenStore::open(&chain, Options::default(), models.clone()).unwrap();
     store

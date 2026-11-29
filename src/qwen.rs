@@ -861,12 +861,11 @@ impl QwenStore {
             candidate_count
         };
         const PROBE: usize = 16;
-        let adaptive = self.models.yuanbao
+        let single_lookup = self.models.yuanbao
             && plan.intent == QueryIntent::Lookup
             && !plan.bridge_needed
-            && rerank_queries == 1
-            && k <= PROBE
-            && candidate_count.min(limit) > PROBE;
+            && rerank_queries == 1;
+        let adaptive = single_lookup && k <= PROBE && candidate_count.min(limit) > PROBE;
         let gate_start = Instant::now();
         let mut coarse = if candidate_count > limit || adaptive {
             gated_order(&pool.ids, &pool.lanes, self.models.yuanbao)
@@ -935,17 +934,30 @@ impl QwenStore {
             if wave.is_empty() {
                 continue;
             }
-            if stage == 2
-                && enough_positive_originals(
+            if stage == 2 && k <= admitted.len() {
+                let saturated = enough_positive_originals(
                     &direct,
                     &scopes,
                     &aspect_scores,
                     &pool.ids,
                     &expansion.summaries,
                     k,
-                )
-            {
-                break;
+                );
+                if saturated
+                    || (plan.intent == QueryIntent::Inventory
+                        && scopes.is_empty()
+                        && plan.inventory.len() == 1
+                        && scored_inventory_hit(
+                            admitted,
+                            &direct,
+                            &records,
+                            &side,
+                            context,
+                            &plan.inventory,
+                        ))
+                {
+                    break;
+                }
             }
             let mut pairs: Vec<_> = wave.iter().map(|&i| (questions[0].as_str(), i)).collect();
             if stage == 0 {
@@ -968,30 +980,28 @@ impl QwenStore {
             for (&i, score) in wave.iter().zip(scores) {
                 direct[i] = score;
             }
-            if stage == 0
-                && !tail.is_empty()
-                && (extra.is_empty()
-                    || enough_positive_originals(
-                        &direct,
-                        &scopes,
-                        &aspect_scores,
-                        &pool.ids,
-                        &expansion.summaries,
-                        k,
-                    ))
-                && wave
+            let more = (stage == 0 && !tail.is_empty()) || (stage < 2 && !extra.is_empty());
+            if single_lookup
+                && more
+                && admitted
                     .iter()
-                    .filter(|&&i| !expansion.summaries.contains_key(&pool.ids[i]))
+                    .filter(|&&i| {
+                        direct[i].is_finite() && !expansion.summaries.contains_key(&pool.ids[i])
+                    })
                     .take(k)
                     .count()
                     == k
-                && wave.iter().any(|&i| {
+                && admitted.iter().any(|&i| {
                     direct[i] >= 4.5f32.max(self.models.confidence)
                         && !expansion.summaries.contains_key(&pool.ids[i])
                         && lookup_covered(question, &plan.keywords, &records[i].memory.body)
                 })
             {
-                lookup_pairs_skipped = tail.iter().filter(|&&i| !direct[i].is_finite()).count();
+                lookup_pairs_skipped = tail
+                    .iter()
+                    .chain(extra)
+                    .filter(|&&i| !direct[i].is_finite())
+                    .count();
                 break;
             }
         }
@@ -1037,7 +1047,11 @@ impl QwenStore {
                 &records,
                 &mut order,
                 window,
-                Some((&side, &plan.inventory)),
+                Some(CachedInventory {
+                    side: &side,
+                    filters: &plan.inventory,
+                    yuanbao_scores: yuanbao.then_some(&direct),
+                }),
             )
         } else {
             InventorySelection::default()
@@ -1378,6 +1392,12 @@ struct InventorySelection {
     fallback: Option<String>,
 }
 
+struct CachedInventory<'a> {
+    side: &'a distilled::Snapshot,
+    filters: &'a [splitter::atoms::Filter],
+    yuanbao_scores: Option<&'a [f32]>,
+}
+
 fn select_inventory(
     splitter: &splitter::Splitter,
     asked: &str,
@@ -1385,7 +1405,7 @@ fn select_inventory(
     records: &[Record],
     order: &mut Vec<usize>,
     window: InventoryWindow,
-    cache: Option<(&distilled::Snapshot, &[splitter::atoms::Filter])>,
+    cache: Option<CachedInventory<'_>>,
 ) -> InventorySelection {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut result = InventorySelection::default();
@@ -1395,24 +1415,40 @@ fn select_inventory(
     };
     let mut pending = Vec::new();
     let (cached, tail): (Vec<_>, Vec<_>) = window.indices.iter().copied().partition(|&i| {
-        cache.is_some_and(|(side, _)| {
+        cache.as_ref().is_some_and(|cache| {
+            let side = cache.side;
             records[i].revision <= side.through_revision
                 || side.atoms.contains_key(&records[i].memory.id)
         })
     });
     result.cached_records = cached.len();
     result.online_records = tail.len();
-    if let Some((side, filters)) = cache {
+    if let Some(CachedInventory {
+        side,
+        filters,
+        yuanbao_scores,
+    }) = cache
+    {
         if !cached.is_empty() && filters.is_empty() {
             result.fallback =
                 Some("Planner supplied no inventory filters for indexed originals".into());
         }
         for i in cached {
             if let Some(atoms) = side.atoms.get(&records[i].memory.id) {
+                use splitter::atoms::TopicSupport;
+                let support = if yuanbao_scores.is_some_and(|scores| scores[i] >= 2.) {
+                    if atoms.len() == 1 && filters.len() == 1 {
+                        TopicSupport::StrongSingle
+                    } else {
+                        TopicSupport::StrongMixed
+                    }
+                } else {
+                    TopicSupport::Tags
+                };
                 pending.extend(
                     atoms
                         .iter()
-                        .filter_map(|a| a.fact(&records[i], context, filters))
+                        .filter_map(|a| a.fact(&records[i], context, filters, support))
                         .map(|f| (i, f)),
                 );
             }
@@ -1588,6 +1624,38 @@ impl MainBudget {
     }
 }
 
+// One verified match can exhaust a single inventory filter. Only use this
+// shortcut on a scored original when the admitted scores also extend below zero.
+fn scored_inventory_hit(
+    admitted: &[usize],
+    direct: &[f32],
+    records: &[Record],
+    side: &distilled::Snapshot,
+    context: &QueryContext,
+    filters: &[splitter::atoms::Filter],
+) -> bool {
+    admitted
+        .iter()
+        .any(|&i| direct[i] < 0. && !records[i].memory.key.starts_with("__derived__/"))
+        && admitted
+            .iter()
+            .copied()
+            .filter(|&i| direct[i] > 0.)
+            .any(|i| {
+                side.atoms.get(&records[i].memory.id).is_some_and(|rows| {
+                    rows.iter().any(|a| {
+                        a.fact(
+                            &records[i],
+                            context,
+                            filters,
+                            splitter::atoms::TopicSupport::Tags,
+                        )
+                        .is_some()
+                    })
+                })
+            })
+}
+
 fn enough_positive_originals(
     direct: &[f32],
     scopes: &[Vec<usize>],
@@ -1596,23 +1664,28 @@ fn enough_positive_originals(
     summaries: &HashMap<String, Record>,
     k: usize,
 ) -> bool {
-    let positive = direct
+    let original_hit = |i: usize, score: f32| score > 0. && !summaries.contains_key(&ids[i]);
+    let mut hits: std::collections::HashSet<_> = direct
         .iter()
         .enumerate()
-        .filter_map(|(i, &s)| (s > 0.).then_some(i))
-        .chain(
-            scopes
-                .iter()
-                .flatten()
-                .zip(aspect_scores)
-                .filter_map(|(&i, &s)| (s > 0.).then_some(i)),
-        );
-    let mut distinct = std::collections::HashSet::new();
-    positive
-        .filter(|&i| !summaries.contains_key(&ids[i]) && distinct.insert(i))
-        .take(k)
-        .count()
-        == k
+        .filter_map(|(i, &score)| original_hit(i, score).then_some(i))
+        .collect();
+    let mut remaining = aspect_scores;
+    for scope in scopes {
+        let (scores, rest) = remaining.split_at(scope.len());
+        remaining = rest;
+        let mut covered = false;
+        for (&i, &score) in scope.iter().zip(scores) {
+            if original_hit(i, score) {
+                hits.insert(i);
+                covered = true;
+            }
+        }
+        if !covered {
+            return false;
+        }
+    }
+    hits.len() >= k.min(4)
 }
 
 fn positive_setting(name: &str, default: usize) -> Result<usize> {
@@ -1885,6 +1958,32 @@ mod tests {
         assert!(!order[..6].contains(&7));
         order.sort_unstable();
         assert_eq!(order, (0..8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn saturation_counts_distinct_originals_and_requires_each_aspect() {
+        let ids = ["a", "b", "c", "d", "summary"].map(str::to_owned);
+        let summary = Record {
+            revision: 1,
+            supersedes: None,
+            memory: Memory {
+                id: ids[4].clone(),
+                key: "__derived__/summary/1".into(),
+                source: String::new(),
+                body: String::new(),
+            },
+        };
+        let summaries = HashMap::from([(ids[4].clone(), summary)]);
+        let enough = |scores: &[f32], aspects: &[Vec<usize>], flat: &[f32], k| {
+            enough_positive_originals(scores, aspects, flat, &ids, &summaries, k)
+        };
+        let scores = [3., 2., 1., -1., 9.];
+        assert!(!enough(&scores, &[], &[], 20));
+        assert!(enough(&scores, &[], &[], 3));
+        let aspects = [vec![0, 4], vec![3]];
+        assert!(!enough(&scores, &aspects, &[0., 9., 2.], 20));
+        assert!(!enough(&scores, &aspects, &[1., 9., 0.], 20));
+        assert!(enough(&scores, &aspects, &[1., 9., 2.], 20));
     }
 
     #[test]

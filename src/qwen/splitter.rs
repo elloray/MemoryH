@@ -28,8 +28,24 @@ const INSTRUCTION: &str = concat!(
     "并列问题也拆开。",
     "单个事实，或只有一种收录条件的清点题，subquestions 必须是空数组。清点题若明确并列两种动作或状态，分别检索各自的证据。不要生成背景知识、同义追问或后续任务。",
     "subquestions 为零或二至四条，不补充事实。keywords 写二至四个同语言的核心实体、简称或同义词。英文名词用单数，补充说话者可能使用的另一种动作或身份表达，不写 count 等问题类型，不猜答案。",
-    "inventory_filters 用于清点。每组写 topics（对象的英文单数类别和同义词，如 camera、furniture；任何类别才用 *），states（拥有 owned、购买 purchased、已做 completed、未办 pending、打算 planned），subject（本人 user、指定人名或不限 *）。time_quote 逐字抄录问题正文中的时间范围，from/until 为其 ISO 起止日。问题正文没有时间限制时这三项全填空串，提问日期仅供换算。不同收录条件分别一组。其他意图返回空数组。",
+    "仅 inventory 输出 inventory_filters，每种收录条件一组。topics 用英文单数类别及同义词，states 选拥有 owned、购买 purchased、完成 completed、待办 pending、计划 planned，subject 填 user、人名或不限 *。time_quote 照抄题中时间范围，from/until 填 ISO 起止日，无限制三项留空。提问日期仅供换算。",
+    "仅在明确征求建议时选 recommendation。问本人已有物品的名称或型号、列举一段时间内完成的事，都选 inventory；单问某事发生的日期选 lookup。只从问题正文抄 time_quote，不能抄 Question date；没有限定时填写空串。",
+    r#"例：问某事发生时我多大，subquestions 分别查我的出生日期（或已知年龄及其日期）和该事件的日期。清点日期例：before April 2024 对应 time_quote="before April 2024", from="", until="2024-03-31"。"#,
 );
+const PLAN_GRAMMAR: &str = r#"root ::= "{\"bridge_needed\":" boolean ",\"intent\":" (ordinary | inventory) "}"
+ordinary ::= ("\"lookup\"" | "\"recommendation\"") common
+inventory ::= "\"inventory\"" common ",\"inventory_filters\":[" filter ("," filter){0,3} "]"
+common ::= ",\"keywords\":[" string "," string ("," string){0,2} "],\"subquestions\":[" (string ("," string){1,3})? "]"
+filter ::= "{\"subject\":" string ",\"states\":[" state ("," state){0,4} "],\"topics\":[" string ("," string){0,3} "],\"time_quote\":" (unbounded | bounded) "}"
+unbounded ::= "\"\",\"from\":\"\",\"until\":\"\""
+bounded ::= "\"" char+ "\"" ",\"from\":" date ",\"until\":" date
+state ::= "\"owned\"" | "\"purchased\"" | "\"completed\"" | "\"pending\"" | "\"planned\""
+boolean ::= "true" | "false"
+string ::= "\"" char* "\""
+char ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4})
+date ::= "\"\"" | "\"" [0-9]{4} "-" [0-9]{2} "-" [0-9]{2} "\""
+"#;
+
 macro_rules! inventory_protocol {
     () => { r#"Answer the inventory question by extracting concrete names that literally appear in the supplied sentences. Sources start at zero. Output {"facts":[[source,["name","another name"],"confirmed","event_day"]]} in compact JSON. Example: "I bought an oak dining table and a reading chair yesterday." for purchased furniture yields {"facts":[[0,["oak dining table","reading chair"],"confirmed",""]]}. A specific identified model answers a 'what' question. For errands still to do, include items that remain outstanding and exclude items already collected. For a single-day activity copy its occurrence day verbatim; for possessions always use "". Use "excluded" for a named item that fails the question's inclusion conditions. If no sentence matches, return {"facts":[]}. Never invent names or dates."# };
 }
@@ -133,12 +149,28 @@ impl Splitter {
         }
     }
     pub(super) fn plan(&self, query: &str, date: Option<Date>) -> Result<Plan> {
-        let schema = json!({"type":"object","properties":{
-            "bridge_needed":{"type":"boolean"},"inventory_filters":atoms::filter_schema(),
-            "intent":{"type":"string","enum":["lookup","recommendation","inventory"]},
+        let ordinary = json!({"type":"object","properties":{
+            "bridge_needed":{"type":"boolean"},"intent":{"enum":["lookup","recommendation"]},
             "subquestions":{"type":"array","items":{"type":"string"},"maxItems":4},
             "keywords":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4}
-        },"required":["intent","subquestions","keywords","bridge_needed","inventory_filters"],"additionalProperties":false});
+        },"required":["intent","subquestions","keywords","bridge_needed"],"additionalProperties":false});
+        let mut inventory = ordinary.clone();
+        inventory["properties"]["intent"] = json!({"const":"inventory"});
+        inventory["properties"]["inventory_filters"] = atoms::filter_schema();
+        inventory["required"] = json!([
+            "intent",
+            "subquestions",
+            "keywords",
+            "bridge_needed",
+            "inventory_filters"
+        ]);
+        // Hosted strict decoders require an object root. Keep the disjoint
+        // branches inside that object while retaining the native flat protocol.
+        let schema = SchemaSpec::GrammarAlternatives {
+            grammar: PLAN_GRAMMAR,
+            native: json!({"oneOf":[ordinary,inventory]}),
+            portable: json!({"type":"object","properties":{"plan":{"anyOf":[ordinary,inventory]}}}),
+        };
         let dated;
         let input = if let Some(day) = date {
             dated = format!("Question date: {day}\n{query}");
@@ -147,7 +179,7 @@ impl Splitter {
             query
         };
         let output = self.complete(LlmRole::Plan, INSTRUCTION, input, schema, 512, None)?;
-        parse(query, &output)
+        parse(query, output.get("plan").unwrap_or(&output))
     }
 
     pub(super) fn follow_up(
@@ -677,7 +709,11 @@ fn parse(query: &str, decoded: &Value) -> Result<Plan> {
         }
     }
     Ok(Plan {
-        inventory: atoms::filters(query, &decoded["inventory_filters"]),
+        inventory: if intent == QueryIntent::Inventory {
+            atoms::filters(query, &decoded["inventory_filters"])
+        } else {
+            Vec::new()
+        },
         bridge_needed: decoded["bridge_needed"].as_bool().unwrap_or(false),
         intent,
         variants,
@@ -694,16 +730,25 @@ mod tests {
         let output = json!({"intent":"lookup","subquestions":[],"keywords":["coat","notebook"]});
         let query = "Answer separately. What color was my coat? Where is my notebook?";
         assert_eq!(
-            parse(query, &output).unwrap().variants,
+            parse(query, output.get("plan").unwrap_or(&output))
+                .unwrap()
+                .variants,
             [query, "What color was my coat?", "Where is my notebook?"]
         );
         let query = "外套是什么颜色？笔记本在哪里？";
         assert_eq!(
-            parse(query, &output).unwrap().variants,
+            parse(query, output.get("plan").unwrap_or(&output))
+                .unwrap()
+                .variants,
             [query, "外套是什么颜色？", "笔记本在哪里？"]
         );
         let query = "What color was my coat?";
-        assert_eq!(parse(query, &output).unwrap().variants, [query]);
+        assert_eq!(
+            parse(query, output.get("plan").unwrap_or(&output))
+                .unwrap()
+                .variants,
+            [query]
+        );
     }
 
     #[test]
