@@ -34,6 +34,17 @@ struct Pipe {
     child: Child,
 }
 
+pub(super) fn budgets() -> Result<(usize, usize)> {
+    let cuda = cfg!(target_os = "linux");
+    let rows = super::positive_setting("MEMORYH_GGML_MAX_ROWS", if cuda { 128 } else { 32 })?;
+    let tokens =
+        super::positive_setting("MEMORYH_GGML_TOKEN_BUDGET", if cuda { 8192 } else { 2048 })?;
+    if rows > 256 || !(2048..=65536).contains(&tokens) {
+        return Err(inference_error("invalid GGML device budget"));
+    }
+    Ok((rows, tokens))
+}
+
 impl Mps {
     pub(super) fn open(dir: &Path) -> Result<Self> {
         Self::open_model(dir, false)
@@ -64,7 +75,9 @@ impl Mps {
     }
 
     pub(super) fn default_batch_size(&self) -> usize {
-        if self.worker.as_ref().unwrap().legacy_prefix.is_some() {
+        if self.ragged && cfg!(target_os = "linux") {
+            128
+        } else if self.worker.as_ref().unwrap().legacy_prefix.is_some() {
             8
         } else {
             16
@@ -95,7 +108,7 @@ impl Mps {
 
 impl Worker {
     fn open(dir: &Path, embedding: bool) -> Result<Self> {
-        let library = dir.join("libmemoryh-ggml-ffi.dylib");
+        let library = dir.join(libloading::library_filename("memoryh-ggml-ffi"));
         if library.try_exists()? {
             let model = dir.join(if embedding {
                 "qwen-embedding.gguf"
@@ -179,6 +192,15 @@ impl Worker {
         Ok(worker)
     }
 
+    pub(super) fn score_groups(
+        &mut self,
+        groups: &[(&[u32], Vec<&[u32]>)],
+    ) -> Result<Option<Vec<f32>>> {
+        match &mut self.backend {
+            Backend::Native(native) => native.score_groups(groups),
+            Backend::Pipe(_) => Ok(None),
+        }
+    }
     pub(super) fn prefix(&mut self, ids: &[u32]) -> Result<()> {
         let pipe = match &mut self.backend {
             Backend::Native(n) => return n.prefix(ids),

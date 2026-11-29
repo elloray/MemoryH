@@ -21,8 +21,14 @@
 #include <vector>
 
 namespace {
-constexpr int max_rows = 32;
-constexpr int token_budget = 2048;
+int setting(const char *name, int fallback, int minimum, int maximum) {
+    auto value = std::getenv(name);
+    if (!value) return fallback;
+    size_t end = 0;
+    int n = std::stoi(value, &end);
+    if (value[end] || n < minimum || n > maximum) throw std::runtime_error(std::string("invalid ") + name);
+    return n;
+}
 
 void require(bool ok, const char *message) {
     if (!ok) throw std::runtime_error(message);
@@ -39,6 +45,7 @@ class Inference {
     Context ctx{nullptr, llama_free};
     Batch batch{nullptr, llama_batch_ext_free};
     bool embedding;
+    int max_rows, token_budget;
     int prefix = 0;
     int shared_rows = 1;
     std::vector<llama_token> cached;
@@ -97,6 +104,7 @@ class Inference {
     }
 
 public:
+    bool is_embedding() const {return embedding;}
     bool q8() const { return quantized; }
 
     void set_prefix(const llama_token *tokens, size_t width) {
@@ -167,9 +175,13 @@ public:
             llama_backend_init();
             ggml_backend_load_all();
         });
-        auto metal = ggml_backend_reg_by_name("MTL");
-        require(metal && ggml_backend_reg_dev_count(metal), "ggml-metal device unavailable");
-        ggml_backend_dev_t devices[] = {ggml_backend_reg_dev_get(metal, 0), nullptr};
+        auto backend = ggml_backend_reg_by_name("CUDA");
+        bool cuda = backend && ggml_backend_reg_dev_count(backend);
+        if (!cuda) backend = ggml_backend_reg_by_name("MTL");
+        require(backend && ggml_backend_reg_dev_count(backend), "no CUDA or Metal device available");
+        max_rows = setting("MEMORYH_GGML_MAX_ROWS", cuda ? 128 : 32, 1, 256);
+        token_budget = setting("MEMORYH_GGML_TOKEN_BUDGET", cuda ? 8192 : 2048, 2048, 65536);
+        ggml_backend_dev_t devices[] = {ggml_backend_reg_dev_get(backend, 0), nullptr};
         auto mp = llama_model_default_params();
         mp.devices = devices;
         mp.n_gpu_layers = 100;
@@ -177,37 +189,30 @@ public:
         require(model && llama_model_n_embd(model.get()) == 1024, "expected Qwen3-0.6B GGUF");
         auto cp = llama_context_default_params();
         cp.n_ctx = token_budget + (embedding ? 0 : 512);
-        cp.n_batch = cp.n_ubatch = token_budget;
-        if (embedding) {
-            if (const char *value = std::getenv("MEMORYH_EMBED_UBATCH")) {
-                std::string setting(value);
-                size_t end = 0;
-                int n = std::stoi(setting, &end);
-                require(end == setting.size() && n >= 32 && n <= token_budget, "invalid MEMORYH_EMBED_UBATCH");
-                cp.n_ubatch = n;
-            }
-        }
+        cp.n_batch = token_budget;
+        cp.n_ubatch = setting("MEMORYH_GGML_UBATCH", cuda ? 2048 : 512, 32, token_budget);
+        if (embedding) cp.n_ubatch = setting("MEMORYH_EMBED_UBATCH", cp.n_ubatch, 32, token_budget);
         cp.n_seq_max = max_rows;
         cp.kv_unified = true;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         cp.embeddings = true;
         cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
         ctx.reset(llama_init_from_model(model.get(), cp));
-        require(bool(ctx), "could not create Metal context");
+        require(bool(ctx), "could not create GPU context");
         batch.reset(llama_batch_ext_init(ctx.get()));
         require(bool(batch), "could not create batch");
         read_head(path);
     }
 
     void evaluate(const llama_token *const *rows, const uint32_t *lengths, uint32_t count) {
-        require(count && count <= max_rows, "invalid row count");
+        require(rows && lengths && count, "invalid rows");
         size_t first = 0;
         unsigned used = 0;
         for (uint32_t r = 0; r < count; ++r) {
             auto n = lengths[r];
-            require(rows[r] && n && n <= (embedding ? token_budget : 512u - prefix) &&
+            require(rows[r] && n && n <= (embedding ? 2048u : 512u - prefix) &&
                     (embedding || prefix), "invalid row length or prefix");
-            if (used + n > token_budget) {
+            if (used + n > token_budget || r - first >= static_cast<size_t>(max_rows)) {
                 score(rows, lengths, first, r);
                 first = r;
                 used = 0;
@@ -264,14 +269,16 @@ public:
 namespace {
 template<class F> int checked(char *error, size_t size, F fn) noexcept {
     try { fn(); return 0; }
-    catch (const std::exception &e) { std::snprintf(error, size, "%s", e.what()); }
-    catch (...) { std::snprintf(error, size, "unknown ggml failure"); }
+    catch (const std::exception &e) { if (error && size) std::snprintf(error, size, "%s", e.what()); }
+    catch (...) { if (error && size) std::snprintf(error, size, "unknown ggml failure"); }
     return -1;
 }
 }
 extern "C" {
 int memoryh_ggml_open_v1(const char *path, bool embed, void **handle, bool *q8, char *error, size_t size) noexcept {
     return checked(error, size, [&] {
+        require(path && handle && q8, "invalid model handle");
+        *handle = nullptr;
         auto model = std::make_unique<Inference>(path, embed);
         *q8 = model->q8();
         *handle = model.release();
@@ -289,6 +296,46 @@ int memoryh_ggml_batch_v1(void *handle, const llama_token *const *rows, const ui
     });
 }
 void memoryh_ggml_close_v1(void *handle) noexcept { delete static_cast<Inference*>(handle); }
+// Borrowed token buffers remain owned by the caller for the duration of the call.
+struct memoryh_group {
+    const llama_token *prefix;
+    size_t prefix_len;
+    const llama_token *const *rows;
+    const uint32_t *lengths;
+    uint32_t count;
+};
+int memoryh_ggml_open(const char *path, bool embed, void **handle, bool *q8, char *error, size_t size) noexcept {
+    return memoryh_ggml_open_v1(path, embed, handle, q8, error, size);
+}
+int memoryh_ggml_embed(void *handle, const llama_token *const *rows, const uint32_t *lengths, uint32_t count,
+                      float *out, size_t capacity, char *error, size_t size) noexcept {
+    return checked(error, size, [&] {
+        auto *model = static_cast<Inference*>(handle);
+        require(model && model->is_embedding() && out && capacity == size_t(count) * 1024, "invalid embed call");
+        model->evaluate(rows, lengths, count);
+        model->drain(out, capacity);
+    });
+}
+int memoryh_ggml_score_grouped(void *handle, const memoryh_group *groups, size_t n,
+                               float *out, size_t capacity, char *error, size_t size) noexcept {
+    return checked(error, size, [&] {
+        auto *model = static_cast<Inference*>(handle);
+        require(model && !model->is_embedding() && out && groups, "invalid grouped score call");
+        for (size_t i = 0; i < n; ++i) {
+            const auto &g = groups[i];
+            size_t values = size_t(g.count) * 2;
+            require(g.prefix && values <= capacity, "invalid grouped score buffers");
+            model->set_prefix(g.prefix, g.prefix_len);
+            model->evaluate(g.rows, g.lengths, g.count);
+            model->drain(out, values);
+            out += values;
+            capacity -= values;
+        }
+        require(!capacity, "incorrect grouped output size");
+    });
+}
+void memoryh_ggml_close(void *handle) noexcept { memoryh_ggml_close_v1(handle); }
+
 }
 
 int main(int argc, char **argv) {

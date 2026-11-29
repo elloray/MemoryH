@@ -296,7 +296,7 @@ impl Qwen3Embedding {
             indices.sort_by_key(|&i| enc[i].len());
         }
         let mut batches = if ragged {
-            ragged_batches(&mut indices, |i| enc[i].len())
+            ragged_batches(&mut indices, |i| enc[i].len(), super::mps::budgets()?)
         } else if grouped {
             metal_batches(&indices, |i| enc[i].len())
         } else {
@@ -355,15 +355,19 @@ impl Qwen3Embedding {
 }
 
 // The native worker accepts at most 2,048 actual tokens and 32 sequences per decode.
-fn ragged_batches(order: &mut [usize], length: impl Fn(usize) -> usize) -> Vec<&[usize]> {
+fn ragged_batches(
+    order: &mut [usize],
+    length: impl Fn(usize) -> usize,
+    (rows, budget): (usize, usize),
+) -> Vec<&[usize]> {
     order.sort_by_key(|&i| length(i));
     let mut packed = Vec::with_capacity(order.len());
     let mut ends = Vec::new();
     let (mut lo, mut hi) = (0, order.len());
     while lo < hi {
         let start = packed.len();
-        let mut room = CONTEXT;
-        while lo < hi && packed.len() - start < METAL_MAX_ROWS {
+        let mut room = budget;
+        while lo < hi && packed.len() - start < rows {
             // Lead with long rows. Fill the remainder with short rows that fit
             // instead of wasting the end of a decode on a frame boundary.
             let id = if length(order[hi - 1]) <= room {
@@ -714,7 +718,7 @@ dd if=/dev/zero bs=1 count=4088 2>/dev/null
     fn ragged_batches_fill_token_or_row_limit_and_preserve_row_ids() {
         let lengths = [1000, 1048, 2048, 3, 1000, 1000, 46, 8];
         let mut ids: Vec<_> = (0..lengths.len()).collect();
-        let frames = ragged_batches(&mut ids, |i| lengths[i]);
+        let frames = ragged_batches(&mut ids, |i| lengths[i], (32, 2048));
         assert_eq!(frames.len(), 4);
         assert_eq!(frames[0], [2]);
         let mut seen: Vec<_> = frames
@@ -730,7 +734,7 @@ dd if=/dev/zero bs=1 count=4088 2>/dev/null
         );
         let mut short: Vec<_> = (0..67).collect();
         assert_eq!(
-            ragged_batches(&mut short, |_| 1)
+            ragged_batches(&mut short, |_| 1, (32, 2048))
                 .iter()
                 .map(|b| b.len())
                 .collect::<Vec<_>>(),

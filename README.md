@@ -212,7 +212,9 @@ export MEMORYH_YUANBAO_MPS_DIR="$PWD/target/qwen-ggml-q8"
 
 写入时，长助手回复的稠密表示保留首 256 和尾 128 个 token，长用户发言保留首 512 和尾 256 个 token，并附上日期与会话锚点。WAL、关键词检索和返回原话继续使用全文。
 
-编码器以长序列起批，用短序列填满余量，每批最多 32 行和 2,048 个实际 token。物理微批默认 2,048，可用 `MEMORYH_EMBED_UBATCH` 设置 32–2,048。GGML 从各行末位隐状态算出归一化向量，Yuanbao 只计算 no、yes 两行的输出投影。Rust 优先通过进程内 C ABI 传入 token 切片，旧包仍支持管道。固定提示词的公共 KV 前缀可跨问题复用。
+编码器以长序列起批，用短序列填满余量。Apple Silicon 上的默认预算为 32 行、2,048 token、物理微批 512。Linux CUDA 的默认预算为 128 行、8,192 token、物理微批 2,048。`MEMORYH_GGML_MAX_ROWS`、`MEMORYH_GGML_TOKEN_BUDGET`、`MEMORYH_GGML_UBATCH` 分别覆盖这三项，`MEMORYH_EMBED_UBATCH` 单独覆盖编码器微批。GGML 从各行末位隐状态取得向量，Yuanbao 只计算 no、yes 两行的输出投影。
+
+同一条准备命令在 Apple Silicon 构建 Metal 动态库，在带 CUDA 工具链的 Linux 构建 CUDA 动态库。已有两份 GGUF 权重时可执行 `uv run --script scripts/prepare-qwen-ggml.py <模型目录> --native-only`。配置两个原生模型目录后，Rust 优先加载进程内动态库，通过 C ABI 直接传入 token 切片，多前缀打一批返回。旧版动态库和管道 worker 仍可打开。生产存储节点也可以只安装两个 tokenizer，通过上面的 HTTP 配置连接编码、重排与四角色 LLM 服务。
 
 每个打开的库缓存最多 2,048 份原文 BPE。键包含不可变版本 ID、实际使用的日期和可见邻轮版本。只在未命中或需要生成追问摘录时拼装原文。动态卡的 token 在本次打分内复用。分词、长度分桶和跨问题共享的文档后缀均在获得模型实例前准备。整题与子问合批后按各自前缀分组解码，`SearchProfile.first_pass_rerank_calls` 统计首跳逻辑提交次数。
 
@@ -229,7 +231,7 @@ export MEMORYH_YUANBAO_MPS_DIR="$PWD/target/yuanbao-mps-sdpa"
 
 EMB2 编码 worker 在握手前对所有预算内的模型输入形状各跑一次前向并同步。宽度在 32–2,048 之间取固定档，行数取 1、2、4、8、16、32，每批至多 4,096 个补齐后的 token。分批器按整窗的补齐成本选择相邻长度的组合。所有批次的有效输出先写入 GPU 窗口，至多 512 条一次性读回，再散回原输入顺序。准备脚本将新资产安装为 `qwen-embedding-mps-v2{,.pt}`，仅含旧资产的目录继续使用 EMB1。
 
-`QwenStore::ingest` 每 128 条为一个编码窗口，与上一窗追加 WAL 重叠。分词和实体锚点在提交锁外并行计算，按原顺序生成会话上下文。导入末尾同步并合并后台通知。分段轮转、并发写入或要求最新状态的同步读取可提前同步已追加的前缀。超长对话的稠密编码输入保留首尾 token，助手取 256 + 128，用户取 512 + 256。原文及关键词索引保留全文。GGML 的 embedding 物理微批默认 2048，可用 `MEMORYH_EMBED_UBATCH` 设置 32–2048。调用失败时可能已有前缀落盘。要求整批原子性时使用 `QwenStore::apply`。EverOS 的新运行每次最多传入 1,024 条，自动选择上述标准目录中准备完整的 Metal 模型。显式目录优先，将 `MEMORYH_ENCODER_MPS_DIR` 设为空字符串可为新评测选择 CPU 编码器。冻结运行按原清单使用批次大小与后端。
+`QwenStore::ingest` 每 128 条为一个编码窗口，与上一窗追加 WAL 重叠。分词和实体锚点在提交锁外并行计算，按原顺序生成会话上下文。导入末尾同步并合并后台通知。分段轮转、并发写入或要求最新状态的同步读取可提前同步已追加的前缀。超长对话的稠密编码输入保留首尾 token，助手取 256 + 128，用户取 512 + 256。原文及关键词索引保留全文。GGML 的 embedding 物理微批在 Metal 上默认 512，在 CUDA 上默认 2,048，可用 `MEMORYH_EMBED_UBATCH` 覆盖。调用失败时可能已有前缀落盘。要求整批原子性时使用 `QwenStore::apply`。EverOS 的新运行每次最多传入 1,024 条，自动选择上述标准目录中准备完整的 Metal 模型。显式目录优先，将 `MEMORYH_ENCODER_MPS_DIR` 设为空字符串可为新评测选择 CPU 编码器。冻结运行按原清单使用批次大小与后端。
 
 `MEMORYH_DIRECT_THRESHOLD` 默认 2.0，单位是 Yuanbao 的 yes 与 no logit 差。`SearchProfile` 的 `direct_pairs` 和 `scored_pairs` 分别记录实际整题打分对数和总打分对数。
 

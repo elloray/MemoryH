@@ -2,7 +2,7 @@
 # requires-python = ">=3.11,<3.13"
 # dependencies = ["torch==2.8.0", "transformers==4.53.3", "sentencepiece==0.2.1", "protobuf<5", "numpy<2.4"]
 # ///
-"""Convert the pinned HF weights and build a relocatable ggml-metal worker on Apple Silicon."""
+"""Convert the pinned HF weights and build a relocatable Metal or CUDA worker and in-process library."""
 
 import argparse
 import platform
@@ -27,8 +27,12 @@ def extract(archive, dest):
 
 
 def prepare(args):
-    if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
-        raise SystemExit("The native worker requires Apple Silicon and the Xcode command line tools")
+    if (platform.system(), platform.machine()) == ("Darwin", "arm64"):
+        flags, extension = ["-DGGML_METAL=ON", "-DGGML_METAL_EMBED_LIBRARY=ON"], "dylib"
+    elif platform.system() == "Linux":
+        flags, extension = ["-DGGML_CUDA=ON"], "so"
+    else:
+        raise SystemExit("The native worker requires Apple Silicon or Linux with the CUDA toolkit")
     default = "qwen-ggml-q8" if args.precision == "q8_0" else "qwen-ggml"
     out = (args.output or ROOT / "target" / default).resolve()
     if args.native_only and not all((out / name).is_file() for name in ("qwen-embedding.gguf", "yuanbao.gguf")):
@@ -53,12 +57,12 @@ def prepare(args):
         cmake = ["uv", "run", "--no-project", "--with", "cmake==4.4.5", "--with", "ninja", "cmake"]
         build = stage / "build"
         subprocess.run([*cmake, "-S", llama, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-                        "-DBUILD_SHARED_LIBS=OFF", "-DGGML_METAL_EMBED_LIBRARY=ON",
+                        "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON", *flags,
                         *["-DLLAMA_BUILD_" + option + "=OFF" for option in
                           ("COMMON", "TOOLS", "TESTS", "EXAMPLES", "SERVER", "APP")]], check=True)
         subprocess.run([*cmake, "--build", build, "--target", "memoryh-ggml", "memoryh-ggml-ffi", "--parallel", "6"], check=True)
         worker = build / "bin/memoryh-ggml"
-        ffi = next(build.rglob("libmemoryh-ggml-ffi.dylib"))
+        ffi = next(build.rglob(f"libmemoryh-ggml-ffi.{extension}"))
         if args.native_only:
             worker.replace(out / worker.name)
             ffi.replace(out / ffi.name)

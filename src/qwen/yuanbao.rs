@@ -380,14 +380,20 @@ impl Yuanbao {
             Some(path) => Backend::Mps(mps::Mps::open(path)?),
             None => Backend::Cpu(cpu_session(&dir.join("yuanbao.onnx"), runtime, threads)?),
         };
+        let max_rows = match &backend {
+            Backend::Mps(m) if m.ragged => super::mps::budgets()?.0,
+            _ => 32,
+        };
         let batch_size = match std::env::var_os("MEMORYH_YUANBAO_BATCH_SIZE") {
             Some(n) => n
                 .to_str()
                 .and_then(|s| s.parse::<usize>().ok())
-                .filter(|n| (1..=32).contains(n))
-                .ok_or_else(|| inference_error("MEMORYH_YUANBAO_BATCH_SIZE must be 1..=32"))?,
+                .filter(|n| (1..=max_rows).contains(n))
+                .ok_or_else(|| {
+                    inference_error("MEMORYH_YUANBAO_BATCH_SIZE exceeds the device row budget")
+                })?,
             None => match &backend {
-                Backend::Mps(worker) => worker.default_batch_size(),
+                Backend::Mps(worker) => worker.default_batch_size().min(max_rows),
                 Backend::Cpu(_) => 8,
             },
         };
@@ -438,6 +444,21 @@ impl Yuanbao {
             && !groups.is_empty()
         {
             mps.run(|worker| {
+                let frames: Vec<_> = groups
+                    .iter()
+                    .flat_map(|(prefix, indices)| {
+                        indices
+                            .chunks(self.batch_size)
+                            .map(|b| (prefix.get_ids(), batch_tails(b)))
+                    })
+                    .collect();
+                if let Some(logits) = worker.score_groups(&frames)? {
+                    let order: Vec<_> = groups
+                        .iter()
+                        .flat_map(|(_, ids)| ids.iter().copied())
+                        .collect();
+                    return scatter(&mut scores, &order, &logits);
+                }
                 let mut order = Vec::with_capacity(tails.len());
                 for (prefix, indices) in &groups {
                     worker.prefix(prefix.get_ids())?;
