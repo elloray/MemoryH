@@ -3,6 +3,10 @@ __pycache__/
 .venv/
 .env
 .env.*
+.secrets*
+*.key
+*.pem
+*api-key*
 .DS_Store
 /target/
 /memoryh-data/

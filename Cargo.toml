@@ -3,6 +3,9 @@ name = "memoryh"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/elloray/MemoryH"
 description = "An embedded store and retrieval engine for versioned memories"
 
 [lib]
