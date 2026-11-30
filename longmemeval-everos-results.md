@@ -105,6 +105,26 @@ MemoryH 在全部 **500 道题**上端到端答对 **468/500（93.6%）**，六�
 
 ---
 
+## 原始评测数据归档（已脱敏）
+
+本轮 500 道题的完整原始检查点已脱敏打包在仓库根目录 **[`longmemeval-everos-raw.tar.gz`](longmemeval-everos-raw.tar.gz)**（3.87 MiB，SHA-256：`bbcb190148be3296644cb4d78b4bf8df93d0d6df197e54e34d229bd2d7790a7e`）：
+
+- `retrieval/000.json` – `499.json`：逐题 Top 20 命中记录、`DeliveryBlock` 逐字上下文块、建库/检索墙钟耗时与完整 `SearchProfile` 分阶段指标
+- `answers/000.json` – `499.json`：逐题最终回答、证据与提示词 SHA-256、以及 API 返回的精确 token 用量
+- `judgments/000.json` – `499.json`：逐题题型、`CORRECT`/`WRONG` 裁判结论与 token 用量
+- `score.json`、`retrieval-config.json`、`qa-config.json`、`parallel-start.json`、`report.md`：汇总分数与冻结运行配置（本机挂载路径已替换为 `<REPO_ROOT>`，归档头已抹除系统 UID/用户名与扩展属性）
+
+解压并离线复算成绩报告：
+
+```sh
+mkdir -p target/lme-s-everos-audit
+tar -xzf longmemeval-everos-raw.tar.gz --strip-components=1 -C target/lme-s-everos-audit
+touch target/lme-s-everos-audit/qa.lock
+MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-audit" python3 scripts/longmemeval-everos-report.py
+```
+
+---
+
 ## 复现命令
 
 ```sh
