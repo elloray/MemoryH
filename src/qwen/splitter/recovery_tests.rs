@@ -15,8 +15,19 @@ fn select_inventory(
     k: usize,
     options: InventoryOptions,
 ) -> InventorySelection {
-    let window = options.select(order, k, |_| true);
-    crate::qwen::select_inventory(splitter, asked, context, records, order, window, None)
+    let window = options.select(order, records, k, |_| true);
+    crate::qwen::select_inventory(
+        splitter,
+        InventoryQuery {
+            question: asked,
+            filters: &[],
+        },
+        context,
+        records,
+        order,
+        window,
+        None,
+    )
 }
 
 // Exercise the production chat request and JSON decoding on a loopback socket.
@@ -545,7 +556,10 @@ fn local_model_extracts_grounded_inventory_evidence_with_new_limits() {
     let text = "I bought an oak dining table and a reading chair yesterday.";
     let result = splitter
         .extract_chunk(
-            query,
+            InventoryQuery {
+                question: query,
+                filters: &[],
+            },
             text,
             "",
             None,
@@ -563,7 +577,10 @@ fn local_model_extracts_grounded_inventory_evidence_with_new_limits() {
 
     let pending = splitter
         .extract_chunk(
-            "Which clothes do I still need to collect?",
+            InventoryQuery {
+                question: "Which clothes do I still need to collect?",
+                filters: &[],
+            },
             "I still need to collect my linen shirt. I already collected my jeans yesterday.",
             "",
             None,
@@ -890,7 +907,10 @@ fn misattributed_inventory_mentions_are_rechecked_against_individual_originals()
             });
             let groups = splitter
                 .extract_group(
-                    "What furniture did I buy?",
+                    InventoryQuery {
+                        question: "What furniture did I buy?",
+                        filters: &[],
+                    },
                     &chunks,
                     Instant::now() + Duration::from_secs(30),
                     true,
@@ -1046,13 +1066,12 @@ fn caught_up_inventory_checks_quotes_and_extracts_only_the_new_revision() {
                 ]}));
             }
             calls.fetch_add(1, Ordering::Relaxed);
-            assert_eq!(r["messages"][0]["content"], FACT_INSTRUCTION);
+            assert_eq!(r["messages"][0]["content"], FILTERED_FACT_INSTRUCTION);
             let p = input(r);
             assert_eq!(p["passages"].as_array().unwrap().len(), 1);
             assert_eq!(p["passages"][0]["text"], "I own a Leica camera.");
-            let grammar = r["grammar"].as_str().unwrap();
-            assert!(grammar.contains(r#"status ::= "\"confirmed\"" | "\"excluded\"""#));
-            answer(json!({"facts":[[0,["Leica camera"],"confirmed",""],[0,["own"],"excluded",""]]}))
+            assert_eq!(p["filters"][0]["states"], json!(["owned"]));
+            answer(json!({"facts":[[0,["Leica camera"],"owned","",0]]}))
         },
         |splitter| {
             let mut side = Snapshot::default();
@@ -1070,17 +1089,19 @@ fn caught_up_inventory_checks_quotes_and_extracts_only_the_new_revision() {
                     window: 40,
                     budget: Duration::from_secs(2),
                 }
-                .select(&order, 5, |_| true);
+                .select(&order, &records[..len], 5, |_| true);
                 let result = crate::qwen::select_inventory(
                     &splitter,
-                    "Which cameras do I own?",
+                    InventoryQuery {
+                        question: "Which cameras do I own?",
+                        filters: &selector,
+                    },
                     &QueryContext::default(),
                     &records[..len],
                     &mut order,
                     window,
                     Some(crate::qwen::CachedInventory {
                         side: &side,
-                        filters: &selector,
                         yuanbao_scores: Some(&[2., -2., -2.]),
                     }),
                 );
@@ -1101,6 +1122,94 @@ fn caught_up_inventory_checks_quotes_and_extracts_only_the_new_revision() {
             }
         },
     );
+}
+
+#[test]
+fn online_inventory_checks_state_and_grounded_day_against_the_same_filter() {
+    let filters = atoms::filters(
+        "March purchases or April repairs",
+        &json!([
+            {"subject":"user","topics":["furniture"],"states":["purchased"],"time_quote":"March",
+             "from":"2024-03-01","until":"2024-03-31"},
+            {"subject":"user","topics":["furniture"],"states":["completed"],"time_quote":"April",
+             "from":"2024-04-01","until":"2024-04-30"}
+        ]),
+    );
+    let rows = [
+        "I own a couch.",
+        "I bought a desk on 2024-03-01.",
+        "I bought a bed on 2024-04-01.",
+        "I fixed a lamp on 2024-04-30.",
+        "I bought a chair.",
+    ];
+    with_model(
+        |request| {
+            let payload = input(request);
+            assert_eq!(payload["filters"].as_array().unwrap().len(), 2);
+            answer(
+                json!({"facts":[[0,["couch"],"owned","",0],[1,["desk"],"purchased","2024-03-01",0],
+            [2,["bed"],"purchased","2024-04-01",0],[2,["bed"],"purchased","2024-04-01",1],
+            [3,["lamp"],"completed","2024-04-30",1],[4,["chair"],"purchased","",0]]}),
+            )
+        },
+        |splitter| {
+            let chunks = rows.map(|text| InventoryChunk {
+                text,
+                session: "s".into(),
+                day: None,
+            });
+            let result = splitter
+                .extract_group(
+                    InventoryQuery {
+                        question: "March purchases or April repairs",
+                        filters: &filters,
+                    },
+                    &chunks,
+                    Instant::now() + Duration::from_secs(3),
+                    false,
+                )
+                .unwrap();
+            let names: Vec<_> = result
+                .iter()
+                .flat_map(|chunk| &chunk.facts)
+                .map(|f| f.label.as_str())
+                .collect();
+            assert_eq!(names, ["desk", "lamp", "chair"]);
+            assert!(result[1].facts[0].event_day.is_none());
+            assert_eq!(result[3].facts[0].event_day, session_date("2024-04-30"));
+        },
+    );
+}
+
+#[test]
+fn weak_user_representatives_enter_before_repeat_turns_and_assistants() {
+    let records: Vec<_> = (0..24)
+        .map(|i| {
+            let (key, role) = match i {
+                0 => ("A:20".into(), "user"),
+                1 => ("B:0".into(), "assistant"),
+                2 => ("B:2".into(), "user"),
+                3 => ("B:4".into(), "user"),
+                6 => ("A:0".into(), "user"),
+                4..=18 => (format!("A:{i}"), "user"),
+                19 => ("C:1".into(), "assistant"),
+                20 => ("C:2".into(), "user"),
+                _ => (format!("other-{i}"), "user"),
+            };
+            record(&key, format!("{role}: row"))
+        })
+        .collect();
+    let window = InventoryOptions {
+        window: 22,
+        budget: Duration::from_secs(2),
+    }
+    .select(&(0..records.len()).collect::<Vec<_>>(), &records, 20, |i| {
+        i < 19 && i != 2 && i != 6
+    });
+    assert_eq!(&window.indices[..3], &[0, 2, 20]);
+    assert_eq!(&window.indices[3..7], &[21, 6, 3, 4]);
+    assert_eq!(window.indices.last(), Some(&1));
+    assert!(!window.indices.contains(&22));
 }
 
 #[test]

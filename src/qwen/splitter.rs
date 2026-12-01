@@ -58,6 +58,7 @@ const SHORT_FACT_INSTRUCTION: &str = concat!(
     inventory_protocol!(),
     " Keep each independent source's mention on its own row."
 );
+const FILTERED_FACT_INSTRUCTION: &str = r#"Extract facts answering the inventory question. Match the subject, topic and state of one numbered filter, including a fact mentioned in passing in a user's question. Use the actual state in the sentence. Owning an item alone does not establish a purchase or repair. Ignore suggestions and hypothetical events. Copy the literal item or event name and any stated occurrence day. Use "" for an unknown day. Exclude known dates outside the matching filter. Return one row per source, state and filter: [source,["literal name"],"state","event_day",filter_index], with zero-based indices. Example: for a purchase filter at index 0 and source 2 "I bought an oak table yesterday", return {"facts":[[2,["oak table"],"purchased","yesterday",0]]}. Return {"facts":[]} when no source qualifies."#;
 const MATCH_INSTRUCTION: &str = "Cluster the confirmed inventory items within each date/domain bucket. Rows contain [ID,name,quote,session,event day]. Return one group ID per row in input order. Use the earliest ID of the very same instance within its bucket, otherwise its own ID. Distinct possessions, recurring events and items enumerated together stay separate.";
 
 pub(super) struct InventoryFact {
@@ -100,6 +101,71 @@ pub(super) struct InventoryChunk<'a> {
     pub text: &'a str,
     pub session: String,
     pub day: Option<Date>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct InventoryQuery<'a> {
+    pub question: &'a str,
+    pub filters: &'a [atoms::Filter],
+}
+
+impl InventoryQuery<'_> {
+    fn schema(self, sources: usize) -> SchemaSpec {
+        let filtered = !self.filters.is_empty();
+        let indices = (0..sources)
+            .map(|i| format!("\"{i}\""))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let statuses = if filtered {
+            atoms::STATES
+        } else {
+            &["confirmed", "excluded"]
+        };
+        let status_rule = statuses
+            .iter()
+            .map(|s| format!(r#""\"{s}\"""#))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let (filter_field, filter_rules) = if filtered {
+            let alternatives = (0..self.filters.len())
+                .map(|i| format!(r#""{i}""#))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            (r#" "," filter"#, format!("filter ::= {alternatives}\n"))
+        } else {
+            ("", String::new())
+        };
+        let grammar = format!(
+            r#"root ::= "{{\"facts\":[" (fact ("," fact)*)? "]}}"
+fact ::= "[" source ",[" name ("," name)* "]," status "," day{filter_field} "]"
+status ::= {status_rule}
+{filter_rules}source ::= {indices}
+name ::= "\"" char+ "\""
+day ::= "\"" char{{0,32}} "\""
+char ::= [^"\\\x00-\x1F] | "\\" ["\\/bfnrt]
+"#
+        );
+        let mut columns = vec![
+            json!({"type":"integer","minimum":0,"maximum":sources-1}),
+            json!({"type":"array","items":{"type":"string"}}),
+            json!({"type":"string","enum":statuses}),
+            json!({"type":"string"}),
+        ];
+        let fields: &'static [&str] = if filtered {
+            columns.push(json!({"type":"integer","minimum":0,"maximum":self.filters.len()-1}));
+            &["source", "items", "state", "event_day", "filter_index"]
+        } else {
+            &["source", "items", "status", "event_day"]
+        };
+        let schema = json!({"type":"object","properties":{"facts":{"type":"array","items":{
+            "type":"array","minItems":columns.len(),"maxItems":columns.len(),"items":columns}}},
+            "required":["facts"],"additionalProperties":false});
+        SchemaSpec::Compact {
+            schema,
+            grammar,
+            fields,
+        }
+    }
 }
 
 const PASSAGE_BYTES: usize = 1800;
@@ -182,6 +248,32 @@ pub(super) struct Plan {
     pub variants: Vec<String>,
     pub keywords: Vec<String>,
     pub inventory: Vec<atoms::Filter>,
+}
+
+impl Plan {
+    pub(super) fn inventory_recall_view(&self) -> Option<String> {
+        if self.intent != QueryIntent::Inventory || self.variants.len() != 1 {
+            return None;
+        }
+        let mut terms: Vec<&str> = Vec::new();
+        for term in self
+            .inventory
+            .iter()
+            .flat_map(|f| &f.topics)
+            .chain(&self.keywords)
+        {
+            let term = term.trim();
+            if !term.is_empty()
+                && term != "*"
+                && term.chars().count() <= 64
+                && !terms.iter().any(|t| t.eq_ignore_ascii_case(term))
+            {
+                terms.push(term);
+            }
+        }
+        let view = terms.join(" ");
+        (!view.is_empty() && !view.eq_ignore_ascii_case(&self.variants[0])).then_some(view)
+    }
 }
 
 #[derive(Clone)]
@@ -289,7 +381,7 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
 
     pub(super) fn extract_group(
         &self,
-        query: &str,
+        query: InventoryQuery<'_>,
         chunks: &[InventoryChunk<'_>],
         deadline: Instant,
         retry_unsupported: bool,
@@ -375,50 +467,34 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
     fn indexed_facts(
         &self,
         kind: Passages,
-        query: &str,
+        query: InventoryQuery<'_>,
         chunks: &[InventoryChunk<'_>],
         deadline: Instant,
         cap: Duration,
     ) -> std::result::Result<(Vec<Vec<InventoryFact>>, bool), CompletionError> {
-        let instruction = match kind {
-            Passages::OneOriginal => FACT_INSTRUCTION,
-            Passages::SeparateOriginals => SHORT_FACT_INSTRUCTION,
+        let filtered = !query.filters.is_empty();
+        let instruction = if filtered {
+            FILTERED_FACT_INSTRUCTION
+        } else {
+            match kind {
+                Passages::OneOriginal => FACT_INSTRUCTION,
+                Passages::SeparateOriginals => SHORT_FACT_INSTRUCTION,
+            }
         };
         let passages: Vec<_> = chunks
             .iter()
             .enumerate()
             .map(|(i, c)| passage(i, c.text, c.day))
             .collect();
-        let input = json!({"question":query,"passages":passages});
-        let indices = (0..chunks.len())
-            .map(|i| format!("\"{i}\""))
-            .collect::<Vec<_>>()
-            .join(" | ");
-        let grammar = format!(
-            r#"root ::= "{{\"facts\":[" (fact ("," fact)*)? "]}}"
-fact ::= "[" source ",[" name ("," name)* "]," status "," day "]"
-status ::= "\"confirmed\"" | "\"excluded\""
-source ::= {indices}
-name ::= "\"" char+ "\""
-day ::= "\"" char{{0,32}} "\""
-char ::= [^"\\\x00-\x1F] | "\\" ["\\/bfnrt]
-"#
-        );
-        let schema = json!({"type":"object","properties":{"facts":{"type":"array","items":{
-            "type":"array","minItems":4,"maxItems":4,"items":[
-                {"type":"integer","minimum":0,"maximum":chunks.len()-1},
-                {"type":"array","items":{"type":"string"}},
-                {"type":"string","enum":["confirmed","excluded"]},{"type":"string"}]}}},
-            "required":["facts"],"additionalProperties":false});
+        let mut input = json!({"question":query.question,"passages":passages});
+        if filtered {
+            input["filters"] = json!(query.filters);
+        }
         let result = self.complete(
             LlmRole::Inventory,
             instruction,
             &input.to_string(),
-            SchemaSpec::Compact {
-                schema,
-                grammar,
-                fields: &["source", "items", "status", "event_day"],
-            },
+            query.schema(chunks.len()),
             768,
             Some((deadline, cap)),
         )?;
@@ -430,31 +506,63 @@ char ::= [^"\\\x00-\x1F] | "\\" ["\\/bfnrt]
         {
             // Built-in dialects use tuples or named objects. Older host callbacks
             // can also supply a single exact mention in the former object format.
-            let (source, names, status, span) = if let Some(parts) = item.as_array() {
-                let [source, names, status, span] = parts.as_slice() else {
+            let (source, names, status, span, filter_index) = if let Some(parts) = item.as_array() {
+                let [source, names, status, span, rest @ ..] = parts.as_slice() else {
                     return Err(CompletionError::failed("invalid inventory tuple"));
                 };
-                (source, names.as_array().map(Vec::as_slice), status, span)
+                (
+                    source,
+                    names.as_array().map(Vec::as_slice),
+                    status,
+                    span,
+                    rest.first(),
+                )
             } else {
                 let names = item["items"]
                     .as_array()
                     .map(Vec::as_slice)
                     .or_else(|| item.get("mention").map(std::slice::from_ref));
-                (&item["source"], names, &item["status"], &item["event_day"])
+                (
+                    &item["source"],
+                    names,
+                    item.get("state").unwrap_or(&item["status"]),
+                    &item["event_day"],
+                    item.get("filter_index"),
+                )
             };
             let i = source
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|&n| n < chunks.len())
                 .ok_or_else(|| CompletionError::failed("invalid inventory source"))?;
-            if status != "confirmed" {
+            let c = &chunks[i];
+            let mut day = span
+                .as_str()
+                .and_then(|span| extracted_day(span, c.text, c.day));
+            if filtered {
+                let Some(filter) = filter_index
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .and_then(|n| query.filters.get(n))
+                else {
+                    continue;
+                };
+                let Ok(state) = serde_json::from_value::<atoms::State>(status.clone()) else {
+                    continue;
+                };
+                if !filter.allows_state(state)
+                    || day.is_some_and(|d| !filter.allows_day(&d.to_string()))
+                {
+                    continue;
+                }
+                // A purchase date qualifies the item but is not part of a possession's identity.
+                if matches!(state, atoms::State::Owned | atoms::State::Purchased) {
+                    day = None;
+                }
+            } else if status != "confirmed" {
                 continue;
             }
             let names = names.ok_or_else(|| CompletionError::failed("missing inventory items"))?;
-            let c = &chunks[i];
-            let day = span
-                .as_str()
-                .and_then(|span| extracted_day(span, c.text, c.day));
             for mention in names.iter().filter_map(Value::as_str) {
                 if let Some(name) = verbatim_mention(c.text, mention) {
                     found[i].push(InventoryFact::new(name, c.text.trim(), &c.session, day));
@@ -468,7 +576,7 @@ char ::= [^"\\\x00-\x1F] | "\\" ["\\/bfnrt]
 
     pub(super) fn extract_chunk(
         &self,
-        query: &str,
+        query: InventoryQuery<'_>,
         part: &str,
         session: &str,
         session_day: Option<Date>,
@@ -844,6 +952,25 @@ fn parse(query: &str, decoded: &Value) -> Result<Plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simple_inventory_adds_one_recall_view_without_an_aspect() {
+        let mut plan = parse("Which exhibitions did I visit?", &json!({
+            "intent":"inventory","keywords":["Exhibition","gallery visit"], "subquestions":[],
+            "inventory_filters":[{"states":["completed"],"subject":"user","topics":["exhibition","*","show"],
+              "from":"","until":""}]
+        })).unwrap();
+        assert_eq!(
+            plan.inventory_recall_view().as_deref(),
+            Some("exhibition show gallery visit")
+        );
+        assert_eq!(plan.variants.len(), 1);
+        plan.intent = QueryIntent::Lookup;
+        assert!(plan.inventory_recall_view().is_none());
+        plan.intent = QueryIntent::Inventory;
+        plan.variants.push("boundary".into());
+        assert!(plan.inventory_recall_view().is_none());
+    }
 
     #[test]
     fn compound_lookup_keeps_explicit_questions_when_the_model_returns_no_clauses() {

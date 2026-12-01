@@ -23,7 +23,7 @@ pub(in crate::qwen) enum State {
     Planned,
 }
 
-const STATES: &[&str] = &["owned", "purchased", "completed", "pending", "planned"];
+pub(super) const STATES: &[&str] = &["owned", "purchased", "completed", "pending", "planned"];
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub(in crate::qwen) struct Atom {
@@ -35,15 +35,27 @@ pub(in crate::qwen) struct Atom {
     day: String,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub(in crate::qwen) struct Filter {
-    topics: Vec<String>,
+    pub(super) topics: Vec<String>,
     states: Vec<State>,
     subject: String,
     #[serde(default)]
     time_quote: String,
     from: String,
     until: String,
+}
+
+impl Filter {
+    pub(super) fn allows_state(&self, state: State) -> bool {
+        self.states.contains(&state)
+            || (state == State::Purchased && self.states.contains(&State::Owned))
+    }
+
+    pub(super) fn allows_day(&self, iso: &str) -> bool {
+        (self.from.is_empty() || iso >= self.from.as_str())
+            && (self.until.is_empty() || iso <= self.until.as_str())
+    }
 }
 
 pub(super) fn filter_schema() -> Value {
@@ -266,10 +278,11 @@ impl Atom {
                 .is_some_and(|(asked, event)| event > asked))
             || !filters.iter().any(|f| {
                 (f.subject == "*" || f.subject.eq_ignore_ascii_case(&self.subject))
-                    && (f.states.contains(&self.state)
-                        || self.state == State::Purchased && f.states.contains(&State::Owned))
-                    && (f.from.is_empty() || iso.as_ref().is_some_and(|d| d >= &f.from))
-                    && (f.until.is_empty() || iso.as_ref().is_some_and(|d| d <= &f.until))
+                    && f.allows_state(self.state)
+                    && iso.as_ref().map_or_else(
+                        || f.from.is_empty() && f.until.is_empty(),
+                        |d| f.allows_day(d),
+                    )
                     && f.topics.iter().any(|t| {
                         t == "*"
                             || named_category(&self.name, t, support == TopicSupport::StrongMixed)
@@ -280,8 +293,7 @@ impl Atom {
         {
             return None;
         }
-        let session =
-            evidence::turn(&record.memory.key).map_or(record.memory.key.as_str(), |(s, _, _)| s);
+        let session = evidence::session_key(record);
         let event = self.state == State::Completed;
         let mut fact = InventoryFact::new(
             &self.name,

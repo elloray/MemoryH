@@ -431,7 +431,10 @@ fn context_rejection_retries_individual_originals_without_grammar_negotiation() 
         });
     let result = splitter
         .extract_group(
-            "What do I own?",
+            crate::qwen::splitter::InventoryQuery {
+                question: "What do I own?",
+                filters: &[],
+            },
             &chunks,
             Instant::now() + Duration::from_secs(5),
             false,
