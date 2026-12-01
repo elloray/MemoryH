@@ -1,142 +1,326 @@
+<div align="center">
+
 # MemoryH
 
-**面向 LLM 与智能体的嵌入式版本化记忆存储与多阶段检索引擎（Rust Core + Python Bindings）**
+**面向 AI Agent 与大模型的嵌入式版本化长记忆引擎**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.89%2B%20(Edition%202024)-orange.svg)](Cargo.toml)
-[![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
+*Embedded, MVCC-Versioned Long-Term Memory & Multi-Hop Evidence Engine in Rust (with Python Bindings)*
 
-MemoryH 将**版本化持久化日志存储**、**双路混合召回索引**、**后台双粒度记忆蒸馏**与**证据窗交叉重排**收敛在单个嵌入式 Rust 引擎内：
+[![License: MIT](https://img.shields.io/badge/License-MIT-2563eb.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B%20(Edition%202024)-ea580c.svg)](Cargo.toml)
+[![Python](https://img.shields.io/badge/Python-3.12%2B-3776ab.svg)](pyproject.toml)
+[![Backends](https://img.shields.io/badge/Inference-Metal%20%7C%20CUDA%20%7C%20ONNX%20%7C%20OpenAI--Compat-0d9488.svg)](#跨平台推理与模型路由)
+[![LongMemEval-S](https://img.shields.io/badge/LongMemEval--S-93.6%25%20(500%20Q)-16a34a.svg)](#基准评测与性能表现)
 
-- **可审计的记忆生命周期**：原生支持 `Put`、`Replace`（原子更正）与 `Retract`（撤回），每次检索均锁定单一 MVCC 快照，绝不泄露已被更正或晚于提问日的版本，同时保留完整历史供按版本/修订号追溯。
-- **高吞吐低内存存储内核**：自定义追加式 `.mhl` 段日志 + `.mhi` 内存映射封段索引（64 KiB 惰性 CRC 校验）+ 无定时器机会式组提交（8 写者 **1,410 req/s**）+ 原文 LRU 与 4 KiB 对齐块缓存（热读 P50 **0.33 µs**）。
-- **零精度损失的压缩向量与分区索引**：活跃向量 `≤ 19,999` 时采用 WAL 支撑的 **SQ8 标量量化 + ARM NEON 点积初筛 + 双侧量化残差上界复算**（百万行 1,024 维精确扫描 **28.61 ms**，内存减半且 Top-K 与 FP32 100% 一致）；`≥ 20,000` 时后台无锁构建 Google **ScaNN** 分区索引与 50 ms 增量合并。
-- **单机 2.4 GiB 轻量模型栈实现 SOTA 级长记忆问答**：在单台 **16 GB Apple M4** 本机运行 `Qwen3.5-2B` + `Qwen3-Embedding-0.6B` + `Yuanbao-Reranker-0.6B`，在 **LongMemEval-S（500 题）** 上取得 **93.6%（468/500）** 端到端准确率（宏平均 **95.9%**），平均作答上下文仅 **4,958 tokens**。
-- **灵活的跨平台推理路由**：编码、重排与四个生成角色（`Plan` / `FollowUp` / `Inventory` / `Distill`）可独立选择进程内 `ggml-metal` / `ggml-cuda` C ABI、CPU ONNX Runtime、OpenAI/vLLM/SGLang 兼容 HTTP 服务或宿主语言回调。
+[**为什么选择 MemoryH**](#为什么选择-memoryh) · [**核心特性**](#核心特性) · [**快速上手**](#快速上手) · [**基准评测**](#基准评测与性能表现) · [**架构原理**](#系统架构与工作原理) · [**模型路由与部署**](#跨平台推理与模型路由) · [**复现指南**](#测试与基准复现)
 
----
-
-## 目录
-
-- [核心性能指标速览](#核心性能指标速览)
-- [最新跑分结果与评测环境](#最新跑分结果与评测环境)
-  - [评测软硬件与模型环境](#1-评测软硬件与模型环境)
-  - [LongMemEval-S 500 题端到端结果（93.6%）](#2-longmemeval-s-500-题端到端结果)
-  - [存储、向量检索与推理专项基准详解](#3-存储向量检索与推理专项基准详解)
-- [系统架构设计](#系统架构设计)
-  - [总体架构图](#1-总体架构图)
-  - [自适应多阶段检索与多跳取证流水线](#2-自适应多阶段检索与多跳取证流水线)
-  - [五大核心子系统详解](#3-五大核心子系统详解)
-  - [源码目录结构](#4-源码目录结构)
-- [快速开始与集成指南](#快速开始与集成指南)
-  - [一键复测与本地模型准备](#一键复测与本地模型准备)
-  - [本地 Qwen 检索（Rust API）](#本地-qwen-检索)
-  - [Python 绑定（`memoryh_store`）](#python-绑定)
-  - [切换生成模型与分离式推理部署](#切换生成模型与分离式推理部署)
-  - [基础存储引擎与中文 BGE（`Store` / `BgeStore`）](#基础存储引擎与中文-bge)
-- [复现全部基准测试](#复现全部基准测试)
-- [开源协议](#开源协议)
+</div>
 
 ---
 
-## 核心性能指标速览
+## 项目简介
 
-以下关键指标均在单台 **16 GB Apple M4（macOS 27.0.1 `arm64`，APFS SSD）** 上实测：
+**MemoryH** 是一个用 Rust 编写的高性能**嵌入式记忆存储与多阶段检索引擎**，同时提供原生 Rust Crate 与 Python 扩展（`memoryh_store`）。它像 SQLite 一样以单目录嵌入式形态运行、无需部署外部数据库服务，却专为智能体（AI Agents）的**长期多会话记忆、事实更正审计、跨期时间推理与多跳取证问答**而设计。
 
-| 维度 | 路径 / 规模 | 实测核心指标 | 对比或资源开销说明 |
+在单台 **16 GB Apple M4** 本机仅运行 **2.42 GiB 轻量模型栈**（`Qwen3.5-2B` + `Qwen3-Embedding-0.6B` + `Yuanbao-Reranker-0.6B`）的条件下，MemoryH 在权威长记忆评测 **LongMemEval-S（500 题）** 上取得 **93.6%（468/500，宏平均 95.9%）** 的端到端准确率，且交付给阅读器大模型的平均上下文仅 **4,958 tokens**。
+
+---
+
+## 为什么选择 MemoryH
+
+为智能体构建长期记忆时，开发者通常面临“朴素向量库记不准、改不掉”与“云端记忆服务架构重、难私有化”的两难：
+
+| 对比维度 | 朴素向量库 / 传统 RAG | 重型云端记忆框架 | **MemoryH** |
 | --- | --- | --- | --- |
-| **CPU 交叉重排延迟** | `Qwen3-Embedding` + `MiniLM`（CPU INT8） | P50 **57.21 ms** · P95 **161.13 ms** | 纯 CPU 双路召回 + 交叉编码重排 |
-| **GPU 快路径与早停检索** | `Qwen` + `Yuanbao`（`ggml-metal` Q8_0） | 单事实快路径 **220 ms** · 早停查找 **1.98 s** | 快路径拆问 `0 ms`（编码 `29 ms` + 重排 `191 ms`） |
-| **全链路多跳长记忆检索** | LongMemEval-S 500 题（~492 轮/题） | P50 **11.52 s** · P95 **20.69 s** | 双路召回 P50 **2.1 ms**，动态组卡 **0.31–3.35 ms**，快照清点筛选 **0.035 ms** |
-| **缓存与磁盘读取** | 原文 LRU / + `4 KiB` 块缓存 / `F_NOCACHE` | 热读 P50 **0.33 µs** · 块缓存首放 P95 **0.62 µs** · `F_NOCACHE` 冷读 P50 **8.62 µs** | 热读比 SQLite 快约 **9.5×**；`F_NOCACHE` 绕过系统页缓存 P95 **9.08 µs**（SQLite `15.54 µs`） |
-| **并发持久化吞吐** | 8 写者 `SharedStore` 机会式组提交 | **1,410.0 req/s**（P95 **9.00 ms** · P99 **10.05 ms**） | 相对逐笔互斥同步提速 **5.55×**；突发齐达 **1,037.8 req/s** |
-| **百万级向量精确扫描** | `1,000,000 × 1,024` 维（SQ8 + NEON + WAL 复算） | 热查中位数 **28.61 ms**（`19,999` 行 NEON 点积 **1.96 ms**） | 对比 FP32（`558.52 ms`）提速 **19.5×**，Top-16 顺序 **100% 一致** |
-| **冷启动与内存 / 磁盘开销** | `100K` / `1M` 行 `.mhi` 封段快照 | 冷打开 **161 ms（318 MiB）** / **4.27 s（2.78 GiB）** | 百万行常驻向量仅 **1.05 GB**（FP32 为 `4.10 GB`），`.mhi` 磁盘额外开销仅 **0.181 GB**（WAL `4.18 GB`）；本机双路 `Q8_0` 权重 **1.28 GB**（含 2B 规划共 **2.42 GiB**，冷启动 **2.05 s**） |
+| **部署与运维形态** | 需维护独立向量服务或拼接多套组件 | 常依赖 Postgres + 向量库 + 图库多服务集群 | **单进程嵌入式目录**（WAL + mmap 索引），零外部存储依赖 |
+| **事实更新与撤回** | 仅追加相似切片或粗暴覆盖，旧事实易误召回 | 依赖在线大模型合并改写，原话易失真 | **原生 MVCC 版本化（`Put` / `Replace` / `Retract`）**，旧版本零泄露且可按修订号审计 |
+| **长对话召回精度** | 纯稠密检索易漏型号/专名，代词省略难召回 | 摘要丢失细节，或整段会话塞入上下文 | **实体继承 BM25 + 无损 SQ8 / ScaNN 向量 + 后台双粒度蒸馏 + 证据窗交叉重排** |
+| **时间推理与多跳清点** | 缺乏时间锚点与跨会话聚合能力 | 多次全量检索，延迟高且易幻觉发散 | **As-Of 动态时间线组卡 + 清点原子项快照（`<0.1 ms`）+ 锚点核验二/三跳追索** |
+| **阅读器 Token 开销** | Top-K 整段会话动辄 `14K–50K+` tokens | 归纳摘要可能遗漏原话细节 | **4K 预算逐字证据块（`DeliveryBlock`）**，保留原话与邻轮语境（实测均值 **4,958 tokens**） |
+| **推理算力适配** | 绑定单一 Embedding API 或固定本地模型 | 强绑定高成本闭源云端大模型 | **无模型纯内核 / 本机 Metal·CUDA·CPU / 云端与 vLLM 四角色混合路由**自由切换 |
 
 ---
 
-## 最新跑分结果与评测环境
+## 核心特性
 
-### 1. 评测软硬件与模型环境
+- **🗄️ 可审计的 MVCC 版本化存储内核**
+  - 原生支持 `Put`（新增）、`Replace`（校验 `expected_id` 的原子更正）与 `Retract`（撤回隐藏），每次检索锁定单一不可变快照，绝不泄露已被更正或晚于提问日的版本，同时支持 `get_at(key, revision)` 与 `get_by_id(id)` 历史追溯。
+  - 自定义追加式 `.mhl` 段日志（CRC32 帧校验）+ `.mhi` 内存映射封段索引（64 KiB 惰性校验）+ 无定时器机会式组提交（8 写者 **1,410 req/s**）+ 原文 LRU 与 4 KiB 对齐块缓存（热读 P50 **0.33 µs**，比 SQLite 快 **9.5×**）。
 
-仓库内最新全量端到端评测与存储/向量微基准均在以下单机环境下实测采集：
+- **🔍 零精度损失的压缩向量与双路混合召回**
+  - **上下文感知词法召回**：基于 `jieba-rs` 分词与 Block-Max BM25，对话轮次自动继承前序轮次中的专名、引号词与型号锚点，解决代词指代与省略漏召。
+  - **自适应双层向量引擎**：活跃向量 `≤ 19,999` 时采用 WAL 支撑的 **SQ8 标量量化 + ARM NEON 点积初筛 + 双侧量化残差上界复算**（百万行 1,024 维精确扫描 **28.61 ms**，常驻向量内存降至 1/4 且 Top-K 与 FP32 **100% 一致**）；`≥ 20,000` 时后台无锁构建 **Google ScaNN** 分区索引并以 50 ms 窗口增量合并。
+
+- **🧠 后台双粒度蒸馏与自适应多跳取证**
+  - **非阻塞派生视图旁库**：后台按修订游标增量抽取带行号与时间引文的 **L1 结构化摘要**（事件 / 关系 / 偏好 / 限期计划）及**六元组清点原子项快照**；查询时即时核验并拼装 As-Of 时间线组卡。
+  - **证据窗重排与预算化逐字交付**：长文按查询词密度截取 512-token 核心证据窗送入 Yuanbao 交叉重排，支持按证据饱和度级联早停与有据多跳追索，最终组装带 `anchor_ids` / `source_ids` 出处的逐字证据块。
+
+- **🔌 可插拔跨平台推理与前台优先调度**
+  - 编码、重排及四个生成角色（`Plan` / `FollowUp` / `Inventory` / `Distill`）可独立选择进程内 `ggml-metal` / `ggml-cuda` C ABI、CPU ONNX Runtime、OpenAI / vLLM / SGLang / Ollama 兼容 HTTP 服务或宿主语言回调函数。本机共用 GPU 时后台蒸馏自动礼让前台查询。
+
+---
+
+## 快速上手
+
+### 1. 安装与功能特性（Feature Flags）
+
+MemoryH 采用模块化编译设计，可按需从“零推理依赖的纯存储检索引擎”扩展至“全链路多阶段智能体记忆系统”：
+
+| Cargo Feature | 适用场景 | 包含核心组件 |
+| --- | --- | --- |
+| *默认（无额外 feature）* | 零外部服务依赖的嵌入式版本化存储 + BM25 + 自定义向量 | `Store`、`SharedStore`、MVCC 快照、SQ8 向量扫描 |
+| `bge` | 纯 CPU 轻量中文语义 + 关键词混合检索 | `BgeStore`（`bge-small-zh-v1.5` ONNX CPU） |
+| `qwen` | SOTA 级全链路时间感知、后台蒸馏、证据窗重排与多跳检索 | `QwenStore`、`QwenModels`、ScaNN、四角色 `ModelRouter` |
+| `python` | Python 原生绑定扩展（PyO3 `abi3-py312`） | `memoryh_store.Store`、`memoryh_store.QwenStore` |
+
+**环境要求**：Rust **1.89+**（Edition 2024）；如需启用 Python 绑定或全链路模型脚本，需 Python **3.12+**、**uv** 与系统 C++ 工具链（macOS Xcode Command Line Tools 或 Linux GCC/Clang）。
+
+在 Python 虚拟环境中编译安装 `memoryh_store`：
+
+```sh
+maturin develop --release --features python,qwen,pyo3/extension-module
+```
+
+---
+
+### 2. 零模型嵌入式记忆库（Rust `Store`，开箱即用）
+
+无需下载任何模型权重，`memoryh::Store` 即可作为支持原子版本更正、历史审计与混合检索的嵌入式引擎直接运行：
+
+```rust
+use memoryh::{Memory, Mutation, Options, Query, SearchMethod, SearchOptions, Store};
+
+fn main() -> memoryh::Result<()> {
+    let mut store = Store::open("memoryh-data", Options::default())?;
+
+    // 1. 写入初始记忆
+    store.apply(&[Mutation::Put(Memory {
+        id: "coffee-v1".into(),
+        key: "preferences.coffee".into(),
+        source: "2026-06-01 对话".into(),
+        body: "美式加冰，不加奶".into(),
+    })])?;
+
+    // 2. 原子更正（Replace）：旧版本自动从当前检索隐藏，但保留审计链路
+    store.apply(&[Mutation::Replace {
+        expected_id: "coffee-v1".into(),
+        memory: Memory {
+            id: "coffee-v2".into(),
+            key: "preferences.coffee".into(),
+            source: "2026-06-15 对话".into(),
+            body: "最近改成热拿铁，换无糖燕麦奶".into(),
+        },
+    }])?;
+
+    // 3. 当前检索仅命中最新有效版本（coffee-v2），旧版本仍可通过 get_by_id 追溯
+    let query = Query { text: "拿铁 燕麦奶", embedding: None };
+    let hits = store.retrieve(&[query], &SearchOptions::default(), SearchMethod::Keywords)?;
+    println!("当前生效记忆: {:?}", hits[0].memory.body);
+    println!("历史版本审计: {:?}", store.get_by_id("coffee-v1")?.unwrap().memory.body);
+    Ok(())
+}
+```
+
+---
+
+### 3. Python 智能体长记忆接入（`memoryh_store.QwenStore`）
+
+在 Python Agent 中直接写入多会话记忆，并获取拼好邻轮语境、可直接喂给 LLM 的 `DeliveryBlock` 证据块（亦可通过 `callbacks` 将规划或追问角色委托给宿主自定义函数）：
+
+```python
+from memoryh_store import QwenStore
+
+store = QwenStore(
+    "memoryh-data",
+    "target/memoryh-models/qwen",
+    "target/memoryh-models/yuanbao",
+    ort_library_path,
+    callbacks={
+        # 可选：将拆问与多跳追问接入宿主自定义远程 API，本地保留编码/重排/后台蒸馏
+        "plan": ("remote_api", host_generate),
+        "followup": ("remote_api", host_generate),
+    },
+)
+
+try:
+    # 写入或原子替换记忆：(id, key, source, body, supersedes_id)
+    store.apply([
+        ("diet-v1", "prefs.diet", "2026-06-10 Session 1", "晚餐尽量低碳水，不吃夜宵。", None),
+    ])
+
+    # 带提问日期的时间感知检索，返回控制在 4K token 预算内的逐字证据块
+    blocks = store.search_blocks(
+        "我十天前定过什么晚餐饮食原则？",
+        k=5,
+        question_date="2026-06-20",
+    )
+    for block in blocks:
+        print(block["anchor_ids"], block["text"])
+finally:
+    store.close()
+```
+
+---
+
+### 4. Rust 全链路时间感知与多跳检索（`QwenStore`）
+
+```rust
+use memoryh::{Memory, Mutation, Options};
+use memoryh::qwen::{QueryContext, QwenModels, QwenStore, session_date};
+
+fn search(runtime: &std::path::Path) -> memoryh::Result<()> {
+    let models = QwenModels::load(
+        "target/memoryh-models/qwen",
+        "target/memoryh-models/yuanbao",
+        runtime,
+        2,
+    )?;
+    let store = QwenStore::open("memoryh-data", Options::default(), models)?;
+
+    // 大批量历史导入可使用 store.ingest(&mutations) 启用 128 条窗口流水线
+    store.apply(&[Mutation::Put(Memory {
+        id: "coffee-v1".into(),
+        key: "prefs.coffee".into(),
+        source: "2026-06-10 对话 12".into(),
+        body: "午后喝低咖啡因拿铁。".into(),
+    })])?;
+
+    // 普通检索（默认返回 Top 3，清点题默认 Top 5）
+    for hit in store.retrieve("下午怕睡不着，咖啡怎么点？")? {
+        println!("[{}] {}", hit.memory.source, hit.memory.body);
+    }
+
+    // 带提问日期的时间推理检索，同时获取原文记录与阅读器交付块（DeliveryBlock）
+    let context = QueryContext {
+        question_date: session_date("2026-06-20"),
+        ..Default::default()
+    };
+    let profile = store.retrieve_profiled_with_context(
+        "十天前我聊过什么饮品偏好？",
+        Some(5),
+        &context,
+    )?;
+    println!(
+        "命中 {} 条原文，生成 {} 个交付块",
+        profile.records.len(),
+        profile.delivery_blocks.len()
+    );
+    Ok(())
+}
+```
+
+> [!TIP]
+> **交付模式切换**：默认 `EvidenceMode::OriginalsOnly` 严格交付逐字原话（即使摘要卡胜出也自动展开为最高分原始发言）；如需直接消费 L1 摘要或跨会话时间线组卡，可调用 `store.retrieve_with_options(question, Some(k), &context, EvidenceMode::Hybrid)`（Python 端传入 `hybrid=True`）。
+
+---
+
+### 5. 本地轻量模型一键准备与 GPU 加速
+
+仓库提供自动化构建脚本，可按固定快照下载三套轻量模型（`Qwen3.5-2B` Q4_K_M、`Qwen3-Embedding-0.6B`、`Yuanbao-Reranker-0.6B`，合计仅 **2.42 GiB**），编译原生依赖并完成回归验证：
+
+```sh
+# 自动准备模型、构建 ScaNN / ONNX Runtime / llama.cpp 并运行 21 道中文多分支与更正回归验证
+python3 scripts/benchmark-scann.py
+```
+
+如需启用进程内 **`ggml-metal`（macOS）** 或 **`ggml-cuda`（Linux）** `Q8_0` 原生加速并启动本机四槽规划/蒸馏服务：
+
+```sh
+# 1. 构建原生 GGML Q8_0 编码器、Yuanbao 重排器与 libmemoryh-ggml-ffi 动态库
+uv run --script scripts/prepare-qwen-ggml.py
+export MEMORYH_ENCODER_MPS_DIR="$PWD/target/qwen-ggml-q8"
+export MEMORYH_YUANBAO_MPS_DIR="$PWD/target/qwen-ggml-q8"
+
+# 2. 启动本机四并发槽位 Qwen3.5-2B 服务（默认监听 127.0.0.1:8080）
+target/scann-eval/deps/llama/llama-server \
+  -m target/memoryh-models/splitter/Qwen3.5-2B-Q4_K_M.gguf \
+  -a memoryh-qwen3.5-2b --host 127.0.0.1 --port 8080 \
+  -ngl 99 -fa on -t 2 -tb 2 -np 4 -c 16384 --reasoning off --cache-prompt --cache-ram 512
+```
+
+---
+
+## 基准评测与性能表现
+
+以下基准测试均在单台 **16 GB Apple M4（macOS `arm64`，APFS SSD）** 本机实测采集。
+
+### 1. LongMemEval-S 长记忆问答端到端评测（93.6%）
+
+在原版 LongMemEval-S 的 **500 份隔离多会话历史**（共 246,918 轮对话，每题中位数 492 轮 / 50 个会话，含 30 道 `_abs` 拒答题）上，每题从空库独立建库并检索，对齐 [EverOS `d2b74780`](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/configs/longmemeval.toml) 评测协议：
+
+| 系统 / 检索路线 | 检索与交付单元 | 作答模型 | 平均输入 Tokens | Overall Accuracy | Task-Averaged |
+| --- | --- | --- | ---: | ---: | ---: |
+| **MemoryH（Qwen + Yuanbao，最新）** | 双路召回 + 证据窗重排 + 逐字证据块 | GPT-5.6 Terra（`xhigh`） | **4,958** | **468 / 500（93.6%）** | **95.9%** |
+| [EverOS 官宣基线](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/README.md) | 多轮检索，最多 20 个归纳 episode | Gemini 3.6 Flash | — | 94.0% | — |
+| [MemoryH 早期 BGE + FTS5](longmemeval-results.md) | FTS5 + BGE 扁平向量 RRF，Top 5 完整会话 | `gpt-4o-2024-08-06` | 14,745 | 421 / 500（84.2%） | 85.7% |
+| [官方 BM25 基线](longmemeval-results.md) | 会话级 BM25，Top 5 完整会话 | `gpt-4o-2024-08-06` | 14,312 | 366 / 500（73.2%） | 75.1% |
+
+#### 分题型准确率明细
+
+| 题型（Category） | 正确 / 总题数 | 准确率 | 核心能力验证 |
+| --- | ---: | ---: | --- |
+| `single-session-user`（单会话用户信息） | 70 / 70 | **100.0%** | 三个单会话子类**全部满分（156/156）** |
+| `single-session-assistant`（单会话助手信息） | 56 / 56 | **100.0%** | 超长助手回复首尾保留编码 + 互补证据窗打分 |
+| `single-session-preference`（单会话用户偏好） | 30 / 30 | **100.0%** | 完整保留原始偏好语境 |
+| `knowledge-update`（知识更新与更正） | 77 / 78 | **98.7%** | 结合会话日期与邻轮上下文精准锁定最新状态 |
+| `temporal-reasoning`（跨期与时间推理） | 122 / 133 | **91.7%** | 重排输入显式注入提问日与候选会话日相差天数 |
+| `multi-session`（多会话综合与清点） | 113 / 133 | **85.0%** | 子问保底、条件多跳（96 题触发）与原子项清点协同 |
+| **全量合计（Overall）** | **468 / 500** | **93.6%** | 拒答题 **27/30（90.0%）**；Top 20 会话全覆盖 **454/470（96.6%）** |
+
+📄 延伸阅读：**[LongMemEval-S 完整评测报告](longmemeval-everos-results.md)** · **[500 题逐题脱敏原始归档](longmemeval-everos-raw.tar.gz)** · **[早期 GPT-4o 会话级对照报告](longmemeval-results.md)**
+
+---
+
+### 2. 存储内核、向量检索与推理核心指标
+
+| 评测维度 | 测试路径 / 规模 | 实测核心指标 | 对照收益与资源占用 |
+| --- | --- | --- | --- |
+| **缓存与磁盘读取延迟** | 原文 LRU / 4 KiB 块缓存 / `F_NOCACHE` | 热读 P50 **0.33 µs** · 块缓存首放 P95 **0.62 µs** · 冷读 P50 **8.62 µs** | 热读比 SQLite 快约 **9.5×**；`F_NOCACHE` 绕过页缓存 P95 **9.08 µs**（SQLite `15.54 µs`） |
+| **并发持久化吞吐** | 8 写者 `SharedStore` 机会式组提交 | **1,410.0 req/s**（P95 **9.00 ms** · P99 **10.05 ms**） | 相对逐笔互斥同步提速 **5.55×**，`fsync` 从 5,120 合并至 **938**，`SIGKILL` 零丢写 |
+| **百万级精确向量扫描** | `1,000,000 × 1,024` 维（SQ8 + NEON + WAL 复算） | 热查中位数 **28.61 ms**（`19,999` 行 NEON 点积 **1.96 ms**） | 对比 FP32（`558.52 ms`）提速 **19.5×**，常驻向量仅 **1.05 GB**（FP32 `4.10 GB`），Top-16 **100% 一致** |
+| **封段快照冷启动** | `100K` / `1M` 行 `.mhi` 内存映射恢复 | **161 ms（318 MiB）** / **4.27 s（2.78 GiB）** | 相比完整 WAL 重放提速 **1.95–2.45×**，物理内存降低 **55%–58%** |
+| **CPU / GPU 在线检索延迟** | CPU INT8 重排 / Metal `Q8_0` 快路径与早停 | CPU P50 **57.21 ms** · GPU 单事实快路径 **220 ms** · 早停 **1.98 s** | 快路径拆问 `0 ms`（编码 `29 ms` + 重排 `191 ms`）；清点快照筛选仅 **0.035 ms** |
+| **全链路多跳检索延迟** | LongMemEval-S 500 题（~492 轮/题） | P50 **11.52 s** · P95 **20.69 s**（0 超时） | 其中双路召回 P50 **2.1 ms**，动态组卡 **0.31–3.35 ms**，交付块打包 **21.4 ms** |
+
+<details>
+<summary><b>📋 展开查看完整评测软硬件环境、500 题分阶段耗时与全部专项基准报告链接</b></summary>
+
+#### 评测软硬件与本机模型栈详情
 
 | 维度 | 配置详情 |
 | --- | --- |
 | **主机硬件** | Apple Silicon **M4**（10 核 CPU：4 性能核 + 6 能效核；集成 10 核级 Metal GPU；**16 GB 统一内存**） |
-| **操作系统与文件系统** | macOS 27.0.1（Build `26A434`，`Darwin 27.0.0 arm64`），APFS SSD（全量端到端评测运行于外置 APFS 卷，存储微基准运行于内置 APFS 卷） |
+| **系统与文件系统** | macOS 27.0.1（Build `26A434`，`Darwin 27.0.0 arm64`），APFS SSD（全量端到端评测运行于外置 APFS 卷，存储微基准运行于内置 APFS 卷） |
 | **编译与运行库** | `rustc 1.93.1`（`--release --locked`，Edition 2024）、`AppleClang 21.0.0`、`llama.cpp` / `ggml-metal` 固定构建 `b12779`（`-fa on -ngl 99`）、Google ScaNN 原生 C++ 桥接库、ONNX Runtime CPU `1.32.0`、`Python 3.14.3` |
-| **本机检索模型栈（共 2.42 GiB）** | **规划/追索/清点/蒸馏**：`Qwen3.5-2B`（`Q4_K_M` GGUF，1.20 GiB，4 并发槽位，`--cache-prompt`）<br>**稠密向量编码**：`Qwen3-Embedding-0.6B`（`Q8_0` GGUF，610 MiB，1,024 维 LAST pooling，`ggml-metal` 双实例）<br>**交叉重排**：`Yuanbao-Reranker-0.6B`（`Q8_0` GGUF，610 MiB，`yes − no` logit 差，前缀 KV 共享，batch 16） |
-| **LongMemEval-S 作答与判分** | 对齐 [EverOS `d2b74780`](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/configs/longmemeval.toml) 协议：作答模型 `gpt-5.6-terra`（`reasoning_effort="xhigh"`，上限 `32,768` tokens），裁判模型 `gpt-4o-mini-2024-07-18`（温度 `0`，单次 hybrid 判分） |
+| **本机模型栈（共 2.42 GiB）** | **规划/追索/清点/蒸馏**：`Qwen3.5-2B`（`Q4_K_M` GGUF，1.20 GiB，4 并发槽位，`--cache-prompt`）<br>**稠密编码**：`Qwen3-Embedding-0.6B`（`Q8_0` GGUF，610 MiB，1,024 维 LAST pooling，`ggml-metal` 双实例）<br>**交叉重排**：`Yuanbao-Reranker-0.6B`（`Q8_0` GGUF，610 MiB，`yes − no` logit 差，前缀 KV 共享，batch 16） |
+| **作答与裁判协议** | 作答模型 `gpt-5.6-terra`（`reasoning_effort="xhigh"`，上限 `32,768` tokens）；裁判模型 `gpt-4o-mini-2024-07-18`（温度 `0`，单次 hybrid 判分） |
 
----
-
-### 2. LongMemEval-S 500 题端到端结果
-
-在原版 LongMemEval-S 的 **500 份隔离多会话历史**（共 246,918 轮双人对话，每题中位数 492 轮 / 50 个会话，含 30 道 `_abs` 拒答题）上，每题从空库独立写入并检索，向作答端交付 4,096-token 预算内的逐字证据块（`DeliveryBlock`）：
-
-| 系统 / 路线 | 检索与交付单元 | 作答模型 | 平均输入 Tokens | Overall Accuracy | Task-Averaged |
-| --- | --- | --- | ---: | ---: | ---: |
-| **MemoryH（Qwen + Yuanbao，最新）** | 双路召回 + Yuanbao 重排 + 逐字证据块 | GPT-5.6 Terra（`xhigh`） | **4,958** | **468/500（93.6%）** | **95.9%** |
-| [EverOS 官宣基线](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/README.md) | 多轮检索，最多 20 个归纳 episode | Gemini 3.6 Flash | — | 94.0% | — |
-| [MemoryH 早期 BGE + FTS5](longmemeval-results.md) | FTS5 + BGE 扁平向量 RRF，Top 5 完整会话 | `gpt-4o-2024-08-06` | 14,745 | 421/500（84.2%） | 85.7% |
-| [官方 BM25 基线](longmemeval-results.md) | 会话级 BM25，Top 5 完整会话 | `gpt-4o-2024-08-06` | 14,312 | 366/500（73.2%） | 75.1% |
-
-#### 分题型准确率与召回率明细
-
-| 题型（Category） | 正确 / 总题数 | 准确率 | 关键评测统计 |
-| --- | ---: | ---: | --- |
-| `single-session-user`（单会话用户信息） | 70 / 70 | **100.0%** | 三个单会话子类全部满分（156/156） |
-| `single-session-assistant`（单会话助手信息） | 56 / 56 | **100.0%** | 长助手回复保留首尾编码 + 证据窗重排 |
-| `single-session-preference`（单会话用户偏好） | 30 / 30 | **100.0%** | 完整保留原始偏好语境 |
-| `knowledge-update`（知识更新与更正） | 77 / 78 | **98.7%** | 结合会话日期与相邻轮次上下文对齐最新状态 |
-| `temporal-reasoning`（跨期与时间推理） | 122 / 133 | **91.7%** | 重排输入注入提问日与候选会话日相差天数 |
-| `multi-session`（多会话综合与清点） | 113 / 133 | **85.0%** | 子问保底、条件多跳（96 题触发）与原子项清点协同 |
-| **全量合计（Overall）** | **468 / 500** | **93.6%** | 拒答题 **27/30（90.0%）**；Top 20 会话全覆盖 **454/470（96.6%）** |
-
-#### 单台 16 GB M4 本机建库与各阶段检索耗时（500 题实测）
+#### LongMemEval-S 500 题本机建库与各阶段耗时分布
 
 | 阶段 | P50（中位数） | 均值 | P95 | 说明 |
 | --- | ---: | ---: | ---: | --- |
 | 常驻原生进程冷启动 | **2.05 s** | — | — | 加载双路 GGUF 权重、分词器与 ScaNN 动态库至 ready |
 | 单题隔离建库（~492 轮） | **40.61 s** | 40.75 s | 44.34 s | 分词、实体继承、Qwen 0.6B Metal 编码与 WAL 提交 |
-| 单题端到端检索（`search_s`） | **11.52 s** | 12.29 s | 20.69 s | 0 题超时失败；每题重排中位数 64 对（范围 24–114 对） |
+| 单题端到端检索（`search_s`） | **11.52 s** | 12.29 s | 20.69 s | 每题重排中位数 64 对（范围 24–114 对） |
 | ├ 拆问规划 / 查询编码 / 双路召回 | 3.76 s / 44.6 ms / **2.1 ms** | — | 5.38 s / 100.2 ms / 3.0 ms | 拆问与编码并行；向量扫描 P50 仅 **1.8 ms** |
 | └ Yuanbao 打分 / 交付块打包 | 5.81 s / **21.4 ms** | — | 12.14 s / 31.5 ms | 404 题一跳完成，96 题触发二跳追索 |
 
-完整分阶段统计、SHA-256 校验清单与协议细节见 **[LongMemEval-S（EverOS 协议）完整评测报告](longmemeval-everos-results.md)** · **[500 题逐题原始数据归档（脱敏）](longmemeval-everos-raw.tar.gz)**；早期 GPT-4o 会话级对照见 **[早期 LongMemEval-S 报告](longmemeval-results.md)**。
+#### 专项基准与历史演进报告索引
+
+- **存储与并发写入**：[并发组提交基准报告](group-commit-results.md) · [SQLite 读写对照报告](storage-results.md) · [4 KiB 块缓存报告](storage-block-results.md)
+- **混合检索与重排演进**：[ScaNN 分区索引报告](scann-results.md) · [Yuanbao 重排对照报告](yuanbao-results.md) · [早期 Qwen 基线报告](qwen-results.md) · [中文 21 题逐题报告（Top-3 100% 命中，0 旧版本误召回）](results.md)
+- **LoCoMo 评测**：[LoCoMo 发言级评测报告](locomo-results.md) · [LoCoMo 二叉树 Beam 对照报告](locomo-beam-results.md)
+- **原生推理与蒸馏加速实测**：`ggml-metal` C ABI 相比 TorchScript 冷启动从 `70.60 s` 降至 **3.51–7.63 s**，80 对 Yuanbao 重排从 `10.70 s` 降至 **4.72 s**；409 轮后台打包 L1 蒸馏从 `124.08 s` 降至 **54.41 s**；相机清点题补建原子项快照后筛选从 `6.27 s` 降至 **0.035 ms**（整题端到端 **2.65–2.80 s**）。
+
+</details>
 
 ---
 
-### 3. 存储、向量检索与推理专项基准详解
+## 系统架构与工作原理
 
-以下专项基准均在同一台 **16 GB Apple M4（macOS 27.0.1 `arm64`）** 上实测：
-
-#### 百万级向量精确扫描与 `.mhi` 封段快照恢复
-
-| 基准项 | 对照基线 | MemoryH 优化路径 | 核心收益 |
-| --- | --- | --- | --- |
-| **1,000,000 × 1,024 维精确召回** | FP32 + Accelerate：**558.52 ms**（内存 **6.53 GB**） | **SQ8 + NEON `sdot` + WAL 原向量复算**：**28.61 ms**（内存 **3.47 GB**） | 热查提速 **19.5×**，常驻向量内存从 4.10 GB 降至 **1.05 GB**，Top-16 顺序 **100% 一致** |
-| **100,000 条记录冷打开** | 完整 WAL 重放：394 ms / 703 MiB | **`.mhi` 封段快照映射**：**161 ms** / **318 MiB** | 启动提速 **2.45×**，物理内存占用降低 **54.8%** |
-| **1,000,000 条记录冷打开** | 完整 WAL 重放：8.34 s / 6.68 GiB | **`.mhi` 封段快照映射**：**4.27 s** / **2.78 GiB** | 启动提速 **1.95×**，物理内存占用降低 **58.4%** |
-
-#### 并发组提交、多级缓存与本地推理演进
-
-| 模块 | 实测指标 | 详细报告 |
-| --- | --- | --- |
-| **并发组提交（Group Commit）** | 8 写者连续提交吞吐从 `254.3` 升至 **1,410.0 req/s（5.55×）**，`fsync` 次数从 5,120 合并至 **938**，P99 延迟从 `622.98 ms` 降至 **10.05 ms**；`SIGKILL` 强杀恢复版本零丢失 | [组提交报告](group-commit-results.md) |
-| **原文 LRU + 4 KiB 块缓存** | 内存热读 P50 **0.33 µs** / P95 **0.38 µs**（对比 SQLite 3.17 / 3.58 µs 快约 **9.5×**）；首次回放开启 4 KiB 块缓存后 P95 从 `9.08 µs` 降至 **0.62 µs**（命中率 **98.41%**） | [存储对照](storage-results.md) · [块缓存报告](storage-block-results.md) |
-| **`ggml-metal` C ABI 与打包蒸馏** | 相对 TorchScript 冷启动从 `70.60 s` 降至 **3.51–7.63 s**，80 对 Yuanbao 重排从 `10.70 s` 降至 **4.72 s**；409 轮对话写入 **34.85 s**，后台 L1 蒸馏追平从 `124.08 s`（31 次请求）降至 **54.41 s**（17 次打包请求） | — |
-| **清点原子项快照与重排早停** | 409 轮历史补建原子项快照后，相机清点筛选耗时从在线抽取的 `6.27 s` 降至 **0.035 ms**，整题端到端耗时从 `8.38–8.53 s`（64 对重排）降至 **2.65–2.80 s**（24 对早停）；新写入未追平记录自动增量在线补抽 | — |
-| **中文合成记忆与 LoCoMo 评测** | 21 道中文多分支/同义改写/记忆更正题 Top-3 全证据命中 **21/21（100%）**，Top-1 **18/21**，禁用旧版本误召回 **0 次**；同时保留 LoCoMo 1,986 题发言级召回与二叉树 Beam 对照 | [ScaNN 报告](scann-results.md) · [Yuanbao 报告](yuanbao-results.md) · [早期 Qwen 基线](qwen-results.md) · [中文逐题报告](results.md) · [LoCoMo 报告](locomo-results.md) · [Beam 对照](locomo-beam-results.md) |
-
----
-
-## 系统架构设计
+MemoryH 采用**主库权威 WAL + 异步派生视图旁库 + MVCC 快照隔离多阶段检索**的分层架构。所有派生索引（`.mhi` 封段文件、ScaNN 分区、`.memoryh-views-v2/` L1 摘要与清点原子项）均以主库不可变记录 ID 和修订号为唯一真源，支持损坏自愈与无损跨精度重编码。
 
 ### 1. 总体架构图
-
-MemoryH 采用**主库权威 WAL + 异步派生视图旁库 + 快照隔离多阶段检索**的分层架构。所有派生索引（`.mhi` 封段文件、ScaNN 分区、`.memoryh-views-v2/` L1 摘要与清点原子项）均以主库不可变记录 ID 和修订号为唯一真源，支持损坏自愈与跨精度重编码。
 
 ```mermaid
 flowchart TB
@@ -203,11 +387,9 @@ flowchart TB
     InvVerify -.-> Backends
 ```
 
----
-
 ### 2. 自适应多阶段检索与多跳取证流水线
 
-单次查询在同一个不可变读取快照上完成从规划、双路多粒度召回、证据窗重排、条件追索到上下文打包的全过程：
+单次查询在同一个不可变读取快照上完成从意图分流、多角度召回、证据窗重排、条件追索到逐字证据块打包的全过程：
 
 ```mermaid
 flowchart LR
@@ -227,201 +409,60 @@ flowchart LR
     Inv --> Pack
 ```
 
----
+### 3. 五大核心子系统设计要点
 
-### 3. 五大核心子系统详解
+1. **版本化持久存储与 MVCC 快照（`Store` / `SharedStore`）**
+   - **追加式段日志与崩溃自愈**：每个非空事务分配递增修订号并写入带 CRC32 的 `.mhl` 二进制段（默认目标 `64 MiB`），启动自动截断半帧并校验完整帧；段封存时原子生成 `MHIDX003` `.mhi` 内存映射索引（按 `64 KiB` 块首次访问惰性校验 CRC）。
+   - **机会式组提交与多级缓存**：并发写入时首个线程充当 Leader，自动合并等待队列中最多 `64` 个请求或 `1 MiB` 负载共享一次 `fsync`（单写者零等待）；冷读按段偏移排序批量 `pread`，配合字节预算原文 LRU（默认 `16 MiB`）与可选 `4 KiB` 对齐块缓存降低随机 I/O。
 
-#### （1）版本化持久存储与 MVCC 快照层（`Store` / `SharedStore`）
-- **追加式段日志与崩溃恢复（`log.rs`、`format.rs`）**：每次非空事务分配递增修订号，将记录原文、逻辑键、前驱版本与可选向量写入带长度与 CRC32 校验的二进制帧（默认单段目标 `64 MiB`）。启动恢复自动截断末尾未写完整的半帧，并对完整帧校验失败显式报告损坏。
-- **可追溯记忆版本语义（`lib.rs`）**：每条记忆由逻辑键 `key` 和永不复用的不可变 `id` 标识。`Replace` 与 `Retract` 强制校验 `expected_id`，杜绝并发覆盖丢失；支持 `get_at(key, revision)` 时点查询、`get_by_id(id)` 历史原文读取及 `visit_mutations_since(RevisionCursor)` 增量订阅。
-- **无定时器机会式组提交（`group.rs`）**：多线程克隆 `SharedStore` 并发写入时，首个写者直接充当本批 Leader，自动合并等待队列中最多 `64` 个请求或 `1 MiB` 负载共享一次 `fsync`；单写者零等待立即落盘，所有调用方在磁盘同步且快照发布后才收到各自的独立修订号。
-- **`.mhi` 封段索引与双层缓存（`checkpoint.rs`、`cache.rs`）**：段文件封存时原子生成 `MHIDX003` 内存映射索引（含紧凑倒排表与 WAL 向量偏移，按 `64 KiB` 块首次访问惰性校验 CRC），活跃段增量保存在 `im` 写时复制结构中以提供零拷贝读取快照。冷读按段号与文件偏移排序批量 `pread`，配合字节预算原文 LRU（默认 `16 MiB`）与可选 `4 KiB` 对齐块缓存降低随机 I/O。
+2. **混合召回索引（实体继承 BM25 + WAL SQ8 + ScaNN）**
+   - **会话实体继承 BM25**：对话轮次键自动向前追溯 16 轮内最近 8 条发言，最多继承 12 个专名/引号词/型号锚点以 `0.25×` 词频计入倒排；前序轮次发生更正或撤回时自动同步重算。
+   - **双层向量索引**：`≤ 19,999` 活跃向量常驻每维 1 字节 INT8 码，利用 ARM64 NEON `sdot` 与双侧量化残差上界筛选候选后回读 WAL 映射做 FP32 精确复算；`≥ 20,000` 向量后台构建 Google ScaNN k-means 分区索引（十万级以上自动启用 AH 候选与 BF16 重排），新写入实时点积可见并按 `50 ms` 窗口后台增量合并。
 
-#### （2）混合召回索引层（BM25 + 会话实体继承 + SQ8 + ScaNN）
-- **带上下文锚点的 Block-Max BM25（`retrieval/context.rs`、`block_max.rs`）**：使用 Unicode 规范化与 Rust `jieba-rs` 分词（保留连续字母数字型号与编号）。对话轮次键（如 `D1:11`）自动向前追溯 16 轮内最近 8 条发言，最多继承 12 个专名/引号词/型号锚点并以 `0.25×` 词频计入 BM25，解决代词与省略指代漏召；前序轮次发生更正或撤回时自动同步重算受影响倒排。
-- **WAL 支撑的无损 SQ8 向量扫描（`retrieval/rows/sq8.rs`）**：活跃向量 `≤ 19,999` 条时，内存仅常驻每维 1 字节的 INT8 量化码及每行步长、范数和量化残差。查询利用 ARM64 NEON `sdot` 指令计算 INT8 点积，结合查询与文档双侧残差计算余弦上界，仅对理论上可能进入 Top-K 或打平的候选回读 WAL 映射做 FP32 精确复算，兼顾 1/4 内存占用与精确召回。
-- **后台异步 ScaNN 分区索引（`retrieval/scann/`、`native/scann/bridge.cc`）**：活跃向量达到 `20,000` 条起后台构建 Google ScaNN k-means 分区索引（十万级以上自动启用非对称哈希 AH 候选与 BF16 重排）。运行期新提交向量立即参与精确点积，后台按 `50 ms` 窗口合并构建增量索引，累计增删达 `max(512, 主索引规模/8)` 时平滑切换新主索引，全程受同一 MVCC 快照过滤。
+3. **后台双粒度蒸馏与动态时间线组卡（`qwen/distilled/`）**
+   - **版本锚定的 L1 摘要与原子项快照**：后台 `Distiller` 通过 `RevisionCursor` 增量打包最多 4 窗 / 32 轮会话，在 GBNF 强约束下提取带原句行号引文的**事件、关系、偏好、限期计划（含 `limit_quote`）**，并同步抽取紧凑六元组**清点原子项快照**（减少约 32.5% 输出 token）。
+   - **实时核验动态组卡**：首跳按快照即时拼装最多 3 张（每张 ≤ 10 行 / 320 tokens）的 **As-Of 偏好时间线**、**实体全景卡**与**宽域事件时间线**，逐行对照当前主库可见性与 `question_date` 过滤过期信息。
 
-#### （3）后台双粒度蒸馏与动态时间线组卡（`qwen/distilled/`）
-- **版本锚定的 L1 摘要抽取**：后台 `Distiller` 通过 `RevisionCursor` 订阅主库新事务（单轮写入静默 1 秒或最多 4 秒启动，批量 `ingest` 结束立即唤醒），将短会话打包为最多 4 窗 / 32 轮的请求，使用 GBNF 语法或严格 JSON Schema 提取最多 240 字的**事件（Episodic）、关系（Relation）、偏好（Preference）和限期计划（Foresight）**。每条摘要必须引用窗口内可核验的原句行号，限期计划还须逐字引用时间界限原文（`limit_quote`）。
-- **六字段清点原子项快照（`qwen/splitter/atoms.rs`）**：后台同步按原文版本抽取实体、持有人、动作状态、类别与发生日期引文并编码为紧凑六元组（相对 JSON 对象减少约 32.5% 输出 token），持久化断点后重开直接复用。
-- **查询时动态组卡（`rollup.rs`）**：针对跨期归纳、个性化建议与点名实体的查询，引擎在首跳基于固定快照即时拼装最多 3 张、每张最多 10 行 / 320 tokens 的临时卡——包括 **As-Of 偏好时间线**、**实体全景卡**与**宽域事件时间线**。卡内每一行均实时对照主库当前可见版本、撤回状态与 `question_date` 逐行核验，杜绝过期派生信息污染。
+4. **证据窗重排、条件多跳与预算化交付（`yuanbao/`、`hop.rs`、`delivery.rs`）**
+   - **证据窗与共享前缀重排**：超 512-token 长文保留开头最多 48 tokens 并按查询词密度截取核心窗口（线索分散时补打互补窗取最高分），同问题候选共享一次指令与问题前缀 KV。
+   - **级联早停与有据多跳**：本地重排首批最多 24 条；仅请求量 `≤ 16` 的单事实查询可用高置信命中跳过后续打分，非聚合查询在至少 `min(k, 4)` 条不同原文获正分且各子问均命中正分原文后跳过扩展重排，清点查询采用独立来源核验条件，未打分候选结合 BM25 与向量融合排名排序。缺桥接事实时先核验已读锚点真实存在，再发起最多 2–3 跳追索。
+   - **逐字证据块打包（`DeliveryBlock`）**：先为 Top-K 锚点分配预算（超长轮次保留开头与命中片段并以省略号标明截取），随后在同会话可见的 `±1/±2` 轮中优先补齐短空洞与短发言（可附短篇会话首轮），在默认 `4,096` tokens 总预算内保留 `anchor_ids` 与 `source_ids` 溯源。
 
-#### （4）证据窗重排、条件多跳与逐字交付（`yuanbao/`、`hop.rs`、`delivery.rs`）
-- **长文证据窗与共享前缀重排（`yuanbao/windows.rs`）**：Yuanbao-0.6B 以最末有效 token 的 `yes − no` logit 差打分。超过 512-token 预算的长文保留开头最多 48 tokens，并按查询词与规划关键词密度选取核心窗口；线索分散时自动补打一个互补窗取最高分。整题与各子问候选合批送入 GPU，每个问题仅预填一次指令与问题前缀 KV。
-- **级联预算与证据饱和早停**：单点查找先打粗排前 16–24 条，若高置信原话已覆盖问题核心词与数字标识或正分原话已饱和则立即早停，证据不足再扩展至 64 条。
-- **有根据的串行多跳（`hop.rs`）**：非清点题遇到桥接事实缺失或子问得分悬殊时启动追索（默认总跳数 `2`，可配 `MEMORYH_MAX_HOPS=3`）。追问锚点必须先在已读原文或有效摘要中核验存在，防止模型幻觉发散。
-- **Token 预算化逐字证据块交付（`delivery.rs`）**：默认 `OriginalsOnly` 模式严格交付原文（即使 L1 摘要或时间线卡胜出，也自动展开为其背后得分最高的原始发言）；`Hybrid` 模式允许胜出摘要或合并时间线卡直接进入结果。胜出对话轮次自动合并同会话可见的 `[n-2, n-1, n, n+1]` 邻轮上下文，在默认 `4,096` tokens 预算内输出带 `anchor_ids` 与 `source_ids` 溯源的 `DeliveryBlock`。
-
-#### （5）可插拔跨平台推理与四角色路由层（`qwen/mps/`、`adapters.rs`、`llm/`）
-- **原生 GPU / CPU 推理**：`scripts/prepare-qwen-ggml.py` 在 macOS 构建 `ggml-metal`、在 Linux 构建 `ggml-cuda` 进程内动态库（`libmemoryh-ggml-ffi`），支持按设备自动调整物理微批（Metal 默认 512，CUDA 默认 2,048）与多实例并发；同时完整保留 CPU ONNX Runtime 路径与每库 2,048 条原文 BPE 缓存。
-- **四角色独立路由与前台优先调度（`ModelRouter`）**：`Plan`、`FollowUp`、`Inventory`、`Distill` 四个角色可共享本机 2B 模型，也可按角色分别路由到云端大模型（OpenAI / Gemini / DeepSeek / OpenRouter）、局域网推理池（vLLM / SGLang / Ollama）或宿主回调函数。当后台任务与前台检索共用本机 GPU 时，后台蒸馏在前台活跃期间自动暂停投递新任务，保障在线查询低延迟。
+5. **跨平台推理与前台优先调度（`qwen/mps/`、`adapters.rs`、`llm/`）**
+   - 原生动态库 `libmemoryh-ggml-ffi` 自动适配 Metal（默认微批 512）与 CUDA（默认微批 2,048），并保留 CPU ONNX Runtime 路径与每库 2,048 条 BPE 缓存；前台查询活跃时自动暂停投递后台蒸馏新任务以保障在线低延迟。
 
 ---
 
-### 4. 源码目录结构
+## 跨平台推理与模型路由
 
-```text
-MemoryH/
-├── src/
-│   ├── lib.rs                 # Store 核心入口、Memory/Mutation/Record 定义与事务提交流程
-│   ├── log.rs / format.rs     # 追加式二进制段日志 (.mhl)、CRC32 帧编解码与段轮转恢复
-│   ├── group.rs               # SharedStore 无定时器机会式组提交与并发快照发布
-│   ├── checkpoint.rs          # 封段内存映射索引 (.mhi MHIDX003) 构建与 64 KiB 惰性校验
-│   ├── cache.rs               # 字节预算原文 LRU 缓存与 4 KiB 对齐磁盘块缓存
-│   ├── journal.rs             # RevisionCursor 按段偏移增量遍历历史提交
-│   ├── retrieval/             # 混合召回内核：Jieba Block-Max BM25、实体继承、WAL SQ8、ScaNN 桥接
-│   ├── qwen/                  # QwenStore 全链路：拆问规划、L1 蒸馏与组卡、Yuanbao 证据窗重排、
-│   │                          # 条件多跳 (hop.rs)、清点核验、逐字交付块 (delivery.rs) 与四角色 LLM 路由
-│   ├── bge.rs                 # 可选轻量级中文 BGE-small-zh-v1.5 CPU ONNX 存储封装
-│   └── python.rs              # PyO3 原生扩展模块 (memoryh_store)
-├── native/scann/              # Google Research ScaNN C++ 分区/AH/BF16 桥接层 (bridge.cc)
-├── scripts/                   # 模型准备 (GGML Metal/CUDA, ONNX)、ScaNN/ORT 构建与基准评测套件
-├── examples/                  # Rust 原生评测与工具入口 (qwen_benchmark, qwen_reindex, group_commit 等)
-└── tests/                     # 存储事务一致性、崩溃恢复、HTTP 路由与中文记忆开发集测试
-```
+`QwenModels::load` 支持通过环境变量或 `ModelRouter` 接口独立编排**编码器**、**重排器**及四个**结构化生成角色**：
 
----
-
-## 快速开始与集成指南
-
-### 一键复测与本地模型准备
-
-环境要求：**Rust 1.89+**、**Python 3.12+**、**uv**、**git** 与系统 C++ 工具链（macOS Xcode Command Line Tools 或 Linux GCC/Clang）。
-
-在 Apple Silicon 上从仓库根目录执行以下命令，脚本会自动校验并按需下载固定快照的三套模型（`Qwen3.5-2B` Q4_K_M、`Qwen3-Embedding-0.6B`、`Yuanbao-Reranker-0.6B`），构建 `llama.cpp`、ScaNN 动态库与 ONNX Runtime，并运行全部 21 道中文多分支与更正回归题：
-
-```sh
-python3 scripts/benchmark-scann.py
-```
-
-如需构建进程内 `ggml-metal`（macOS）或 `ggml-cuda`（Linux）Q8_0 加速包并启动本机拆问服务：
-
-```sh
-# 1. 构建原生 GGML Q8_0 编码器、Yuanbao 重排器与 libmemoryh-ggml-ffi 动态库（默认输出至 target/qwen-ggml-q8/）
-uv run --script scripts/prepare-qwen-ggml.py
-export MEMORYH_ENCODER_MPS_DIR="$PWD/target/qwen-ggml-q8"
-export MEMORYH_YUANBAO_MPS_DIR="$PWD/target/qwen-ggml-q8"
-
-# 2. 在独立终端启动本机四槽 Qwen3.5-2B 规划与蒸馏服务（默认监听 127.0.0.1:8080）
-target/scann-eval/deps/llama/llama-server \
-  -m target/memoryh-models/splitter/Qwen3.5-2B-Q4_K_M.gguf \
-  -a memoryh-qwen3.5-2b --host 127.0.0.1 --port 8080 \
-  -ngl 99 -fa on -t 2 -tb 2 -np 4 -c 8192 --reasoning off --cache-prompt --cache-ram 64
-```
-
----
-
-### 本地 Qwen 检索
-
-通过 `QwenStore` 接入完整的版本化记忆写入、更正、时间感知检索与逐字证据交付块：
-
-```rust
-use memoryh::{Memory, Mutation, Options};
-use memoryh::qwen::{QueryContext, QwenModels, QwenStore, session_date};
-
-fn search(runtime: &std::path::Path) -> memoryh::Result<()> {
-    let models = QwenModels::load(
-        "target/memoryh-models/qwen",
-        "target/memoryh-models/yuanbao",
-        runtime,
-        2,
-    )?;
-    let store = QwenStore::open("memoryh-data", Options::default(), models)?;
-
-    // 写入与原子更正：旧版本自动从当前召回隐藏，仍可用 get_by_id 审计
-    store.apply(&[Mutation::Put(Memory {
-        id: "coffee-v1".into(),
-        key: "prefs.coffee".into(),
-        source: "2026-06-10 对话 12".into(),
-        body: "午后喝低咖啡因拿铁。".into(),
-    })])?;
-
-    // 普通检索（默认返回 Top 3，清点题默认 Top 5；可用 retrieve_top_k 指定 K）
-    for hit in store.retrieve("下午怕睡不着，咖啡怎么点？")? {
-        println!("[{}] {}", hit.memory.source, hit.memory.body);
-    }
-
-    // 带提问日期的时间推理检索，并获取打包好邻轮上下文的 DeliveryBlock
-    let context = QueryContext {
-        question_date: session_date("2026-06-20"),
-        ..Default::default()
-    };
-    let (hits, profile) = store.retrieve_profiled_with_context("十天前我聊过什么饮品偏好？", 5, &context)?;
-    println!("命中 {} 条原文，生成 {} 个交付块", hits.len(), profile.delivery_blocks.len());
-    Ok(())
-}
-```
-
-- **大批量导入**：使用 `store.ingest(&mutations)`（以 128 条窗口流水线重叠编码与 WAL 追加）；需要整批强原子性时使用 `store.apply(&mutations)`。
-- **交付模式切换**：默认 `EvidenceMode::OriginalsOnly` 仅交付逐字原话；传入 `EvidenceMode::Hybrid` 可在 `store.retrieve_with_options(question, Some(k), &context, EvidenceMode::Hybrid)` 中直接接收胜出的 L1 摘要或跨会话时间线组卡。
-- **跨后端/跨精度迁移重编码**：在 BGE、CPU INT8、Metal FP16 或 GGML Q8_0 向量空间之间切换时，关闭源库后按原事务顺序无损重编码：
-  ```sh
-  cargo run --locked --release --features qwen --example qwen_reindex -- \
-    "$SOURCE_STORE" "$OUTPUT_PARENT" target/memoryh-models/qwen \
-    target/memoryh-models/yuanbao "$ONNX_RUNTIME_LIB"
-  ```
-
----
-
-### Python 绑定
-
-在虚拟环境中编译安装 `memoryh_store` 扩展，即可在 Python 宿主中直接调用 `QwenStore` 并按角色注入自定义生成/编码/重排回调：
-
-```sh
-maturin develop --release --features python,qwen,pyo3/extension-module
-```
-
-```python
-from memoryh_store import QwenStore
-
-store = QwenStore(
-    "memoryh-data",
-    "target/memoryh-models/qwen",
-    "target/memoryh-models/yuanbao",
-    ort_library_path,
-    callbacks={
-        "plan": ("remote_api", host_generate),
-        "followup": ("remote_api", host_generate),
-    },
-)
-try:
-    # 直接获取拼接好同会话可见邻轮的阅读器证据块
-    blocks = store.search_blocks("我最近有哪些饮食习惯调整？", k=5, question_date="2026-06-20")
-finally:
-    store.close()
-```
-
----
-
-### 切换生成模型与分离式推理部署
-
-`QwenModels::load` 支持通过环境变量或 `ModelRouter` 编程接口独立配置**编码器**、**重排器**及四个**结构化生成角色**：
-
-| 角色 / 组件 | 环境变量前缀 | 发送给服务端的数据与职责 |
+| 角色 / 组件 | 环境变量前缀 | 核心职责 |
 | --- | --- | --- |
-| `Plan` | `MEMORYH_PLAN_*` | 用户问题、提问日期；输出子问拆分、检索关键词与清点筛选条件 |
-| `FollowUp` | `MEMORYH_FOLLOWUP_*` | 用户问题与当前已读证据摘录；判断是否需要下一跳追问 |
-| `Inventory` | `MEMORYH_INVENTORY_*` | 清点问题、未命中快照的候选原句与日期；执行在线实体抽取与归并 |
-| `Distill` | `MEMORYH_DISTILL_*` | 带编号的会话窗口原句与日期；后台抽取 L1 摘要与清点原子项 |
-| 推理与全局兜底 | `MEMORYH_REASONER_*` / `MEMORYH_LLM_*` | `REASONER` 覆盖 `Plan` + `FollowUp`；`LLM` 作为全部四个角色的默认后端 |
-| 独立编码 / 重排 | `MEMORYH_EMBED_*` / `MEMORYH_RERANK_*` | 对接 `/v1/embeddings` 与 `vllm_completions` / `sglang` / `rerank_score` 服务 |
+| `Plan` | `MEMORYH_PLAN_*` | 解析用户问题与提问日期，输出子问拆分、检索关键词与清点过滤条件 |
+| `FollowUp` | `MEMORYH_FOLLOWUP_*` | 基于当前已读证据判断是否缺失桥接事实并生成下一跳追问 |
+| `Inventory` | `MEMORYH_INVENTORY_*` | 对清点题未命中快照的新增候选原句执行在线实体抽取与归并 |
+| `Distill` | `MEMORYH_DISTILL_*` | 后台对新增会话窗口抽取 L1 结构化摘要与清点原子项 |
+| 推理 / 全局兜底 | `MEMORYH_REASONER_*` / `MEMORYH_LLM_*` | `REASONER` 同时覆盖 `Plan` + `FollowUp`；`LLM` 作为全部四角色默认后端 |
+| 独立编码 / 重排 | `MEMORYH_EMBED_*` / `MEMORYH_RERANK_*` | 对接远程 `/v1/embeddings` 与 `vllm_completions` / `sglang` / `rerank_score` 服务 |
 
-#### 常见部署示例
+### 常见部署拓扑示例
 
-1. **混合路由（本机 2B 负责高频蒸馏与清点，云端模型负责拆问与多跳推理）**：
+1. **端云混合路由（本机 2B 负责高频蒸馏与清点，云端大模型负责复杂拆问与多跳追问）**：
    ```sh
    export MEMORYH_REASONER_BASE_URL=https://api.openai.com/v1
    export MEMORYH_REASONER_MODEL=gpt-4.1-mini
    export MEMORYH_REASONER_API_KEY="$OPENAI_API_KEY"
    ```
+
 2. **本机 Ollama / vLLM / SGLang 统一接管四个生成角色**：
    ```sh
    export MEMORYH_LLM_BASE_URL=http://127.0.0.1:11434/v1
    export MEMORYH_LLM_MODEL=qwen3:14b
    export MEMORYH_LLM_DIALECT=local_compat
    ```
-3. **多存储节点共享远程推理池（本地仅需保留两个 `tokenizer.json` 与 ScaNN 动态库）**：
+
+3. **多存储节点共享远程推理池（存储节点仅需两个 `tokenizer.json` 与 ScaNN 动态库）**：
    ```sh
    export MEMORYH_EMBED_BASE_URL=https://embed.example/v1
    export MEMORYH_EMBED_MODEL=Qwen/Qwen3-Embedding-0.6B
@@ -434,22 +475,30 @@ finally:
    export MEMORYH_DISTILL_CONCURRENCY=16
    ```
 
-Rust 宿主同样可通过 `ModelRouter` 或 `CallbackAdapter` 精确注入：
+在 Rust 宿主中通过 `ModelRouter` 编程式配置混合路由：
 
 ```rust
 use memoryh::qwen::llm::{Dialect, HttpAdapter, LlmRole, ModelRouter, ProviderConfig};
 use std::sync::Arc;
 
-let mut cloud = ProviderConfig::new("https://api.openai.com/v1", "gpt-4.1-mini", Dialect::CloudOpenAiCompat)?;
+let mut cloud = ProviderConfig::new(
+    "https://api.openai.com/v1",
+    "gpt-4.1-mini",
+    Dialect::CloudOpenAiCompat,
+)?;
 cloud.api_key = Some(std::env::var("OPENAI_API_KEY")?);
 let reasoner = Arc::new(HttpAdapter::new(cloud)?);
+
 let router = ModelRouter::new(HttpAdapter::local("127.0.0.1:8080".parse()?)?)
     .with_role(LlmRole::Plan, reasoner.clone())
     .with_role(LlmRole::FollowUp, reasoner);
 let models = models.with_llm_router(router);
 ```
 
-#### 常用检索与资源调优参数
+<details>
+<summary><b>⚙️ 展开查看检索预算调优环境变量与跨精度迁移工具</b></summary>
+
+#### 检索与并发调优参数
 
 | 环境变量 | 默认值 | 作用说明 |
 | --- | --- | --- |
@@ -462,60 +511,76 @@ let models = models.with_llm_router(router);
 | `MEMORYH_ENCODER_INSTANCES` / `MEMORYH_RERANKER_INSTANCES` | `2` / `2` | 本机并发编码 / 重排模型槽位上限 |
 | `MEMORYH_DISTILL_CONCURRENCY` / `MEMORYH_INVENTORY_CONCURRENCY` | `2` / 本地 `2`（远程 `8`） | 远程蒸馏与清点角色并发请求配额（范围 `1–64`） |
 
----
+#### 跨后端 / 跨精度无损重编码迁移
 
-### 基础存储引擎与中文 BGE
+当在 BGE、CPU INT8、Metal FP16 或 GGML `Q8_0` 不同向量空间之间切换时，可在关闭源库后按原事务顺序无损重编码：
 
-不启用外部模型服务时，`memoryh::Store` 可直接作为零外部依赖的嵌入式关键词 + 调用方自定义向量引擎使用；启用 `--features bge` 则提供纯 CPU 的 `BgeStore`（`bge-small-zh-v1.5`）：
-
-```rust
-use memoryh::{Memory, Mutation, Options, Query, SearchMethod, SearchOptions, Store};
-
-fn main() -> memoryh::Result<()> {
-    let mut store = Store::open("memoryh-data", Options::default())?;
-    store.apply(&[Mutation::Put(Memory {
-        id: "coffee-v1".into(),
-        key: "preferences.coffee".into(),
-        source: "2026-11-25 conversation".into(),
-        body: "拿铁用无糖豆奶".into(),
-    })])?;
-    let query = Query { text: "无糖豆奶", embedding: None };
-    let hits = store.retrieve(&[query], &SearchOptions::default(), SearchMethod::Keywords)?;
-    println!("{hits:?}");
-    Ok(())
-}
+```sh
+cargo run --locked --release --features qwen --example qwen_reindex -- \
+  "$SOURCE_STORE" "$OUTPUT_PARENT" target/memoryh-models/qwen \
+  target/memoryh-models/yuanbao "$ONNX_RUNTIME_LIB"
 ```
 
-运行全套单元测试与集成测试：
+</details>
+
+---
+
+## 目录结构
+
+```text
+MemoryH/
+├── src/
+│   ├── lib.rs                 # Store 核心入口、Memory/Mutation/Record 定义与 MVCC 事务流
+│   ├── log.rs / format.rs     # 追加式二进制段日志 (.mhl)、CRC32 帧编解码与崩溃截断恢复
+│   ├── group.rs               # SharedStore 无定时器机会式组提交与并发快照发布
+│   ├── checkpoint.rs          # 封段内存映射索引 (.mhi MHIDX003) 构建与 64 KiB 惰性校验
+│   ├── cache.rs               # 字节预算原文 LRU 缓存与 4 KiB 对齐磁盘块缓存
+│   ├── journal.rs             # RevisionCursor 按段偏移增量遍历历史提交
+│   ├── retrieval/             # 混合召回内核：Jieba Block-Max BM25、实体继承、WAL SQ8、ScaNN 桥接
+│   ├── qwen/                  # QwenStore 全链路：拆问规划、L1 蒸馏与组卡、Yuanbao 证据窗重排、
+│   │                          # 条件多跳 (hop.rs)、清点核验、逐字交付块 (delivery.rs) 与四角色路由
+│   ├── bge.rs                 # 可选轻量级中文 BGE-small-zh-v1.5 CPU ONNX 存储封装
+│   └── python.rs              # PyO3 原生扩展模块 (memoryh_store)
+├── native/scann/              # Google Research ScaNN C++ 分区/AH/BF16 桥接层 (bridge.cc)
+├── scripts/                   # 模型准备 (GGML Metal/CUDA, ONNX)、原生库编译与自动化评测脚本
+├── examples/                  # Rust 原生基准与运维工具 (qwen_benchmark, qwen_reindex, group_commit 等)
+└── tests/                     # 事务一致性、强杀恢复、HTTP 推理路由与中文记忆开发集测试
+```
+
+---
+
+## 测试与基准复现
+
+运行全套 Rust 单元测试与集成测试：
 
 ```sh
 cargo test --locked --all-features
 ```
 
----
+<details>
+<summary><b>🔬 展开查看全部基准测试复现命令（LongMemEval-S / V2 / LoCoMo / 存储微基准）</b></summary>
 
-## 复现全部基准测试
+### 1. LongMemEval-S
 
-### LongMemEval-S
+- **EverOS 协议 500 题端到端评测（最新 93.6% 路线，常驻 Metal 进程 + 逐字交付块）**：
+  ```sh
+  export MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-resident"
+  uv run --script scripts/prepare-qwen-ggml.py
+  python3 scripts/longmemeval-everos-retrieve.py --prepare-only
+  python3 scripts/longmemeval-everos-supervise.py
+  # 实时查看评测进度面板（http://127.0.0.1:8766/everos）
+  python3 scripts/longmemeval-progress.py --out target/lme-qwen-main --port 8766
+  ```
 
-1. **EverOS 协议 500 题端到端评测（最新 93.6% 路线，常驻 Metal 进程 + 逐字交付块）**：
-   ```sh
-   export MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-resident"
-   uv run --script scripts/prepare-qwen-ggml.py
-   python3 scripts/longmemeval-everos-retrieve.py --prepare-only
-   python3 scripts/longmemeval-everos-supervise.py
-   # 实时查看进度页（http://127.0.0.1:8766/everos）
-   python3 scripts/longmemeval-progress.py --out target/lme-qwen-main --port 8766
-   ```
-2. **官方 cleaned 500 题会话级评测（`QwenStore` Top 5 完整会话 + GPT-4o Chain-of-Note）**：
-   ```sh
-   RUN_DIR=target/lme-qwen-main
-   uv run --script longmemeval_qwen.py --data "$LME_DIR/longmemeval_s_cleaned.json" --official-dir "$LME_DIR" --out "$RUN_DIR"
-   uv run --script longmemeval_qwen.py --data "$LME_DIR/longmemeval_s_cleaned.json" --official-dir "$LME_DIR" --out "$RUN_DIR" --follow-qa --budget 45
-   ```
-   早期 BGE + FTS5 / 语义二叉树对照可使用 `longmemeval_benchmark.py` 与 `longmemeval_qa.py` 复现，详见 [早期报告](longmemeval-results.md)。
+- **官方 cleaned 500 题会话级评测（`QwenStore` Top 5 完整会话 + GPT-4o Chain-of-Note）**：
+  ```sh
+  RUN_DIR=target/lme-qwen-main
+  uv run --script longmemeval_qwen.py --data "$LME_DIR/longmemeval_s_cleaned.json" --official-dir "$LME_DIR" --out "$RUN_DIR"
+  uv run --script longmemeval_qwen.py --data "$LME_DIR/longmemeval_s_cleaned.json" --official-dir "$LME_DIR" --out "$RUN_DIR" --follow-qa --budget 45
+  ```
+  早期 BGE + FTS5 / 语义二叉树对照可使用 `longmemeval_benchmark.py` 与 `longmemeval_qa.py` 复现，详见 [早期报告](longmemeval-results.md)。
 
-### LongMemEval-V2 Small
+### 2. LongMemEval-V2 Small
 
 支持 Web（240 题）与 Enterprise（211 题）多模态轨迹状态检索及官方 LAFS Gain 榜单对比：
 
@@ -526,7 +591,7 @@ done
 python longmemeval_v2.py compare
 ```
 
-### 中文开发集、LoCoMo 与存储微基准
+### 3. 中文定向用例、LoCoMo 与存储 / 百万向量微基准
 
 ```sh
 # 中文日期、比较、建议与清点定向用例验证
@@ -553,8 +618,12 @@ for mode in dense sq8; do
 done
 ```
 
+</details>
+
 ---
 
-## 开源协议
+## 贡献与开源协议
+
+欢迎提交 Issue 与 Pull Request 参与共建！在提交代码前请确保通过 `cargo test --locked --all-features` 验证。
 
 本项目基于 [MIT License](LICENSE) 开源。
