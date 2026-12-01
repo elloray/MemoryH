@@ -1182,6 +1182,41 @@ fn online_inventory_checks_state_and_grounded_day_against_the_same_filter() {
 }
 
 #[test]
+fn dated_premise_grounds_each_items_date_in_its_own_sentence() {
+    let filters = atoms::filters(
+        "April",
+        &json!([{"subject":"user","topics":["craft"],"states":["completed"],
+        "time_quote":"April","from":"2024-04-01","until":"2024-04-30"}]),
+    );
+    let text = "user: I made a bowl on 2024-03-31. I displayed the vase beside the bowl. I made a vase on 2024-04-01.";
+    with_model(
+        |request| {
+            let payload = input(request);
+            assert_eq!(payload["passages"].as_array().unwrap().len(), 1);
+            assert_eq!(payload["passages"][0]["text"], text);
+            answer(json!({"facts":[[0,["bowl"],"completed","2024-03-31",0],
+                               [0,["vase"],"completed","2024-04-01",0]]}))
+        },
+        |splitter| {
+            let result = splitter.extract_chunk(
+                InventoryQuery {
+                    question: "April",
+                    filters: &filters,
+                },
+                text,
+                "A",
+                None,
+                Instant::now() + Duration::from_secs(3),
+            );
+            assert_eq!(result.facts.len(), 1);
+            assert_eq!(result.facts[0].label, "vase");
+            assert_eq!(result.facts[0].event_day, session_date("2024-04-01"));
+            assert!(!result.facts[0].quote.contains("bowl"));
+        },
+    );
+}
+
+#[test]
 fn weak_user_representatives_enter_before_repeat_turns_and_assistants() {
     let records: Vec<_> = (0..24)
         .map(|i| {
@@ -1304,7 +1339,11 @@ fn escaped_passages_split_before_their_combined_wire_size_exceeds_the_limit() {
             day: session_date("2024-03-01"),
         })
         .collect::<Vec<_>>();
-    assert_eq!(InventoryChunk::batches(&chunks), [0..2, 2..4]);
+    assert_eq!(InventoryChunk::batches(&chunks, |_| false), [0..2, 2..4]);
+    assert_eq!(
+        InventoryChunk::batches(&chunks, |i| i == 1),
+        [0..1, 1..2, 2..4]
+    );
 }
 
 #[test]
