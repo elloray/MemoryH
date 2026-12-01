@@ -111,6 +111,14 @@ impl QueryContext {
 
 pub(super) use crate::retrieval::context::turn;
 
+pub(super) fn session_key(record: &Record) -> &str {
+    let key = record.memory.key.as_str();
+    turn(key).map_or(key, |(s, _, _)| s)
+}
+
+pub(super) const DELIVERY_OFFSETS: &[i64] = &[-1, 1, -2, 2];
+pub(super) const INVENTORY_HEAD: usize = 20;
+
 pub(super) fn offset_keys(key: &str, offsets: &'static [i64]) -> impl Iterator<Item = String> {
     turn(key).into_iter().flat_map(move |(session, n, width)| {
         offsets
@@ -333,10 +341,10 @@ pub(super) fn reserve_aspects(
     pinned: &[usize],
     ids: &[String],
     groups: &HashMap<String, Vec<String>>,
-) {
+) -> Vec<usize> {
     let end = order.len().min(k);
-    if end == order.len() || aspects.is_empty() {
-        return;
+    if end == 0 || aspects.is_empty() {
+        return pinned.to_vec();
     }
     // Carry a removed summary's score to its first delivered source, or a removed
     // source's score to its delivered summary. All indices here survived as-of selection.
@@ -406,6 +414,81 @@ pub(super) fn reserve_aspects(
             order.swap(slot, end);
         }
     }
+    reserved
+}
+
+/// Keep independent facts and reserved aspect/hop evidence. Fill remaining slots
+/// from uncovered delivery windows, preserving the calibrated order within each tier.
+pub(super) fn pack_anchors(
+    order: &mut Vec<usize>,
+    records: &[Record],
+    facts: &std::collections::BTreeMap<String, BTreeSet<String>>,
+    protected: &[usize],
+    k: usize,
+) -> usize {
+    let slots = k.min(INVENTORY_HEAD);
+    // A caller asking for a longer ranked list still gets its full selection.
+    let candidates = if k > slots {
+        &order[..k.min(order.len())]
+    } else {
+        order.as_slice()
+    };
+    let mut counts = HashMap::<&str, usize>::new();
+    let mut neighbors = HashSet::new();
+    let mut covered = HashSet::new();
+    let mut third = Vec::new();
+    let mut adjacent = Vec::new();
+    let mut selected = Vec::new();
+    for &i in candidates {
+        if selected.len() == slots {
+            break;
+        }
+        let m = &records[i].memory;
+        let labels = facts.get(&m.id);
+        let independent = protected.contains(&i)
+            || labels.is_some_and(|fs| fs.iter().any(|f| !covered.contains(f)));
+        if let Some((s, _, _)) = turn(&m.key) {
+            let count = counts.entry(s).or_default();
+            if !independent {
+                if *count >= 3 {
+                    continue;
+                }
+                if neighbors.contains(&m.key) {
+                    adjacent.push((i, s));
+                    continue;
+                }
+                if *count == 2 {
+                    third.push((i, s));
+                    continue;
+                }
+            }
+            *count += 1;
+            neighbors.extend(offset_keys(&m.key, DELIVERY_OFFSETS));
+        }
+        selected.push(i);
+        covered.extend(labels.into_iter().flatten());
+    }
+    // If distinct sessions run out, admit a third uncovered anchor before
+    // spending any remaining slots on already-covered adjacent turns.
+    for (i, s) in third.into_iter().chain(adjacent) {
+        if selected.len() == slots {
+            break;
+        }
+        let count = counts.get_mut(s).unwrap();
+        if *count < 3 {
+            *count += 1;
+            selected.push(i);
+        }
+    }
+    let count = if k > slots {
+        candidates.len()
+    } else {
+        selected.len()
+    };
+    let admitted: HashSet<_> = selected.iter().copied().collect();
+    selected.extend(order.iter().copied().filter(|i| !admitted.contains(i)));
+    *order = selected;
+    count
 }
 
 /// Preserve a channel winner corroborated near the top of the other channel.
@@ -777,6 +860,32 @@ mod tests {
         let mut order = vec![0, 4, 1, 2, 3, 5];
         diversify(&mut order, &records, &scores, 4);
         assert_eq!(order, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn aggregate_slots_keep_novel_facts_then_uncovered_windows_across_the_score_boundary() {
+        let rows = originals(&[
+            "S:0", "S:1", "S:2", "S:5", "S:8", "S:11", "S:12", "U:0", "legacy",
+        ]);
+        let facts = [
+            (0, "first"),
+            (1, "first"),
+            (2, "second"),
+            (5, "third"),
+            (6, "fourth"),
+        ]
+        .into_iter()
+        .map(|(i, f)| (rows[i].memory.id.clone(), BTreeSet::from([f.to_string()])))
+        .collect();
+        let mut order: Vec<_> = (0..rows.len()).collect();
+        let n = pack_anchors(&mut order, &rows, &facts, &[], 8);
+        assert_eq!(&order[..n], &[0, 2, 5, 6, 7, 8]);
+        assert_eq!(&order[n..], &[1, 3, 4]);
+        let mut order = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let n = pack_anchors(&mut order, &rows, &Default::default(), &[], 5);
+        assert_eq!(&order[..n], &[0, 3, 7, 8, 4]);
+        let n = pack_anchors(&mut order, &rows, &Default::default(), &[], 200);
+        assert_eq!(n, rows.len());
     }
 
     #[test]

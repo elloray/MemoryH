@@ -95,6 +95,7 @@ impl Scorer {
     }
 }
 struct Rankers {
+    local_gpu: bool,
     preparer: Option<yuanbao::Preparer>,
     slots: Vec<Mutex<Option<Reranker>>>,
     load: Box<dyn Fn() -> Result<Reranker> + Send + Sync>,
@@ -110,9 +111,11 @@ impl Rankers {
             Reranker::Yuanbao(y) => Some(y.preparer()),
             _ => None,
         };
+        let local_gpu = matches!(&first, Reranker::Yuanbao(y) if y.local_gpu());
         let mut slots = vec![Mutex::new(Some(first))];
         slots.resize_with(n, || Mutex::new(None));
         Self {
+            local_gpu,
             slots,
             preparer,
             load: Box::new(load),
@@ -189,6 +192,25 @@ pub struct QwenModels {
 }
 
 impl QwenModels {
+    fn foreground(&self) -> Option<distilled::Foreground<'static>> {
+        use llm::{LlmRole, ResourceKind::LocalGpu};
+        let gpu_ranker = match self.reranker.as_ref() {
+            Scorer::Local(rankers) => rankers.local_gpu,
+            Scorer::Adapter(adapter, _) => adapter.resource_kind() == LocalGpu,
+        };
+        (self.encoder.local_gpu()
+            || gpu_ranker
+            || [
+                LlmRole::Plan,
+                LlmRole::Inventory,
+                LlmRole::FollowUp,
+                LlmRole::Distill,
+            ]
+            .iter()
+            .any(|&role| self.splitter.router.adapter(role).resource_kind() == LocalGpu))
+        .then(|| distilled::ACTIVITY.enter())
+    }
+
     pub fn with_recall_options(mut self, options: RecallOptions) -> Self {
         self.recall = options;
         self
@@ -418,7 +440,7 @@ pub struct SearchProfile {
     pub neighbor_candidates: usize,
     /// Number of eligible records before same-source summaries and originals compete.
     pub candidate_count: usize,
-    /// Evidence order after provenance selection. The first k IDs match records.
+    /// Evidence order after provenance selection. Returned records are its prefix.
     pub ranked_ids: Vec<String>,
     pub scored_pairs: usize,
     /// Additional physical Yuanbao rows beyond the logical query/document pairs.
@@ -553,6 +575,7 @@ impl QwenStore {
     }
 
     pub fn apply(&self, mutations: &[Mutation]) -> Result<u64> {
+        let _foreground = self.models.foreground();
         distilled::validate_originals(mutations)?;
         let _sessions = self.writers.acquire(mutations);
         let mut sessions = self.store.retrieval_snapshot()?.context.sessions.clone();
@@ -567,6 +590,7 @@ impl QwenStore {
     /// Ordered bulk import with independent durable commits of up to 128 mutations.
     /// An error can leave a committed prefix. Use apply for a single atomic transaction.
     pub fn ingest(&self, mutations: &[Mutation]) -> Result<u64> {
+        let _foreground = self.models.foreground();
         distilled::validate_originals(mutations)?;
         let _sessions = self.writers.acquire(mutations);
         let mut sessions = self.store.retrieval_snapshot()?.context.sessions.clone();
@@ -602,14 +626,8 @@ impl QwenStore {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut encoded = encode_inputs(inputs.into_iter(), |texts| {
-            let _active = self
-                .models
-                .encoder
-                .local_gpu()
-                .then(|| distilled::ACTIVITY.enter());
-            self.models.encoder.embed(texts)
-        })?;
+        let mut encoded =
+            encode_inputs(inputs.into_iter(), |texts| self.models.encoder.embed(texts))?;
         encoded.prepared = prepared;
         Ok(encoded)
     }
@@ -654,6 +672,7 @@ impl QwenStore {
         context: &QueryContext,
         mode: EvidenceMode,
     ) -> Result<SearchProfile> {
+        let _foreground = self.models.foreground();
         if k == Some(0) || question.trim().is_empty() {
             return Ok(SearchProfile {
                 evidence_mode: mode,
@@ -699,6 +718,7 @@ impl QwenStore {
             })?;
         let mut scoring = ScoreStats::default();
         let mut direct_pairs = 0;
+        let inventory_view = plan.inventory_recall_view();
         let mut variants = plan.variants;
         if plan.intent == QueryIntent::Recommendation {
             let angle = if question
@@ -712,6 +732,7 @@ impl QwenStore {
             variants.insert(1, format!("{question}\n{angle}"));
         }
         let rerank_queries = variants.len();
+        variants.extend(inventory_view);
         let k = k.unwrap_or(if plan.intent == QueryIntent::Inventory {
             5
         } else {
@@ -854,7 +875,10 @@ impl QwenStore {
                 }
             })
         };
-        let questions: Vec<_> = variants.iter().map(|q| context.query(q)).collect();
+        let questions: Vec<_> = variants[..rerank_queries]
+            .iter()
+            .map(|q| context.query(q))
+            .collect();
         let limit = if self.models.yuanbao {
             self.models.main_budget.initial
         } else {
@@ -1042,19 +1066,21 @@ impl QwenStore {
                     !groups.contains_key(&pool.ids[i]) && !rollups.contains_key(&pool.ids[i])
                 })
                 .collect();
-            let window = self.models.inventory.select(&originals, k, |i| {
+            let window = self.models.inventory.select(&originals, &records, k, |i| {
                 relevant(i) || side.atoms.contains_key(&records[i].memory.id)
             });
             select_inventory(
                 &self.models.splitter,
-                &asked,
+                splitter::InventoryQuery {
+                    question: &asked,
+                    filters: &plan.inventory,
+                },
                 context,
                 &records,
                 &mut order,
                 window,
                 Some(CachedInventory {
                     side: &side,
-                    filters: &plan.inventory,
                     yuanbao_scores: yuanbao.then_some(&direct),
                 }),
             )
@@ -1266,7 +1292,7 @@ impl QwenStore {
         }
 
         let first_aspect = usize::from(plan.intent == QueryIntent::Recommendation);
-        evidence::reserve_aspects(
+        let protected = evidence::reserve_aspects(
             &mut order,
             &aspects[first_aspect..rerank_queries - 1],
             k,
@@ -1274,6 +1300,18 @@ impl QwenStore {
             &pool.ids,
             &groups,
         );
+        // A "how many days between" lookup needs both dated operands. Only apply
+        // the quantity fallback to a plain lookup with no bridge or subquestions.
+        let pack = plan.intent == QueryIntent::Inventory
+            || (plan.intent == QueryIntent::Lookup
+                && aggregate
+                && !plan.bridge_needed
+                && rerank_queries == 1);
+        let k = if pack {
+            evidence::pack_anchors(&mut order, &records, &inventory.facts, &protected, k)
+        } else {
+            k
+        };
 
         let delivery_start = Instant::now();
         let delivery_blocks = delivery::Delivery {
@@ -1365,22 +1403,73 @@ impl InventoryOptions {
     fn select(
         self,
         order: &[usize],
+        records: &[Record],
         k: usize,
         supports: impl Fn(usize) -> bool,
     ) -> InventoryWindow {
         let head = &order[..order.len().min(self.window)];
-        // In a large pool the diversity step can bring clearly off-topic turns into
-        // the head. Use Yuanbao's existing yes/no decision for fact extraction only.
-        let mut indices: Vec<_> = head
+        // A user can mention an acquisition in passing in an otherwise weak turn.
+        // Repeated sessions leave room in the first round for the next ranked
+        // session in the same bounded window. Keep all Top-20 sessions first.
+        let mut sessions = HashMap::new();
+        for (rank, &i) in head.iter().enumerate() {
+            if sessions.len() == evidence::INVENTORY_HEAD {
+                break;
+            }
+            sessions
+                .entry(evidence::session_key(&records[i]))
+                .or_insert(rank);
+        }
+        let mut represented = BTreeSet::new();
+        let representatives: HashMap<_, _> = head
             .iter()
             .copied()
-            .filter(|&i| order.len() <= self.window || supports(i))
+            .filter_map(|i| {
+                let r = &records[i];
+                if evidence::role_body(&r.memory.body).0 != Some("user") {
+                    return None;
+                }
+                let session = evidence::session_key(r);
+                let &rank = sessions.get(session)?;
+                if represented.insert(session) {
+                    Some((i, usize::from(rank >= evidence::INVENTORY_HEAD)))
+                } else if evidence::turn(&r.memory.key).is_some_and(|(_, n, _)| n == 0) {
+                    // Later advice may outrank the opening user turn containing the premise.
+                    Some((i, 2))
+                } else {
+                    None
+                }
+            })
             .collect();
-        if indices.is_empty() {
-            indices.extend_from_slice(head);
-        }
+        let exhaustive = order.len() <= self.window
+            || (representatives.is_empty() && !head.iter().any(|&i| supports(i)));
+        let mut visits = HashMap::<_, usize>::new();
+        // Compute rounds in ranked order, before sorting. Ties keep their input rank.
+        let mut schedule: Vec<_> = head
+            .iter()
+            .copied()
+            .filter(|&i| exhaustive || representatives.contains_key(&i) || supports(i))
+            .map(|i| {
+                let r = &records[i];
+                let assistant = matches!(
+                    evidence::role_body(&r.memory.body).0,
+                    Some("assistant" | "system")
+                );
+                let visit = visits
+                    .entry((assistant, evidence::session_key(r)))
+                    .or_default();
+                let priority = (
+                    representatives.get(&i).copied().unwrap_or(3),
+                    assistant,
+                    *visit,
+                );
+                *visit += 1;
+                (priority, i)
+            })
+            .collect();
+        schedule.sort_by_key(|(priority, _)| *priority);
         InventoryWindow {
-            indices,
+            indices: schedule.into_iter().map(|(_, i)| i).collect(),
             slots: k.min(head.len()),
             budget: self.budget,
         }
@@ -1400,13 +1489,12 @@ struct InventorySelection {
 
 struct CachedInventory<'a> {
     side: &'a distilled::Snapshot,
-    filters: &'a [splitter::atoms::Filter],
     yuanbao_scores: Option<&'a [f32]>,
 }
 
 fn select_inventory(
     splitter: &splitter::Splitter,
-    asked: &str,
+    query: splitter::InventoryQuery<'_>,
     context: &QueryContext,
     records: &[Record],
     order: &mut Vec<usize>,
@@ -1432,10 +1520,10 @@ fn select_inventory(
     result.online_records = tail.len();
     if let Some(CachedInventory {
         side,
-        filters,
         yuanbao_scores,
     }) = cache
     {
+        let filters = query.filters;
         if !cached.is_empty() && filters.is_empty() {
             result.fallback =
                 Some("Planner supplied no inventory filters for indexed originals".into());
@@ -1466,9 +1554,7 @@ fn select_inventory(
         .iter()
         .map(|&i| {
             let body = &records[i].memory.body;
-            let assistant = body
-                .split_once(':')
-                .is_some_and(|(speaker, _)| speaker.trim().eq_ignore_ascii_case("assistant"));
+            let assistant = evidence::role_body(body).0 == Some("assistant");
             let long = body.len() > splitter::CHUNK_BYTES;
             let list = assistant
                 && long
@@ -1486,13 +1572,12 @@ fn select_inventory(
                     .count()
                     >= 3;
             (
-                (assistant, long),
+                assistant,
                 i,
                 splitter::chunks(body).take(if list { 1 } else { usize::MAX }),
             )
         })
         .collect();
-    work.sort_by_key(|(priority, _, _)| *priority);
     let mut facts = vec![BTreeSet::new(); records.len()];
     'rounds: loop {
         let round: Vec<_> = work
@@ -1514,10 +1599,7 @@ fn select_inventory(
                 .iter()
                 .map(|&(i, text)| splitter::InventoryChunk {
                     text,
-                    session: evidence::turn(&records[i].memory.key).map_or_else(
-                        || context.header(&records[i]),
-                        |(prefix, _, _)| prefix.to_owned(),
-                    ),
+                    session: evidence::session_key(&records[i]).to_owned(),
                     day: context.date_of(&records[i]),
                 })
                 .collect();
@@ -1527,7 +1609,7 @@ fn select_inventory(
                     return Ok(None);
                 }
                 splitter
-                    .extract_group(asked, &sources[range], deadline, retry_unsupported)
+                    .extract_group(query, &sources[range], deadline, retry_unsupported)
                     .map(Some)
             };
             let next = AtomicUsize::new(0);
@@ -1578,7 +1660,7 @@ fn select_inventory(
     let labels = if result.cached_records > 0 {
         splitter::exact_labels(&pending)
     } else {
-        splitter.identify_cluster(asked, &pending, deadline)
+        splitter.identify_cluster(query.question, &pending, deadline)
     };
     for ((i, _), label) in pending.into_iter().zip(labels) {
         facts[i].insert(label);
@@ -2025,11 +2107,27 @@ mod tests {
             budget: Duration::from_secs(30),
         };
         let order = [4, 1, 3, 2, 0];
-        let selected = options.select(&order, 5, |i| i == 1);
+        let records = order.map(|i| Record {
+            memory: crate::Memory {
+                key: i.to_string(),
+                id: i.to_string(),
+                source: String::new(),
+                body: String::new(),
+            },
+            revision: 1,
+            supersedes: None,
+        });
+        let selected = options.select(&order, &records, 5, |i| i == 1);
         assert_eq!(selected.indices, [1]);
         assert_eq!(selected.slots, 3);
-        assert_eq!(options.select(&order, 2, |_| false).indices, [4, 1, 3]);
-        assert_eq!(options.select(&order[..2], 2, |_| false).indices, [4, 1]);
+        assert_eq!(
+            options.select(&order, &records, 2, |_| false).indices,
+            [4, 1, 3]
+        );
+        assert_eq!(
+            options.select(&order[..2], &records, 2, |_| false).indices,
+            [4, 1]
+        );
     }
     #[test]
     fn aspect_shortlist_deduplicates_before_charging_the_budget() {

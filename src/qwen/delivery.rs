@@ -106,7 +106,7 @@ impl Delivery<'_> {
                 {
                     openers[rank] = self.heads.get(&format!("{session}{:0width$}", 0));
                 }
-                evidence::offset_keys(&m.key, &[-1, 1, -2, 2])
+                evidence::offset_keys(&m.key, evidence::DELIVERY_OFFSETS)
                     .filter_map(|key| self.heads.get(&key))
                     .collect()
             })

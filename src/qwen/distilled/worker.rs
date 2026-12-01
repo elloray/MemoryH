@@ -8,7 +8,7 @@ use std::{
     collections::BTreeSet,
     path::Path,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, LazyLock, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -69,18 +69,30 @@ fn upsert(
 
 #[derive(Default)]
 pub(in crate::qwen) struct Activity {
-    queries: AtomicUsize,
+    foreground: Mutex<ForegroundState>,
     background: [Mutex<()>; 2],
 }
 
-pub(in crate::qwen) static ACTIVITY: Activity = Activity {
-    queries: AtomicUsize::new(0),
-    background: [Mutex::new(()), Mutex::new(())],
-};
+struct ForegroundState {
+    queries: usize,
+    idle_since: Instant,
+}
+
+impl Default for ForegroundState {
+    fn default() -> Self {
+        Self {
+            queries: 0,
+            idle_since: Instant::now(),
+        }
+    }
+}
+
+const IDLE_GRACE: Duration = Duration::from_millis(350);
+pub(in crate::qwen) static ACTIVITY: LazyLock<Activity> = LazyLock::new(Activity::default);
 
 impl Activity {
     pub(in crate::qwen) fn enter(&self) -> Foreground<'_> {
-        self.queries.fetch_add(1, Ordering::SeqCst);
+        self.foreground.lock().unwrap().queries += 1;
         Foreground(self)
     }
 
@@ -90,12 +102,15 @@ impl Activity {
         f: impl FnOnce() -> std::result::Result<T, E>,
     ) -> std::result::Result<Option<T>, E> {
         while !stop.load(Ordering::Acquire) {
-            if self.queries.load(Ordering::SeqCst) == 0
+            let state = self.foreground.lock().unwrap();
+            if state.queries == 0
+                && state.idle_since.elapsed() >= IDLE_GRACE
                 && let Some(_permit) = self.background.iter().find_map(|lock| lock.try_lock().ok())
-                && self.queries.load(Ordering::SeqCst) == 0
             {
+                drop(state);
                 return f().map(Some);
             }
+            drop(state);
             thread::park_timeout(Duration::from_millis(20));
         }
         Ok(None)
@@ -105,7 +120,11 @@ impl Activity {
 pub(in crate::qwen) struct Foreground<'a>(&'a Activity);
 impl Drop for Foreground<'_> {
     fn drop(&mut self) {
-        self.0.queries.fetch_sub(1, Ordering::SeqCst);
+        let mut state = self.0.foreground.lock().unwrap();
+        state.queries -= 1;
+        if state.queries == 0 {
+            state.idle_since = Instant::now();
+        }
     }
 }
 
@@ -1145,7 +1164,12 @@ mod tests {
             drop(a);
             assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());
             drop(b);
+            assert!(rx.recv_timeout(IDLE_GRACE / 2).is_err());
+            let next_query = activity.enter();
+            let released = Instant::now();
+            drop(next_query);
             rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(released.elapsed() >= IDLE_GRACE);
         });
     }
 }
