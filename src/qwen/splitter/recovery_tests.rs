@@ -388,7 +388,11 @@ fn failed_extraction_preserves_order_and_failed_clustering_keeps_grounded_items(
                 }
                 assert_eq!(
                     diagnostics.skipped_chunks,
-                    if all_truncated { 3 } else { 0 }
+                    if failing_stage == FACT_INSTRUCTION {
+                        3
+                    } else {
+                        0
+                    }
                 );
             },
         );
@@ -437,10 +441,10 @@ fn long_assistant_lists_yield_to_user_turns_and_only_consume_one_chunk() {
         },
     );
     let requests = seen.into_inner().unwrap();
-    assert_eq!(requests.len(), 2);
+    assert!(requests.len() >= 2);
     assert_eq!(requests[0].matches("user:").count(), 4);
     assert!(requests[1].starts_with("assistant:"));
-    assert!(requests[1].len() <= CHUNK_BYTES);
+    assert!(requests[1..].iter().map(String::len).sum::<usize>() <= CHUNK_BYTES);
 }
 
 #[test]
@@ -547,8 +551,7 @@ fn local_model_extracts_grounded_inventory_evidence_with_new_limits() {
             None,
             Instant::now() + Duration::from_secs(30),
         )
-        .map_err(Error::from)
-        .unwrap();
+        .facts;
     for item in ["table", "chair"] {
         assert!(
             result
@@ -566,8 +569,7 @@ fn local_model_extracts_grounded_inventory_evidence_with_new_limits() {
             None,
             Instant::now() + Duration::from_secs(30),
         )
-        .map_err(Error::from)
-        .unwrap();
+        .facts;
     assert!(pending.iter().any(|fact| fact.label.contains("shirt")));
     assert!(!pending.iter().any(|fact| fact.label.contains("jeans")));
 }
@@ -896,9 +898,9 @@ fn misattributed_inventory_mentions_are_rechecked_against_individual_originals()
                 .unwrap();
             let names: Vec<_> = groups
                 .iter()
-                .map(|group| match group {
-                    ExtractedChunk::Verified(items) => items[0].label.as_str(),
-                    ExtractedChunk::Skipped => panic!("both source sentences should be grounded"),
+                .map(|group| {
+                    assert!(!group.incomplete);
+                    group.facts[0].label.as_str()
                 })
                 .collect();
             assert_eq!(names, ["bench", "desk"]);
@@ -1147,4 +1149,104 @@ fn local_model_indexes_a_camera_ownership_premise_for_both_inventory_questions()
             .is_none()
         }));
     }
+}
+
+#[test]
+fn dense_original_preserves_evidence_across_failed_sentence_batches() {
+    let body = format!("{}I own a canoe.", "I have a bicycle. ".repeat(16));
+    with_model(
+        |request| {
+            let input = input(request);
+            let passages = input["passages"].as_array().unwrap();
+            assert!(passages.len() <= PASSAGE_SENTENCES);
+            assert!(serde_json::to_vec(passages).unwrap().len() <= PASSAGE_BYTES);
+            if passages[0]["text"] == "I own a canoe." {
+                return answer(json!({"facts":[fact("canoe")]}));
+            }
+            completion("length", "")
+        },
+        |splitter| {
+            let r = select_inventory(
+                &splitter,
+                "Which items do I own?",
+                &QueryContext::default(),
+                &[record("a", body)],
+                &mut vec![0],
+                1,
+                InventoryOptions {
+                    window: 4,
+                    budget: Duration::from_secs(3),
+                },
+            );
+            assert!(r.facts["a"].contains("canoe"));
+            assert_eq!(r.skipped_chunks, 1);
+            assert!(r.fallback.is_none());
+        },
+    );
+}
+
+#[test]
+fn escaped_passages_split_before_their_combined_wire_size_exceeds_the_limit() {
+    let body = format!("{}.", "\\\"".repeat(210));
+    let chunks = (0..4)
+        .map(|_| InventoryChunk {
+            text: &body,
+            session: String::new(),
+            day: session_date("2024-03-01"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(InventoryChunk::batches(&chunks), [0..2, 2..4]);
+}
+
+#[test]
+fn bad_group_keeps_grounded_facts_from_previous_and_later_groups() {
+    with_model(
+        |request| {
+            if request["messages"][0]["content"] == MATCH_INSTRUCTION {
+                return answer(json!({"groups":[1,2,3,4,5]}));
+            }
+            let p = input(request);
+            let passages = p["passages"].as_array().unwrap();
+            if passages[0]["text"] == "I own item4." {
+                return answer(json!({"facts":"malformed"}));
+            }
+            let rows: Vec<_> = passages
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let label = p["text"]
+                        .as_str()
+                        .unwrap()
+                        .split_whitespace()
+                        .last()
+                        .unwrap()
+                        .trim_end_matches('.');
+                    json!([i, [label], "confirmed", ""])
+                })
+                .collect();
+            answer(json!({"facts":rows}))
+        },
+        |splitter| {
+            let records: Vec<_> = (0..9)
+                .map(|i| record(&format!("r{i}"), format!("I own item{i}.")))
+                .collect();
+            let found = select_inventory(
+                &splitter,
+                "What items do I own?",
+                &QueryContext::default(),
+                &records,
+                &mut (0..9).collect(),
+                9,
+                InventoryOptions {
+                    window: 9,
+                    budget: Duration::from_secs(5),
+                },
+            );
+            assert!(found.fallback.is_none());
+            assert_eq!(found.skipped_chunks, 4);
+            for n in [0, 1, 2, 3, 8] {
+                assert!(found.facts[&format!("r{n}")].contains(&format!("item{n}")));
+            }
+        },
+    );
 }

@@ -16,7 +16,7 @@ fn r(n: usize) -> Record {
 fn supported_aspect_beats_positive_distractors_and_pins_second_hop() {
     let direct = [4., -2., 3., 1.];
     let aspects = vec![vec![-1., 8., -2., -2.]];
-    let mut order = evidence::evidence_order(&direct, &aspects, (0..4).collect());
+    let mut order = evidence::evidence_order(&direct, &aspects, (0..4).collect(), &[0.; 4]);
     let records = (0..4).map(r).collect::<Vec<_>>();
     evidence::diversify(
         &mut order,
@@ -40,7 +40,13 @@ fn followup_uses_live_card_sources_even_when_the_first_ranker_separates_them() {
             |i| docs[i].as_str().into(),
             &["gone".into(), "4".into(), "0".into(), "5".into()],
             &QueryContext::default()
-        ),
+        )
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap()["turns"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned())
+        .collect::<Vec<_>>(),
         ["0", "4", "5", "1"]
     );
 }
@@ -83,6 +89,11 @@ fn gates_skip_inventory_and_covered_lookup_but_keep_lopsided_and_weak_evidence()
         ""
     ));
     assert!(!hop::needed(Lookup, false, 0, &[-4.], &[], &kw, ""));
+    let direct = [-1., 1.];
+    let aspects = [vec![2., -3.], vec![-2., 3.]];
+    assert!(!hop::needed(Lookup, true, 1, &direct, &aspects, &kw, ""));
+    let missing = [vec![2., -3.], vec![-2., 1.99]];
+    assert!(hop::needed(Lookup, true, 1, &direct, &missing, &kw, ""));
 }
 #[test]
 fn followup_requires_an_observed_anchor_and_limits_queries() {
@@ -93,15 +104,15 @@ fn followup_requires_an_observed_anchor_and_limits_queries() {
             && packed.starts_with("开头")
             && packed.ends_with("Bob introduced Alice.")
     );
-    let snippet = [packed];
+    let snippet = [hop::Evidence::new(&packed, None)];
     let mut r = serde_json::json!({"status":"need_hop2","anchor":"Bob","queries":["Where is Bob?","Where is Bob?","Bob lives where?","extra"],"keywords":["Bob","Eve"]});
-    let f = hop::FollowUp::grounded(&r, &snippet, "Who introduced me to Alice?").unwrap();
+    let f = hop::FollowUp::grounded(&r, &snippet, "Who introduced me to Alice?", true).unwrap();
     assert_eq!(f.keywords, ["Bob"]);
     assert_eq!(f.queries.len(), 2);
     r["keywords"] = serde_json::json!(["Eve"]);
-    assert!(hop::FollowUp::grounded(&r, &snippet, "Who introduced me to Alice?").is_none());
+    assert!(hop::FollowUp::grounded(&r, &snippet, "Who introduced me to Alice?", true).is_none());
     r["status"] = "sufficient".into();
-    assert!(hop::FollowUp::grounded(&r, &snippet, "Who introduced me to Alice?").is_none());
+    assert!(hop::FollowUp::grounded(&r, &snippet, "Who introduced me to Alice?", true).is_none());
 }
 
 #[test]
@@ -110,8 +121,9 @@ fn repeating_the_question_with_an_already_named_anchor_skips_incremental_scoring
     assert!(
         hop::FollowUp::grounded(
             &reply,
-            &["Alice moved last year.".into()],
-            "Where did Alice move?"
+            &[hop::Evidence::new("Alice moved last year.", None)],
+            "Where did Alice move?",
+            true
         )
         .is_none()
     );
@@ -123,11 +135,12 @@ fn local_model_searches_when_only_the_intermediate_person_is_known() {
     let splitter = splitter::Splitter::from_env().unwrap();
     let question = "Which district did the colleague who introduced me to Alice move to?";
     let evidence = [
-        "My colleague Bob introduced me to Alice at work. That introduction was how we first met.\n[Session date: 2024-12-31]".into(),
-        "We were wondering which district to move to and when to pack our boxes.\n[Session date: 2024-12-31]".into(),
+        "My colleague Bob introduced me to Alice at work. That introduction was how we first met.",
+        "We were wondering which district to move to and when to pack our boxes.",
     ];
+    let evidence = evidence.map(|s| hop::Evidence::new(s, session_date("2024-12-31")));
     let step = splitter
-        .follow_up(question, &evidence)
+        .follow_up(question, &evidence, true)
         .unwrap()
         .expect("missing district requires a search");
     assert_eq!(step.anchor, "Bob");
@@ -266,4 +279,38 @@ fn final_aspect_quota_recovers_projected_evidence_even_with_a_competing_bridge()
     assert_eq!(&order[..3], &[0, 1, 4]);
     evidence::reserve_aspects(&mut order, &scores, 2, &[0, 1], &ids, &groups);
     assert_eq!(&order[..2], &[0, 4]);
+}
+
+#[test]
+fn speaker_metadata_and_incidental_people_cannot_replace_the_question_subject() {
+    let evidence = [hop::Evidence::new(
+        "用户：I read a book by Kai.\nAdjacent turn: assistant: The assistant editor was Kai.",
+        None,
+    )];
+    let wire = serde_json::to_value(&evidence).unwrap();
+    assert_eq!(wire[0]["turns"][0]["role"], "user");
+    assert_eq!(wire[0]["turns"][0]["text"], "I read a book by Kai.");
+    let question = "When did I read the travel guide and the book by Kai?";
+    for label in ["user", "assistant", "SYSTEM", "speaker", "用户", "助手"] {
+        let reply = serde_json::json!({"status":"need_hop2","anchor":label,"keywords":[label],"queries":["When did I read it?"]});
+        assert!(hop::FollowUp::grounded(&reply, &evidence, question, false).is_none());
+    }
+    let mut reply = serde_json::json!({"status":"need_hop2","anchor":"Kai","keywords":["assistant","Kai"],"queries":["When did Kai read the book?"]});
+    assert!(hop::FollowUp::grounded(&reply, &evidence, question, false).is_none());
+    reply["queries"] =
+        serde_json::json!(["When did Kai read the book?", "When did I read Kai's book?"]);
+    let f = hop::FollowUp::grounded(&reply, &evidence, question, false).unwrap();
+    assert_eq!(f.keywords, ["Kai"]);
+    assert_eq!(f.queries, ["When did I read Kai's book?"]);
+}
+
+#[test]
+fn weak_logits_and_unscored_originals_keep_first_stage_support() {
+    let whole = [-2.0, -6.0, f32::NEG_INFINITY, -0.3, 1.2];
+    let prior = [0., 1., 0.75, 0., 0.];
+    let order = evidence::evidence_order(&whole, &[], (0..5).collect(), &prior);
+    assert_eq!(order, [4, 3, 1, 2, 0]);
+    assert!(aggregate_question("How many different actions did I take?"));
+    assert!(aggregate_question("我一共花了多少时间？"));
+    assert!(!aggregate_question("Where did I leave my camera?"));
 }

@@ -53,6 +53,8 @@ pub enum CompletionError {
     Timeout,
     #[error("incomplete response")]
     Truncated,
+    #[error("request exceeds the model context window")]
+    ContextLimit,
     #[error(transparent)]
     Failed(Error),
 }

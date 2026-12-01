@@ -22,15 +22,19 @@ const INSTRUCTION: &str = concat!(
     "bridge_needed 只在需要先查到未具名的人、地点或事件日期才能回答时为 true。并列的独立问题为 false。",
     "你负责记忆检索。",
     "只分析问题，不作答，检索用语保持与原问题同一语言。",
-    "intent 选 lookup（普通事实、时间、计算和比较）、recommendation（用户要适合自己情况的建议、选择或方案）、inventory（需要清点、列举不同物件或事件，包括数有几件或几次）。",
+    "intent 选 lookup（单次特定事件的事实、时间，或两项事实的差值和先后比较）、recommendation（用户要适合自己情况的建议、选择或方案）、inventory（需要清点、列举不同物件或事件，包括累计次数、件数、总费用或总时长）。",
     "清点用户拥有、参与或待办理的项目一律选 inventory。计算时间间隔或数量差选 lookup。子问保留原问题的人称和条件，不泛化成通常情况。",
-    "比较或计算（含询问某事发生时多大或已经多久）若依赖分别存储的事实，把每个必要操作数写成独立子问题，保留对象与时间；",
-    "并列问题也拆开。",
-    "单个事实，或只有一种收录条件的清点题，subquestions 必须是空数组。清点题若明确并列两种动作或状态，分别检索各自的证据。不要生成背景知识、同义追问或后续任务。",
+    "比较或计算（含询问某事发生时多大或已经多久）若依赖分别存储的事实，必须把两个操作数分别写成独立子问，保留对象与时间；",
+    "询问两件事谁先发生，分别查两者日期；询问某事件之前做过多少事，分别查符合条件的事件和界定范围的事件，intent 仍为 inventory。并列问题也拆开。",
+    "单个事实，或不依赖另一事件、只有一种收录条件的清点题，subquestions 必须是空数组。清点题若明确并列两种动作或状态，分别检索各自的证据。不要生成背景知识、同义追问或后续任务。",
     "subquestions 为零或二至四条，不补充事实。keywords 写二至四个同语言的核心实体、简称或同义词。英文名词用单数，补充说话者可能使用的另一种动作或身份表达，不写 count 等问题类型，不猜答案。",
     "仅 inventory 输出 inventory_filters，每种收录条件一组。topics 用英文单数类别及同义词，states 选拥有 owned、购买 purchased、完成 completed、待办 pending、计划 planned，subject 填 user、人名或不限 *。time_quote 照抄题中时间范围，from/until 填 ISO 起止日，无限制三项留空。提问日期仅供换算。",
     "仅在明确征求建议时选 recommendation。问本人已有物品的名称或型号、列举一段时间内完成的事，都选 inventory；单问某事发生的日期选 lookup。只从问题正文抄 time_quote，不能抄 Question date；没有限定时填写空串。",
     r#"例：问某事发生时我多大，subquestions 分别查我的出生日期（或已知年龄及其日期）和该事件的日期。清点日期例：before April 2024 对应 time_quote="before April 2024", from="", until="2024-03-31"。"#,
+    r#"
+先判断：答案是否需要两条独立的记忆？只要需要，就填写两个 subquestions；即使只有一个筛选条件也要拆分。事件先后 → 查每个事件的日期；差值 → 查两个数值；以另一次经历为界的累计 → 选 inventory，分别查待累计的经历和边界事件的时间。只有单一事实或无需另一个事件的普通清点才输出 []。
+例：Which came first, signing the lease or changing schools? 输出 {"bridge_needed":false,"intent":"lookup","keywords":["lease","school"],"subquestions":["When was the lease signed?","When did the school change happen?"]}。
+例：How many classes had I taken before I got my license? 输出 {"bridge_needed":true,"intent":"inventory","keywords":["class","license"],"subquestions":["Which classes did I take, and when?","When did I get my license?"],"inventory_filters":[{"subject":"user","states":["completed"],"topics":["class"],"time_quote":"before I got my license","from":"","until":""}]}。"#,
 );
 const PLAN_GRAMMAR: &str = r#"root ::= "{\"bridge_needed\":" boolean ",\"intent\":" (ordinary | inventory) "}"
 ordinary ::= ("\"lookup\"" | "\"recommendation\"") common
@@ -86,15 +90,70 @@ impl InventoryFact {
     }
 }
 
-pub(super) enum ExtractedChunk {
-    Verified(Vec<InventoryFact>),
-    Skipped,
+#[derive(Default)]
+pub(super) struct ExtractedChunk {
+    pub facts: Vec<InventoryFact>,
+    pub incomplete: bool,
 }
 
 pub(super) struct InventoryChunk<'a> {
     pub text: &'a str,
     pub session: String,
     pub day: Option<Date>,
+}
+
+const PASSAGE_BYTES: usize = 1800;
+const PASSAGE_SENTENCES: usize = 16;
+
+fn passage(source: usize, text: &str, day: Option<Date>) -> Value {
+    json!({"source":source, "date":day.map(|d| d.to_string()), "text":text})
+}
+
+// Include JSON escaping, source indices, dates and delimiters in the wire size.
+// A single indivisible sentence may exceed the limit and is tried on its own.
+fn batch_ranges(
+    costs: impl Iterator<Item = (usize, usize)>,
+    originals: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let (mut start, mut end, mut bytes, mut sentences) = (0, 0, 2, 0);
+    let mut batches = Vec::new();
+    for (size, count) in costs {
+        if start < end
+            && (end - start == originals
+                || bytes + size > PASSAGE_BYTES
+                || sentences + count > PASSAGE_SENTENCES)
+        {
+            batches.push(start..end);
+            (start, bytes, sentences) = (end, 2, 0);
+        }
+        end += 1;
+        bytes += size;
+        sentences += count;
+    }
+    if start < end {
+        batches.push(start..end);
+    }
+    batches
+}
+
+impl InventoryChunk<'_> {
+    pub(super) fn batches(chunks: &[Self]) -> Vec<std::ops::Range<usize>> {
+        batch_ranges(
+            chunks.iter().map(|c| {
+                evidence_sentences(c.text).fold((0, 0), |(bytes, n), text| {
+                    (
+                        bytes
+                            + passage(PASSAGE_SENTENCES - 1, text, c.day)
+                                .to_string()
+                                .len()
+                            + 1,
+                        n + 1,
+                    )
+                })
+            }),
+            4,
+        )
+    }
 }
 
 pub(super) fn single_sentence(text: &str) -> bool {
@@ -185,7 +244,8 @@ impl Splitter {
     pub(super) fn follow_up(
         &self,
         question: &str,
-        evidence: &[String],
+        evidence: &[super::hop::Evidence],
+        bridge_needed: bool,
     ) -> Result<Option<super::hop::FollowUp>> {
         let list =
             |limit| json!({"type":"array","items":{"type":"string"},"minItems":1,"maxItems":limit});
@@ -210,7 +270,7 @@ impl Splitter {
 Example question: Which instrument does the teacher who hired Jo play?
 Evidence: Mara hired Jo. Some teachers play music.
 Return: {"anchor":"Mara","keywords":["Mara"],"queries":["Which instrument does Mara play?"],"status":"need_hop2"}
-If another passage says Mara plays the harp, return {"anchor":"","status":"sufficient"}. Use the same empty response when no evidence identifies the referenced person or event. Check the direction of the relationship and which person owns the missing fact. Preserve first-person references when another person only supplies an event date. Respond in the question's language."#;
+If another passage says Mara plays the harp, return {"anchor":"","status":"sufficient"}. Use the same empty response when no evidence identifies the referenced person or event. Check the direction of the relationship and which person owns the missing fact. Roles identify speakers and cannot be clues. Keep the original subject of each action, including first-person references. Respond in the question's language."#;
         let reply = self.complete(
             LlmRole::FollowUp,
             instruction,
@@ -219,7 +279,12 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
             192,
             Some((Instant::now() + timeout, timeout)),
         )?;
-        Ok(super::hop::FollowUp::grounded(&reply, evidence, question))
+        Ok(super::hop::FollowUp::grounded(
+            &reply,
+            evidence,
+            question,
+            bridge_needed,
+        ))
     }
 
     pub(super) fn extract_group(
@@ -246,10 +311,7 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
                 }
             }
             if sentences.is_empty() {
-                return Ok(chunks
-                    .iter()
-                    .map(|_| ExtractedChunk::Verified(Vec::new()))
-                    .collect());
+                return Ok(chunks.iter().map(|_| ExtractedChunk::default()).collect());
             }
             let protocol = if short {
                 Passages::SeparateOriginals
@@ -278,31 +340,36 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
                     for (owner, items) in owners.into_iter().zip(items) {
                         found[owner].extend(items);
                     }
-                    return Ok(found.into_iter().map(ExtractedChunk::Verified).collect());
+                    return Ok(found
+                        .into_iter()
+                        .map(|facts| ExtractedChunk {
+                            facts,
+                            incomplete: false,
+                        })
+                        .collect());
                 }
                 Err(CompletionError::Failed(error)) => return Err(error),
+                Err(CompletionError::ContextLimit) => {}
                 Err(CompletionError::Truncated)
                     if deadline.saturating_duration_since(Instant::now()) >= self.chunk_timeout => {
                 }
                 // A timed-out request can still be running on the server. Only retry
                 // a truncated reply when a full single-chunk attempt fits.
                 Err(CompletionError::Timeout | CompletionError::Truncated) => {
-                    return Ok(chunks.iter().map(|_| ExtractedChunk::Skipped).collect());
+                    return Ok(chunks
+                        .iter()
+                        .map(|_| ExtractedChunk {
+                            incomplete: true,
+                            facts: Vec::new(),
+                        })
+                        .collect());
                 }
             }
         }
-        chunks
+        Ok(chunks
             .iter()
-            .map(
-                |c| match self.extract_chunk(query, c.text, &c.session, c.day, deadline) {
-                    Ok(items) => Ok(ExtractedChunk::Verified(items)),
-                    Err(CompletionError::Timeout | CompletionError::Truncated) => {
-                        Ok(ExtractedChunk::Skipped)
-                    }
-                    Err(CompletionError::Failed(error)) => Err(error),
-                },
-            )
-            .collect()
+            .map(|c| self.extract_chunk(query, c.text, &c.session, c.day, deadline))
+            .collect())
     }
 
     fn indexed_facts(
@@ -320,7 +387,7 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
         let passages: Vec<_> = chunks
             .iter()
             .enumerate()
-            .map(|(i, c)| json!({"source":i,"date":c.day.map(|d| d.to_string()),"text":c.text}))
+            .map(|(i, c)| passage(i, c.text, c.day))
             .collect();
         let input = json!({"question":query,"passages":passages});
         let indices = (0..chunks.len())
@@ -406,7 +473,7 @@ char ::= [^"\\\x00-\x1F] | "\\" ["\\/bfnrt]
         session: &str,
         session_day: Option<Date>,
         deadline: Instant,
-    ) -> std::result::Result<Vec<InventoryFact>, CompletionError> {
+    ) -> ExtractedChunk {
         let sentences: Vec<_> = evidence_sentences(part)
             .map(|text| InventoryChunk {
                 text,
@@ -414,17 +481,29 @@ char ::= [^"\\\x00-\x1F] | "\\" ["\\/bfnrt]
                 day: session_day,
             })
             .collect();
-        if sentences.is_empty() {
-            return Ok(Vec::new());
+        let costs = sentences.iter().map(|s| {
+            (
+                passage(PASSAGE_SENTENCES - 1, s.text, s.day)
+                    .to_string()
+                    .len()
+                    + 1,
+                1,
+            )
+        });
+        let mut chunk = ExtractedChunk::default();
+        for range in batch_ranges(costs, PASSAGE_SENTENCES) {
+            match self.indexed_facts(
+                Passages::OneOriginal,
+                query,
+                &sentences[range],
+                deadline,
+                self.chunk_timeout,
+            ) {
+                Ok((items, _)) => chunk.facts.extend(items.into_iter().flatten()),
+                Err(_) => chunk.incomplete = true,
+            }
         }
-        let (items, _) = self.indexed_facts(
-            Passages::OneOriginal,
-            query,
-            &sentences,
-            deadline,
-            self.chunk_timeout,
-        )?;
-        Ok(items.into_iter().flatten().collect())
+        chunk
     }
 
     fn complete(
@@ -648,6 +727,42 @@ pub(super) fn evidence_sentences(mut text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+// Strip grammatical variations while retaining the order of entities and
+// relationships. A single changed name, number or qualifier can be an operand.
+fn clause_terms(normalized: &str) -> Vec<&str> {
+    const FUNCTION_WORDS: &[&str] = &[
+        "a", "an", "the", "is", "are", "was", "were", "do", "does", "did", "的", "是", "请问",
+        "呢", "吗",
+    ];
+    crate::retrieval::tokenize(normalized)
+        .into_iter()
+        .filter(|word| !FUNCTION_WORDS.contains(word))
+        .collect()
+}
+
+fn remove_restatements(query: &str, clauses: &mut Vec<&str>, allow_omissions: bool) {
+    let original = crate::retrieval::normalized_text(query);
+    let terms = clause_terms(&original);
+    let normalized: Vec<_> = clauses
+        .iter()
+        .map(|s| crate::retrieval::normalized_text(s))
+        .collect();
+    let variants: Vec<_> = normalized.iter().map(|s| clause_terms(s)).collect();
+    // Allow a small omission only when no sibling uses the missing word.
+    // Thus two long clauses differing by just a name or date remain distinct.
+    let used: std::collections::HashSet<_> = variants.iter().flatten().copied().collect();
+    let shared: Vec<_> = terms.iter().copied().filter(|w| used.contains(w)).collect();
+    let equivalent =
+        shared.len() == terms.len() || (allow_omissions && shared.len() * 5 >= terms.len() * 4);
+    if !shared.is_empty() && equivalent {
+        for (index, clause) in variants.iter().enumerate().rev() {
+            if *clause == shared {
+                clauses.remove(index);
+            }
+        }
+    }
+}
+
 fn parse(query: &str, decoded: &Value) -> Result<Plan> {
     let intent = match decoded["intent"].as_str() {
         Some("lookup") => QueryIntent::Lookup,
@@ -671,6 +786,11 @@ fn parse(query: &str, decoded: &Value) -> Result<Plan> {
         if clause != query && !clauses.contains(&clause) {
             clauses.push(clause);
         }
+    }
+    let bridge_needed = decoded["bridge_needed"].as_bool().unwrap_or(false);
+    if clauses.len() > 1 && intent != QueryIntent::Inventory {
+        let allow_omissions = !bridge_needed && !super::aggregate_question(query);
+        remove_restatements(query, &mut clauses, allow_omissions);
     }
     if intent == QueryIntent::Lookup && clauses.len() < 2 {
         // The planner occasionally collapses two fully written questions into
@@ -714,7 +834,7 @@ fn parse(query: &str, decoded: &Value) -> Result<Plan> {
         } else {
             Vec::new()
         },
-        bridge_needed: decoded["bridge_needed"].as_bool().unwrap_or(false),
+        bridge_needed,
         intent,
         variants,
         keywords,
@@ -748,6 +868,51 @@ mod tests {
                 .unwrap()
                 .variants,
             [query]
+        );
+    }
+
+    #[test]
+    fn single_fact_restatements_do_not_create_aspect_lanes() {
+        let query = "What was my recorded score in the final round?";
+        let output = json!({"intent":"lookup","subquestions":[
+            "What is my score in the final round?", "When did I play the final round?"
+        ]});
+        assert_eq!(parse(query, &output).unwrap().variants, [query]);
+
+        let query = "请问我的成绩是多少？";
+        let output =
+            json!({"intent":"lookup","subquestions":["我的成绩是多少呢？","我何时参加比赛？"]});
+        assert_eq!(parse(query, &output).unwrap().variants, [query]);
+    }
+
+    #[test]
+    fn aggregate_lookup_keeps_the_count_and_its_event_boundary() {
+        let query =
+            "How many charity events had I organized during my first year teaching before moving?";
+        let count = "How many charity events had I organized during my first year teaching?";
+        let boundary = "When did I move?";
+        let output = json!({"intent":"lookup","subquestions":[count,boundary]});
+        assert_eq!(
+            parse(query, &output).unwrap().variants,
+            [query, count, boundary]
+        );
+    }
+
+    #[test]
+    fn overlapping_operands_keep_dates_and_relationship_direction() {
+        let query = "Was my commute from Oak to Pine in May longer than in June?";
+        let may = "How long was my commute from Oak to Pine in May?";
+        let june = "How long was my commute from Oak to Pine in June?";
+        let output = json!({"intent":"lookup","subquestions":[may,june]});
+        assert_eq!(parse(query, &output).unwrap().variants, [query, may, june]);
+
+        let query = "Did Rowan introduce Sam to Jo?";
+        let other = "Did Sam introduce Rowan to Jo?";
+        let place = "Where were they introduced?";
+        let output = json!({"intent":"lookup","subquestions":[other,place]});
+        assert_eq!(
+            parse(query, &output).unwrap().variants,
+            [query, other, place]
         );
     }
 

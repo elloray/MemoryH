@@ -31,6 +31,10 @@ pub(super) struct Excerpt {
 }
 
 impl Excerpt {
+    pub fn reaches_end(&self, body: &str) -> bool {
+        self.span.end == body.len()
+    }
+
     pub fn text(&self, body: &str) -> String {
         // The offsets include the separately encoded ">:" document marker and space.
         let head = &body[..self.head_end];
@@ -210,7 +214,7 @@ impl Document {
     }
 }
 
-pub(super) fn query_terms(query: &str, keywords: &[String]) -> HashMap<String, u32> {
+pub(in crate::qwen) fn query_terms(query: &str, keywords: &[String]) -> HashMap<String, u32> {
     let query = if query.starts_with("Question date / 提问日期: ") {
         query.split_once('\n').map_or(query, |(_, rest)| rest)
     } else {

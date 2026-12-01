@@ -423,25 +423,42 @@ impl LlmAdapter for HttpAdapter {
             let status = response.status().as_u16();
             match status {
                 200..=299 => break response.body_mut().read_to_vec().map_err(transport)?,
-                400 | 422 if payload.get("grammar").is_some() => {
-                    payload.as_object_mut().unwrap().remove("grammar");
-                    payload["response_format"] = schema_format(req.schema.native());
-                }
-                400 | 422 if mode == StructuredOutputMode::StrictJsonSchema => {
-                    let error = response
+                400 | 422 => {
+                    let body = response
                         .body_mut()
                         .with_config()
                         .limit(16_384)
                         .read_to_string()
                         .map_err(transport)?;
-                    if !schema_format_unsupported(&error) {
+                    let error = body.to_ascii_lowercase();
+                    if [
+                        "context_length_exceeded",
+                        "exceed_context_size",
+                        "exceeds the available context size",
+                        "maximum context length",
+                        "exceeds the context window",
+                        "prompt is too long",
+                        "exceeds the available context length",
+                    ]
+                    .iter()
+                    .any(|s| error.contains(s))
+                    {
+                        return Err(CompletionError::ContextLimit);
+                    }
+                    if payload.get("grammar").is_some() {
+                        payload.as_object_mut().unwrap().remove("grammar");
+                        payload["response_format"] = schema_format(req.schema.native());
+                    } else if mode == StructuredOutputMode::StrictJsonSchema
+                        && schema_format_unsupported(&body)
+                    {
+                        mode = StructuredOutputMode::JsonObject;
+                        payload = self.payload(&req, mode);
+                        self.json_object_only.store(true, Ordering::Relaxed);
+                    } else {
                         return Err(CompletionError::failed(format!(
                             "completion endpoint returned HTTP {status}"
                         )));
                     }
-                    mode = StructuredOutputMode::JsonObject;
-                    payload = self.payload(&req, mode);
-                    self.json_object_only.store(true, Ordering::Relaxed);
                 }
                 429 | 502 | 503
                     if self.resource_kind() == ResourceKind::RemoteApi && retries < 3 =>

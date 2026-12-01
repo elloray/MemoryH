@@ -865,7 +865,9 @@ impl QwenStore {
             && plan.intent == QueryIntent::Lookup
             && !plan.bridge_needed
             && rerank_queries == 1;
-        let adaptive = single_lookup && k <= PROBE && candidate_count.min(limit) > PROBE;
+        let aggregate = plan.intent == QueryIntent::Inventory || aggregate_question(question);
+        let adaptive =
+            single_lookup && k <= PROBE && candidate_count.min(limit) > PROBE && !aggregate;
         let gate_start = Instant::now();
         let mut coarse = if candidate_count > limit || adaptive {
             gated_order(&pool.ids, &pool.lanes, self.models.yuanbao)
@@ -935,14 +937,15 @@ impl QwenStore {
                 continue;
             }
             if stage == 2 && k <= admitted.len() {
-                let saturated = enough_positive_originals(
-                    &direct,
-                    &scopes,
-                    &aspect_scores,
-                    &pool.ids,
-                    &expansion.summaries,
-                    k,
-                );
+                let saturated = !aggregate
+                    && enough_positive_originals(
+                        &direct,
+                        &scopes,
+                        &aspect_scores,
+                        &pool.ids,
+                        &expansion.summaries,
+                        k,
+                    );
                 if saturated
                     || (plan.intent == QueryIntent::Inventory
                         && scopes.is_empty()
@@ -981,7 +984,7 @@ impl QwenStore {
                 direct[i] = score;
             }
             let more = (stage == 0 && !tail.is_empty()) || (stage < 2 && !extra.is_empty());
-            if single_lookup
+            if adaptive
                 && more
                 && admitted
                     .iter()
@@ -1018,10 +1021,12 @@ impl QwenStore {
                 aligned
             })
             .collect();
-        let mut order = evidence::evidence_order(&direct, &aspects, coarse);
-        if lookup_pairs_skipped > 0 {
-            order.retain(|&i| direct[i].is_finite());
-        }
+        let mut order = evidence::evidence_order(
+            &direct,
+            &aspects,
+            coarse,
+            &fusion_scores(&pool.ids, &pool.lanes),
+        );
         let relevance = effective_scores(&direct, &aspects);
         evidence::diversify(&mut order, &records, &relevance, k);
         evidence::retain_channel_winners(&mut order, &pool.ids, &pool.lanes[0], &relevance, k);
@@ -1107,7 +1112,10 @@ impl QwenStore {
             chain.push(anchor);
             for _ in 1..self.models.max_hops {
                 let since = Instant::now();
-                let follow = self.models.splitter.follow_up(question, &snippets);
+                let follow =
+                    self.models
+                        .splitter
+                        .follow_up(question, &snippets, plan.bridge_needed);
                 follow_up_time += since.elapsed();
                 let follow = match follow {
                     Ok(Some(f))
@@ -1156,14 +1164,13 @@ impl QwenStore {
                         }
                         let start_aspect = aspects.len();
                         aspects.extend(next.aspects);
-                        // A strong initial probe may have omitted old candidates that this hop scored.
-                        let present: BTreeSet<_> = order.iter().copied().collect();
-                        order.extend((0..previous_count).filter(|i| {
-                            !present.contains(i)
-                                && aspects[start_aspect..].iter().any(|a| a[*i].is_finite())
-                        }));
                         order.extend(previous_count..records.len());
-                        order = evidence::evidence_order(&direct, &aspects, order);
+                        order = evidence::evidence_order(
+                            &direct,
+                            &aspects,
+                            order,
+                            &fusion_scores(&pool.ids, &pool.lanes),
+                        );
                         let relevance = effective_scores(&direct, &aspects);
                         evidence::diversify(&mut order, &records, &relevance, k);
                         evidence::retain_channel_winners(
@@ -1274,15 +1281,14 @@ impl QwenStore {
             context,
             sources: &groups,
             budget: self.models.delivery_tokens,
+            tokenizer: self.models.card_tokenizer.as_ref(),
         }
         .build(
             &records,
             &order[..order.len().min(k)],
             |ids| self.store.recalled_records(ids),
-            |s| match &self.models.card_tokenizer {
-                Some(t) => t.reader_length(s),
-                None => Ok(s.len()),
-            },
+            question,
+            &plan.keywords,
         )?;
         let delivery_time = delivery_start.elapsed();
         let ranked_ids = order
@@ -1414,6 +1420,7 @@ fn select_inventory(
         return result;
     };
     let mut pending = Vec::new();
+    let mut extraction_error = None;
     let (cached, tail): (Vec<_>, Vec<_>) = window.indices.iter().copied().partition(|&i| {
         cache.as_ref().is_some_and(|cache| {
             let side = cache.side;
@@ -1503,33 +1510,33 @@ fn select_inventory(
         for tier in round.chunk_by(|a, b| a.0 == b.0) {
             let round: Vec<_> = tier.iter().map(|item| item.1).collect();
             let retry_unsupported = pending.is_empty();
-            let extract = |group: &[(usize, &str)]| {
+            let sources: Vec<_> = round
+                .iter()
+                .map(|&(i, text)| splitter::InventoryChunk {
+                    text,
+                    session: evidence::turn(&records[i].memory.key).map_or_else(
+                        || context.header(&records[i]),
+                        |(prefix, _, _)| prefix.to_owned(),
+                    ),
+                    day: context.date_of(&records[i]),
+                })
+                .collect();
+            let groups = splitter::InventoryChunk::batches(&sources);
+            let extract = |range: std::ops::Range<usize>| {
                 if Instant::now() >= deadline {
                     return Ok(None);
                 }
-                let sources: Vec<_> = group
-                    .iter()
-                    .map(|&(i, text)| splitter::InventoryChunk {
-                        text,
-                        session: evidence::turn(&records[i].memory.key).map_or_else(
-                            || context.header(&records[i]),
-                            |(prefix, _, _)| prefix.to_owned(),
-                        ),
-                        day: context.date_of(&records[i]),
-                    })
-                    .collect();
                 splitter
-                    .extract_group(asked, &sources, deadline, retry_unsupported)
+                    .extract_group(asked, &sources[range], deadline, retry_unsupported)
                     .map(Some)
             };
-            let groups: Vec<_> = round.chunks(4).collect();
             let next = AtomicUsize::new(0);
             let lane = || {
                 let mut done = Vec::new();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(group) = groups.get(i) else { break };
-                    done.push((i, extract(group)));
+                    done.push((i, extract(group.clone())));
                 }
                 done
             };
@@ -1546,7 +1553,8 @@ fn select_inventory(
                 items
             });
             extracted.sort_unstable_by_key(|(i, _)| *i);
-            for (group, (_, answer)) in groups.into_iter().zip(extracted) {
+            for (range, (_, answer)) in groups.into_iter().zip(extracted) {
+                let group = &round[range];
                 let extracted = match answer {
                     Ok(Some(items)) => items,
                     Ok(None) => {
@@ -1555,20 +1563,14 @@ fn select_inventory(
                         continue;
                     }
                     Err(e) => {
-                        if result.cached_records == 0 || pending.is_empty() {
-                            result.fallback = Some(e.to_string());
-                            return result;
-                        }
+                        extraction_error.get_or_insert_with(|| e.to_string());
                         result.skipped_chunks += group.len();
-                        break 'rounds;
+                        continue;
                     }
                 };
                 for (&(i, _), extraction) in group.iter().zip(extracted) {
-                    let splitter::ExtractedChunk::Verified(items) = extraction else {
-                        result.skipped_chunks += 1;
-                        continue;
-                    };
-                    pending.extend(items.into_iter().map(|item| (i, item)));
+                    result.skipped_chunks += usize::from(extraction.incomplete);
+                    pending.extend(extraction.facts.into_iter().map(|item| (i, item)));
                 }
             }
         }
@@ -1585,8 +1587,9 @@ fn select_inventory(
     if facts.iter().all(BTreeSet::is_empty)
         && (result.skipped_chunks + result.skipped_matches > 0 || result.budget_exhausted)
     {
-        result.fallback =
-            Some("No verified inventory evidence within the chunk and time limits".into());
+        result.fallback = extraction_error.or_else(|| {
+            Some("No verified inventory evidence within the chunk and time limits".into())
+        });
     } else {
         result.facts = window
             .indices
@@ -1731,6 +1734,27 @@ fn prioritize_expansion(
     *order = promoted;
 }
 
+// Ambiguous quantity questions need the larger scoring wave even if the
+// planner returned a single lookup. This guard only disables a fast path.
+fn aggregate_question(question: &str) -> bool {
+    let q = crate::retrieval::normalized_text(question);
+    let words = q
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>();
+    words
+        .windows(2)
+        .any(|w| matches!(w, ["how", "many" | "much" | "often"] | ["number", "of"]))
+        || words
+            .iter()
+            .any(|w| matches!(*w, "count" | "total" | "sum" | "combined" | "altogether"))
+        || [
+            "多少", "几次", "几件", "几个", "几种", "总共", "一共", "合计", "累计",
+        ]
+        .iter()
+        .any(|s| q.contains(s))
+}
+
 fn lookup_covered(question: &str, keywords: &[String], body: &str) -> bool {
     let body = body.to_lowercase();
     let covered = |key: &str| {
@@ -1769,7 +1793,8 @@ fn add_aspect_pairs<'a>(
 }
 
 /// Reciprocal-rank fusion uses ranks because BM25 and cosine have different scales.
-fn fusion_order(ids: &[String], lanes: &[VariantRecall]) -> Vec<usize> {
+fn fusion_scores(ids: &[String], lanes: &[VariantRecall]) -> Vec<f64> {
+    let indices: HashMap<_, _> = ids.iter().enumerate().map(|(i, id)| (id, i)).collect();
     let mut scores = vec![0.0f64; ids.len()];
     for (i, lane) in lanes.iter().enumerate() {
         let weight = if i == 0 {
@@ -1779,11 +1804,17 @@ fn fusion_order(ids: &[String], lanes: &[VariantRecall]) -> Vec<usize> {
         };
         for hits in [&lane.vector, &lane.keyword] {
             for (rank, hit) in hits.iter().enumerate() {
-                scores[ids.binary_search(&hit.id).expect("recall ID in pool")] +=
-                    weight / (61 + rank) as f64;
+                if let Some(&i) = indices.get(&hit.id) {
+                    scores[i] += weight / (61 + rank) as f64;
+                }
             }
         }
     }
+    scores
+}
+
+fn fusion_order(ids: &[String], lanes: &[VariantRecall]) -> Vec<usize> {
+    let scores = fusion_scores(ids, lanes);
     let mut order: Vec<_> = (0..ids.len()).collect();
     order.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
     order
@@ -1984,6 +2015,7 @@ mod tests {
         assert!(!enough(&scores, &aspects, &[0., 9., 2.], 20));
         assert!(!enough(&scores, &aspects, &[1., 9., 0.], 20));
         assert!(enough(&scores, &aspects, &[1., 9., 2.], 20));
+        assert!(enough(&scores, &aspects, &[1., 9., 2.], 4));
     }
 
     #[test]

@@ -191,7 +191,11 @@ fn strict_distill_objects_and_json_object_followups_reach_the_grounding_core() {
     for _ in 0..2 {
         assert!(
             splitter
-                .follow_up("Where does my teacher live?", &["Mara teaches me.".into()])
+                .follow_up(
+                    "Where does my teacher live?",
+                    &[crate::qwen::hop::Evidence::new("Mara teaches me.", None)],
+                    true
+                )
                 .unwrap()
                 .is_none()
         );
@@ -402,4 +406,55 @@ fn malformed_callback_reply_to_personal_plan_is_a_recoverable_error() {
         .err()
         .unwrap();
     assert!(err.to_string().contains("expected a JSON object"));
+}
+
+#[test]
+fn context_rejection_retries_individual_originals_without_grammar_negotiation() {
+    let overflow = || {
+        (400, "", json!({"error":{"message":"request (2146 tokens) exceeds the available context size (2048 tokens)"}}).to_string())
+    };
+    let (url, calls) = endpoint(vec![
+        overflow(),
+        answer(r#"{"facts":[[0,["wool rug"],"confirmed",""]]}"#),
+        overflow(),
+        answer(r#"{"facts":[[0,["tin cup"],"confirmed",""]]}"#),
+    ]);
+    let adapter =
+        HttpAdapter::new(ProviderConfig::new(url, "local", Dialect::LlamaCpp).unwrap()).unwrap();
+    let splitter = Splitter::with_router(ModelRouter::new(adapter));
+    use crate::qwen::splitter::InventoryChunk;
+    let chunks =
+        ["I own a wool rug.", "I have a lamp.", "I have a tin cup."].map(|text| InventoryChunk {
+            text,
+            session: "A".into(),
+            day: None,
+        });
+    let result = splitter
+        .extract_group(
+            "What do I own?",
+            &chunks,
+            Instant::now() + Duration::from_secs(5),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        result
+            .iter()
+            .map(|r| (r.incomplete, r.facts.len()))
+            .collect::<Vec<_>>(),
+        [(false, 1), (true, 0), (false, 1)]
+    );
+    let requests = calls.join().unwrap();
+    assert!(requests.iter().all(|r| r.payload.get("grammar").is_some()));
+    let counts: Vec<_> = requests
+        .iter()
+        .map(|r| {
+            serde_json::from_str::<Value>(r.payload["messages"][1]["content"].as_str().unwrap())
+                .unwrap()["passages"]
+                .as_array()
+                .unwrap()
+                .len()
+        })
+        .collect();
+    assert_eq!(counts, [3, 1, 1, 1]);
 }

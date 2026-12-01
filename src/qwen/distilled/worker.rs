@@ -509,8 +509,15 @@ impl State {
             return Err(Error::Corrupt("distillation cursor mismatch".into()));
         }
         let mut dirty = dirty.into_iter();
+        // Publish the first four windows while the rest of the journal catches up.
+        let mut commit_size = if self.resume.is_none() {
+            4
+        } else {
+            WINDOWS_PER_COMMIT
+        };
         loop {
-            let windows: Vec<_> = dirty.by_ref().take(WINDOWS_PER_COMMIT).collect();
+            let windows: Vec<_> = dirty.by_ref().take(commit_size).collect();
+            commit_size = WINDOWS_PER_COMMIT;
             if windows.is_empty() {
                 break;
             }

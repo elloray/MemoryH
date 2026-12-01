@@ -18,6 +18,46 @@ pub(super) fn snippet(text: &str) -> String {
     format!("{} … {}", &text[..head], &text[tail..])
 }
 
+#[derive(serde::Serialize)]
+struct QuotedTurn {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'static str>,
+    text: String,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct Evidence {
+    turns: Vec<QuotedTurn>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_date: Option<String>,
+}
+
+impl Evidence {
+    pub(super) fn new(body: &str, date: Option<Date>) -> Self {
+        let mut turns: Vec<QuotedTurn> = Vec::new();
+        for line in snippet(body).split('\n') {
+            let adjacent = line.strip_prefix("Adjacent turn: ");
+            let (role, text) = evidence::role_body(adjacent.unwrap_or(line));
+            if role.is_none()
+                && adjacent.is_none()
+                && let Some(turn) = turns.last_mut()
+            {
+                turn.text.push('\n');
+                turn.text.push_str(text);
+            } else {
+                turns.push(QuotedTurn {
+                    role,
+                    text: text.to_owned(),
+                });
+            }
+        }
+        Self {
+            turns,
+            session_date: date.map(|d| d.to_string()),
+        }
+    }
+}
+
 /// Give the planner the ranked anchor and the live originals behind a matched card.
 pub(super) fn snippets<'a>(
     order: &[usize],
@@ -25,7 +65,7 @@ pub(super) fn snippets<'a>(
     document: impl Fn(usize) -> std::borrow::Cow<'a, str>,
     proof: &[String],
     context: &QueryContext,
-) -> Vec<String> {
+) -> Vec<Evidence> {
     let mut indices = Vec::with_capacity(4);
     let limit = if proof.is_empty() { 3 } else { 4 };
     let sources = proof
@@ -51,11 +91,7 @@ pub(super) fn snippets<'a>(
             let header = context.header(&records[i]);
             let text = document(i);
             let body = text.strip_prefix(&header).unwrap_or(&text);
-            let mut text = snippet(body);
-            if let Some(date) = context.date_of(&records[i]) {
-                text.push_str(&format!("\n[Session date: {date}]"));
-            }
-            text
+            Evidence::new(body, context.date_of(&records[i]))
         })
         .collect()
 }
@@ -68,13 +104,31 @@ pub(super) struct FollowUp {
 impl FollowUp {
     pub fn grounded(
         reply: &serde_json::Value,
-        evidence: &[String],
+        evidence: &[Evidence],
         question: &str,
+        bridge_needed: bool,
     ) -> Option<Self> {
         if reply["status"] != "need_hop2" {
             return None;
         }
-        let corpus = evidence.join("\n").to_lowercase();
+        let corpus: Vec<_> = evidence
+            .iter()
+            .flat_map(|e| {
+                e.turns
+                    .iter()
+                    .map(|t| t.text.as_str())
+                    .chain(e.session_date.as_deref())
+            })
+            .map(str::to_lowercase)
+            .collect();
+        let grounded = |term: &str| {
+            let label = term.trim_matches(|c: char| !c.is_alphanumeric());
+            !label.is_empty()
+                && evidence::role_label(label).is_none()
+                && corpus
+                    .iter()
+                    .any(|text| text.contains(&term.to_lowercase()))
+        };
         let strings = |key: &str, limit: usize| {
             let mut result = Vec::<String>::new();
             for s in reply[key]
@@ -98,13 +152,13 @@ impl FollowUp {
         };
         let keywords: Vec<_> = strings("keywords", 4)
             .into_iter()
-            .filter(|s| corpus.contains(&s.to_lowercase()))
+            .filter(|s| grounded(s))
             .collect();
         let raw = reply["anchor"].as_str()?.trim();
-        let anchor = if !raw.is_empty()
-            && raw.chars().count() <= 120
-            && corpus.contains(&raw.to_lowercase())
-        {
+        if evidence::role_label(raw.trim_matches(|c: char| !c.is_alphanumeric())).is_some() {
+            return None;
+        }
+        let anchor = if !raw.is_empty() && raw.chars().count() <= 120 && grounded(raw) {
             raw
         } else {
             keywords.first()?
@@ -119,6 +173,9 @@ impl FollowUp {
             let asked = normalize(question);
             queries.retain(|q| normalize(q) != asked);
         }
+        if !bridge_needed && first_person(question) {
+            queries.retain(|q| first_person(q));
+        }
         if queries.is_empty() || keywords.is_empty() {
             return None;
         }
@@ -128,6 +185,17 @@ impl FollowUp {
             keywords,
         })
     }
+}
+
+fn first_person(text: &str) -> bool {
+    let q = crate::retrieval::normalized_text(text);
+    q.contains('我')
+        || q.split(|c: char| !c.is_alphanumeric()).any(|w| {
+            matches!(
+                w,
+                "i" | "my" | "me" | "mine" | "myself" | "we" | "us" | "our" | "ours"
+            )
+        })
 }
 
 pub(super) fn needed(
@@ -150,11 +218,13 @@ pub(super) fn needed(
             && !keywords.is_empty()
             && keywords.iter().all(|w| body.contains(&w.to_lowercase()))
     } else {
-        direct[top] >= 0. && aspects.iter().all(|a| a[top] >= 0.)
+        // Independent operands can be answered by different records.
+        aspects.iter().all(|a| max(a) >= 2.)
     };
-    (structural && !covered)
-        || (-1.5..3.0).contains(&best)
-        || (aspects.iter().any(|a| max(a) >= 2.) && aspects.iter().any(|a| max(a) < 0.))
+    !covered
+        && (structural
+            || (-1.5..3.0).contains(&best)
+            || (aspects.iter().any(|a| max(a) >= 2.) && aspects.iter().any(|a| max(a) < 0.)))
 }
 
 #[derive(Default)]

@@ -348,7 +348,7 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
             }
             assert_eq!(req.role, LlmRole::FollowUp);
             let payload: Value = serde_json::from_str(req.input).unwrap();
-            let lead = payload["evidence"][0].as_str().unwrap();
+            let lead = payload["evidence"][0]["turns"][0]["text"].as_str().unwrap();
             let anchor = if lead.contains("cousin") {
                 "Ming"
             } else {
@@ -421,7 +421,7 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
     for (q, pairs, calls) in [
         ("all positive", 24, 1),
         ("sparse", 24, 1),
-        ("needle shop", 24, 1),
+        ("needle shop", 64, 2),
         ("no positives", 64, 2),
     ] {
         let p = local.retrieve_profiled(q, 20).unwrap();
@@ -435,6 +435,7 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
     let probe = local.retrieve_profiled("needle shop", 3).unwrap();
     assert_eq!(probe.direct_pairs, 16);
     assert_eq!(probe.lookup_pairs_skipped, 48);
+    assert_eq!(probe.ranked_ids.len(), 80);
     assert_eq!(probe.records[0].memory.id, "r000");
     let chain = dir.path().join("chain");
     let store = QwenStore::open(&chain, Options::default(), models.clone()).unwrap();

@@ -30,10 +30,18 @@ pub fn session_date(source: &str) -> Option<Date> {
     Date::from_calendar_date(year, month.try_into().ok()?, day).ok()
 }
 
+fn weekday(date: Date) -> &'static str {
+    ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        [date.weekday().number_days_from_monday() as usize]
+}
+
 impl QueryContext {
     pub(super) fn query(&self, text: &str) -> String {
         match self.question_date {
-            Some(date) => format!("Question date / 提问日期: {date}\n{text}"),
+            Some(date) => format!(
+                "Question date / 提问日期: {date} ({})\n{text}",
+                weekday(date)
+            ),
             None => text.to_owned(),
         }
     }
@@ -54,22 +62,44 @@ impl QueryContext {
         let Some(date) = self.date_of(record) else {
             return String::new();
         };
-        let offset = self
-            .question_date
-            .map(|asked| {
-                let days = (asked - date).whole_days();
-                match days.cmp(&0) {
-                    std::cmp::Ordering::Greater => {
-                        format!(" ({days} days before question / 提问前 {days} 天)")
-                    }
-                    std::cmp::Ordering::Equal => " (question day / 提问当天)".into(),
-                    std::cmp::Ordering::Less => {
-                        format!(" ({} days after question / 提问后 {} 天)", -days, -days)
-                    }
+        let mut hints = vec![weekday(date).to_owned()];
+        if let Some(asked) = self.question_date {
+            let days = (asked - date).whole_days();
+            if days == 0 {
+                hints.push("question day / 提问当天".into());
+            } else {
+                let (earlier, later, direction, zh) = if days > 0 {
+                    (date, asked, "before", "前")
+                } else {
+                    (asked, date, "after", "后")
+                };
+                let n = days.abs();
+                let mut span = format!("{n} day{}", if n == 1 { "" } else { "s" });
+                if n % 7 == 0 {
+                    let w = n / 7;
+                    span.push_str(&format!(" / {w} week{}", if w == 1 { "" } else { "s" }));
                 }
-            })
-            .unwrap_or_default();
-        format!("Session date / 会话日期: {date}{offset}\n")
+                hints.push(format!("{span} {direction} question / 提问{zh} {n} 天"));
+                let weeks = (n + i64::from(earlier.weekday().number_days_from_monday())
+                    - i64::from(later.weekday().number_days_from_monday()))
+                    / 7;
+                if weeks > 0 && n % 7 != 0 {
+                    hints.push(format!(
+                        "{weeks} calendar week{} {direction}",
+                        if weeks == 1 { "" } else { "s" }
+                    ));
+                }
+                let months = (later.year() - earlier.year()) * 12 + later.month() as i32
+                    - earlier.month() as i32;
+                if months > 0 {
+                    hints.push(format!(
+                        "{months} calendar month{} {direction}",
+                        if months == 1 { "" } else { "s" }
+                    ));
+                }
+            }
+        }
+        format!("Session date / 会话日期: {date} ({})\n", hints.join(", "))
     }
 
     pub(super) fn document(&self, record: &Record) -> String {
@@ -107,6 +137,26 @@ fn append_adjacent(text: &mut String, body: &str) {
             text.push_str(&body[start..]);
         }
         _ => text.push_str(body),
+    }
+}
+
+pub(super) fn role_label(label: &str) -> Option<&'static str> {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "user" | "用户" => Some("user"),
+        "assistant" | "助手" => Some("assistant"),
+        "system" | "系统" => Some("system"),
+        "speaker" | "说话人" | "发言人" => Some("speaker"),
+        _ => None,
+    }
+}
+
+pub(super) fn role_body(text: &str) -> (Option<&'static str>, &str) {
+    if let Some((label, body)) = text.trim_start().split_once([':', '：'])
+        && let Some(role) = role_label(label)
+    {
+        (Some(role), body.trim_start())
+    } else {
+        (None, text)
     }
 }
 
@@ -224,17 +274,31 @@ pub(super) fn evidence_order(
     whole: &[f32],
     aspects: &[Vec<f32>],
     mut direct: Vec<usize>,
+    fusion: &[f64],
 ) -> Vec<usize> {
-    // A stable sort leaves the unscored tail in reciprocal-rank fusion order.
-    direct.sort_by(|&a, &b| {
-        whole[b].total_cmp(&whole[a]).then_with(|| {
-            if whole[a].is_finite() {
-                a.cmp(&b)
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-    });
+    // An explicit rejection is weak evidence about relative rank. Give that
+    // tail back to retrieval, with a bounded logit contribution. Unscored
+    // originals keep their full fusion signal and no cross-encoder bonus.
+    let max = fusion.iter().copied().fold(0.0, f64::max).max(f64::EPSILON);
+    let calibrated = |i: usize, score: f32| {
+        if score > -0.5 {
+            return f64::from(score);
+        }
+        let weak = if score.is_finite() {
+            1.0 / (1.0 - f64::from(score))
+        } else {
+            0.0
+        };
+        -2.0 + fusion[i] / max + 0.1 * weak
+    };
+    let sort = |order: &mut [usize], scores: &[f32]| {
+        order.sort_by(|&a, &b| {
+            calibrated(b, scores[b])
+                .total_cmp(&calibrated(a, scores[a]))
+                .then(a.cmp(&b))
+        });
+    };
+    sort(&mut direct, whole);
     let Some(&first) = direct.first() else {
         return direct;
     };
@@ -255,7 +319,7 @@ pub(super) fn evidence_order(
     }
     if !aspects.is_empty() {
         let scores = super::effective_scores(whole, aspects);
-        direct.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        sort(&mut direct, &scores);
     }
     order.extend(direct.into_iter().filter(|i| !seen.contains(i)));
     order
@@ -782,6 +846,11 @@ mod tests {
             .insert("s".into(), session_date("2024-02-29").unwrap());
         assert!(context.document(&record).contains("10 days before"));
         assert!(context.query("十天前买了什么？").contains("2024-03-10"));
+        context.question_date = session_date("2024-03-07");
+        assert!(context.query("when?").contains("2024-03-07 (Thu)"));
+        let header = context.header(&record);
+        assert!(header.contains("Thu, 7 days / 1 week before question"));
+        assert!(header.contains("1 calendar month before"));
         assert!(session_date("2023-02-29").is_none());
         assert!(session_date("undated session").is_none());
     }
@@ -868,6 +937,7 @@ mod tests {
                 vec![0., 1., 1., 1., 1., 9., 1.],
             ],
             (0..direct.len()).collect(),
+            &[0.; 7],
         );
         assert_eq!(&order[..3], &[0, 6, 5]);
         let facts =

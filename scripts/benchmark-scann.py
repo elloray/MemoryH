@@ -26,6 +26,7 @@ except ModuleNotFoundError:  # Imported by a launcher in the repository root.
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "target/scann-eval"
 DEPS = WORK / "deps"
+DEFAULT_SPLITTER_CACHE_MIB = 512
 GGUF = "Qwen3.5-2B-Q4_K_M.gguf"
 MODEL_REPO = "unsloth/Qwen3.5-2B-GGUF"
 MODEL_REV = "f6d5376be1edb4d416d56da11e5397a961aca8ae"
@@ -159,7 +160,7 @@ def prepare(models, example="scann_benchmark", target_dir=None):
 
 
 @contextmanager
-def local_splitter(binary, model, out, *, slots=None, cache_prompt=True):
+def local_splitter(binary, model, out, *, slots=None, cache_prompt=True, context_per_slot=4096, cache_mib=DEFAULT_SPLITTER_CACHE_MIB):
     if not needs_bundled_splitter():
         # The native router handles every role; the legacy address is unused.
         yield "127.0.0.1:8080"
@@ -195,12 +196,12 @@ def local_splitter(binary, model, out, *, slots=None, cache_prompt=True):
                 "-np",
                 str(slots),
                 "-c",
-                str(2048 * slots),
+                str(context_per_slot * slots),
                 "--reasoning",
                 "off",
                 "--cache-prompt" if cache_prompt else "--no-cache-prompt",
                 "--cache-ram",
-                "64" if cache_prompt else "0",
+                str(cache_mib) if cache_prompt else "0",
             ],
             stdout=log,
             stderr=subprocess.STDOUT,

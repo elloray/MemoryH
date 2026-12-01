@@ -346,6 +346,8 @@ def main(prepare_only):
         "insert_batch": 1024,
         "splitter_slots": 4,
         "cache_prompt": True,
+        "context_per_slot": prior.get("context_per_slot", 2048) if prior else 4096,
+        "cache_mib": prior.get("cache_mib", 64) if prior else bench.DEFAULT_SPLITTER_CACHE_MIB,
     }
     models = ROOT / "target/memoryh-models"
     paths = [
@@ -433,6 +435,7 @@ def main(prepare_only):
         ROOT / "target/memoryh-models/splitter" / bench.GGUF,
         OUT,
         slots=manifest["splitter_slots"], cache_prompt=manifest["cache_prompt"],
+        context_per_slot=manifest["context_per_slot"], cache_mib=manifest["cache_mib"],
     ) as addr:
         run_pipeline(units, addr, binary, manifest["insert_batch"], settings)
     put(

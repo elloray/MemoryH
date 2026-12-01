@@ -370,7 +370,11 @@ fn native_followup_recalls_target_summary_and_scores_only_the_new_records() {
     let question = "Which district did the colleague who introduced me to Alice move to?";
     let follow = models
         .splitter
-        .follow_up(question, &[anchor.body])
+        .follow_up(
+            question,
+            &[crate::qwen::hop::Evidence::new(&anchor.body, None)],
+            true,
+        )
         .unwrap()
         .expect("the district is missing");
     let prior = store.store.get("A:0").unwrap().unwrap();

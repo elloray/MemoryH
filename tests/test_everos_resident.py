@@ -241,7 +241,7 @@ class ResidentRunTest(unittest.TestCase):
                 else:
                     requests.append("follow_up")
                     snippets = json.loads(msg["messages"][-1]["content"])["evidence"]
-                    self.server.seen_anchor = any("Bob" in s for s in snippets)
+                    self.server.seen_anchor = any("Bob" in turn["text"] for snippet in snippets for turn in snippet["turns"])
                     answer = dict(
                         status="need_hop2",
                         anchor="Bob",

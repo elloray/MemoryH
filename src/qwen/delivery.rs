@@ -1,6 +1,7 @@
 //! Assemble reader evidence from the query's pinned head IDs after ranking.
-use super::{QueryContext, evidence};
+use super::{QueryContext, evidence, yuanbao};
 use crate::{Record, Result};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, serde::Serialize)]
@@ -18,11 +19,12 @@ pub(super) struct Delivery<'a> {
     pub context: &'a QueryContext,
     pub sources: &'a HashMap<String, Vec<String>>,
     pub budget: usize,
+    pub tokenizer: Option<&'a yuanbao::CardTokenizer>,
 }
 
 #[derive(Default)]
 struct Draft<'a> {
-    rows: Vec<&'a Record>,
+    rows: Vec<(&'a Record, Cow<'a, str>)>,
     anchors: Vec<String>,
     text: String,
     cost: usize,
@@ -30,22 +32,81 @@ struct Draft<'a> {
 }
 
 impl Delivery<'_> {
+    fn measure(&self, text: &str) -> Result<usize> {
+        self.tokenizer
+            .map_or_else(|| Ok(text.len()), |t| t.reader_length(text))
+    }
+
+    fn excerpt<'a>(
+        &self,
+        body: &'a str,
+        terms: &HashMap<String, u32>,
+        cap: usize,
+    ) -> Result<Cow<'a, str>> {
+        if let Some(t) = self.tokenizer {
+            return Ok(t.reader_excerpt(body, terms, cap)?.into());
+        }
+        // Without a reader tokenizer the existing budget is in UTF-8 bytes.
+        let width = cap.saturating_sub(6);
+        let floor = |i: usize| {
+            (i.saturating_sub(3)..=i)
+                .rev()
+                .find(|&j| body.is_char_boundary(j))
+                .unwrap()
+        };
+        let head = floor((width / 3).min(48));
+        let hit = crate::retrieval::tokenize(body)
+            .into_iter()
+            .filter_map(|word| {
+                let weight = terms.get(crate::retrieval::normalized_text(word).as_ref())?;
+                let pos = word.as_ptr() as usize - body.as_ptr() as usize;
+                Some((*weight, std::cmp::Reverse(pos)))
+            })
+            .max()
+            .map_or(0, |(_, pos)| pos.0);
+        if hit < width {
+            return Ok(format!("{}…", &body[..floor(width)]).into());
+        }
+        let span = width - head;
+        let start = floor(hit.saturating_sub(span / 2).min(body.len() - span));
+        let end = floor((start + span).min(body.len()));
+        Ok(format!("{}…{}…", &body[..head], &body[start..end]).into())
+    }
+
     pub fn build(
         &self,
         records: &[Record],
         selected: &[usize],
         read: impl FnOnce(&[String]) -> Result<Vec<Record>>,
-        measure: impl Fn(&str) -> Result<usize>,
+        query: &str,
+        keywords: &[String],
     ) -> Result<Vec<DeliveryBlock>> {
         let mut known: HashMap<_, _> = records.iter().map(|r| (r.memory.id.as_str(), r)).collect();
+        let live = |r: &Record| {
+            self.context.visible(r)
+                && (self.sources.contains_key(&r.memory.id)
+                    || self.heads.get(&r.memory.key) == Some(&r.memory.id))
+        };
+        let selected: Vec<_> = selected
+            .iter()
+            .copied()
+            .filter(|&i| live(&records[i]))
+            .collect();
+        let mut openers = vec![None; selected.len()];
         let neighborhoods: Vec<Vec<&String>> = selected
             .iter()
-            .map(|&i| {
+            .enumerate()
+            .map(|(rank, &i)| {
                 let m = &records[i].memory;
-                if self.sources.contains_key(&m.id) || self.heads.get(&m.key) != Some(&m.id) {
+                if self.sources.contains_key(&m.id) {
                     return vec![];
                 }
-                evidence::offset_keys(&m.key, &[-1, 1, -2])
+                if let Some((session, n, width)) = evidence::turn(&m.key)
+                    && n >= 4
+                {
+                    openers[rank] = self.heads.get(&format!("{session}{:0width$}", 0));
+                }
+                evidence::offset_keys(&m.key, &[-1, 1, -2, 2])
                     .filter_map(|key| self.heads.get(&key))
                     .collect()
             })
@@ -53,6 +114,8 @@ impl Delivery<'_> {
         let missing: BTreeSet<_> = neighborhoods
             .iter()
             .flatten()
+            .copied()
+            .chain(openers.iter().flatten().copied())
             .filter(|id| !known.contains_key(id.as_str()))
             .map(|id| (*id).clone())
             .collect();
@@ -94,57 +157,136 @@ impl Delivery<'_> {
             .iter()
             .map(|&i| records[i].memory.id.as_str())
             .collect();
-        let mut drafts: Vec<Draft> = (0..selected.len()).map(|_| Draft::default()).collect();
-        let mut remaining = self.budget;
-        let mut admitted = vec![false; selected.len()];
-        // Complete anchors first. Grow surviving blocks one neighbor per anchor per round.
-        for pass in 0..=3 {
+        let terms = yuanbao::query_terms(query, keywords);
+        let lengths = selected
+            .iter()
+            .map(|&i| self.measure(&records[i].memory.body))
+            .collect::<Result<Vec<_>>>()?;
+        // Price the complete set of anchors before spending anything on context.
+        // If their shared soft cap still overflows, shrink it and price the actual
+        // rendered blocks again, including separators, dates and provenance IDs.
+        let mut cap = if selected.len() == 1 {
+            lengths[0].max(240)
+        } else {
+            240
+        };
+        let (mut drafts, mut remaining) = loop {
+            let mut drafts: Vec<Draft> = (0..selected.len()).map(|_| Draft::default()).collect();
+            let mut spent: usize = 0;
             for (rank, &i) in selected.iter().enumerate() {
-                let row = if pass == 0 {
-                    &records[i]
+                let row = &records[i];
+                let m = &row.memory;
+                let body = if lengths[rank] > cap && !self.sources.contains_key(&m.id) {
+                    self.excerpt(&m.body, &terms, cap)?
                 } else {
-                    if !admitted[rank] {
-                        continue;
-                    }
-                    let Some(id) = neighborhoods[rank].get(pass - 1) else {
-                        continue;
-                    };
-                    if anchors.contains(id.as_str()) {
-                        continue;
-                    }
-                    known[id.as_str()]
+                    Cow::Borrowed(m.body.as_str())
                 };
-                if !self.context.visible(row)
-                    || (!self.sources.contains_key(&row.memory.id)
-                        && self.heads.get(&row.memory.key) != Some(&row.memory.id))
-                {
+                let d = &mut drafts[groups[rank]];
+                let pos = insert(d, row, body);
+                let (text, cost) = self.price(d, &anchors)?;
+                let total = spent - d.cost + cost;
+                if cap == 16 && total > self.budget {
+                    d.rows.remove(pos);
                     continue;
                 }
-                let draft = &mut drafts[groups[rank]];
-                if draft.rows.iter().any(|r| r.memory.id == row.memory.id) {
+                spent = total;
+                d.text = text;
+                d.cost = cost;
+                d.first_rank.get_or_insert(rank);
+                d.anchors.push(m.id.clone());
+            }
+            if spent <= self.budget {
+                break (drafts, self.budget - spent);
+            }
+            cap = (cap.saturating_mul(self.budget) / spent)
+                .min(cap.saturating_sub(cap.div_ceil(8)))
+                .max(16);
+        };
+
+        // A gap of at most three missing turns fits in the union of two ±2 windows.
+        let mut extents = HashMap::<&str, Vec<u64>>::new();
+        for &i in &selected {
+            if let Some((session, n, _)) = evidence::turn(&records[i].memory.key) {
+                extents.entry(session).or_default().push(n);
+            }
+        }
+        for turns in extents.values_mut() {
+            turns.sort_unstable();
+        }
+        let mut candidates = Vec::new();
+        let mut costs = HashMap::new();
+        for (rank, neighbors) in neighborhoods.iter().enumerate() {
+            if !drafts[groups[rank]]
+                .anchors
+                .contains(&records[selected[rank]].memory.id)
+            {
+                continue;
+            }
+            for (offset, &id) in neighbors.iter().chain(openers[rank].iter()).enumerate() {
+                let Some(&row) = known.get(id.as_str()) else {
+                    continue;
+                };
+                if anchors.contains(id.as_str()) || !live(row) {
                     continue;
                 }
-                let number = |r: &Record| evidence::turn(&r.memory.key).map(|(_, n, _)| n);
-                let pos = draft.rows.partition_point(|r| number(r) <= number(row));
-                draft.rows.insert(pos, row);
-                let mut text = render(&draft.rows, self.context, &anchors);
-                // Also charge the blank line that separates reader blocks.
-                let len = text.len();
-                text.push_str("\n\n");
-                let cost = measure(&text)?;
-                text.truncate(len);
-                if cost > remaining + draft.cost {
-                    draft.rows.remove(pos);
+                let cost = match costs.entry(id) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        *e.insert(self.measure(&row.memory.body)?)
+                    }
+                };
+                let (session, n, _) = evidence::turn(&row.memory.key).unwrap();
+                let turns = &extents[session];
+                let at = turns.partition_point(|&t| t < n);
+                let bridge = at > 0 && at < turns.len() && turns[at] - turns[at - 1] <= 4;
+                let opener = offset == neighbors.len();
+                let role = evidence::role_body(&row.memory.body).0;
+                if opener && (cost > 160 || matches!(role, Some("assistant" | "system"))) {
                     continue;
                 }
-                remaining = remaining + draft.cost - cost;
-                draft.cost = cost;
-                draft.text = text;
-                if pass == 0 {
-                    draft.first_rank.get_or_insert(rank);
-                    admitted[rank] = true;
-                    draft.anchors.push(row.memory.id.clone());
-                }
+                let tier = match (cost <= 160, bridge, opener) {
+                    (true, true, _) => 0,
+                    (true, false, false) => 1,
+                    (true, false, true) => 2,
+                    _ => 3,
+                };
+                candidates.push(((tier, rank, offset), row));
+            }
+        }
+        candidates.sort_by_key(|(priority, _)| *priority);
+        let mut seen = HashSet::new();
+        for ((_, rank, _), row) in candidates {
+            if !seen.insert(&row.memory.id) {
+                continue;
+            }
+            let d = &mut drafts[groups[rank]];
+            let pos = insert(d, row, Cow::Borrowed(&row.memory.body));
+            let (text, cost) = self.price(d, &anchors)?;
+            if cost > remaining + d.cost {
+                d.rows.remove(pos);
+                continue;
+            }
+            remaining = remaining + d.cost - cost;
+            d.cost = cost;
+            d.text = text;
+        }
+        // Restore verbatim anchors when the remaining space can pay for them.
+        for (rank, &i) in selected.iter().enumerate() {
+            let d = &mut drafts[groups[rank]];
+            let Some(pos) = d.rows.iter().position(|(r, body)| {
+                r.memory.id == records[i].memory.id && matches!(body, Cow::Owned(_))
+            }) else {
+                continue;
+            };
+            let excerpt =
+                std::mem::replace(&mut d.rows[pos].1, Cow::Borrowed(&records[i].memory.body));
+            let (text, cost) = self.price(d, &anchors)?;
+            if cost <= remaining + d.cost {
+                remaining = remaining + d.cost - cost;
+                d.cost = cost;
+                d.text = text;
+            } else {
+                d.rows[pos].1 = excerpt;
             }
         }
         drafts.sort_by_key(|draft| draft.first_rank);
@@ -157,8 +299,9 @@ impl Delivery<'_> {
                     line_sources: Vec<Vec<String>>,
                 }
                 let line_sources = match d.rows.as_slice() {
-                    [r] if self.sources.contains_key(&r.memory.id)
-                        && r.memory.key.starts_with("__derived__/rollup/") =>
+                    [(r, _)]
+                        if self.sources.contains_key(&r.memory.id)
+                            && r.memory.key.starts_with("__derived__/rollup/") =>
                     {
                         Some(
                             serde_json::from_str::<CardSources>(&r.memory.source)
@@ -170,7 +313,7 @@ impl Delivery<'_> {
                 };
                 let mut seen = HashSet::new();
                 let mut sources = Vec::new();
-                for r in d.rows {
+                for (r, _) in d.rows {
                     let id = &r.memory.id;
                     for source in self
                         .sources
@@ -192,12 +335,33 @@ impl Delivery<'_> {
             })
             .collect()
     }
+    fn price(&self, d: &Draft, anchors: &HashSet<&str>) -> Result<(String, usize)> {
+        let mut text = render(&d.rows, self.context, anchors);
+        let len = text.len();
+        text.push_str("\n\n");
+        let cost = self.measure(&text)?;
+        text.truncate(len);
+        Ok((text, cost))
+    }
 }
 
-fn render(rows: &[&Record], context: &QueryContext, anchors: &HashSet<&str>) -> String {
+fn insert<'a>(draft: &mut Draft<'a>, row: &'a Record, body: Cow<'a, str>) -> usize {
+    let number = |r: &Record| evidence::turn(&r.memory.key).map(|(_, n, _)| n);
+    let pos = draft
+        .rows
+        .partition_point(|(r, _)| number(r) <= number(row));
+    draft.rows.insert(pos, (row, body));
+    pos
+}
+
+fn render(
+    rows: &[(&Record, Cow<'_, str>)],
+    context: &QueryContext,
+    anchors: &HashSet<&str>,
+) -> String {
     let mut text = String::new();
     let mut date = None;
-    for r in rows {
+    for (r, body) in rows {
         if !text.is_empty() {
             text.push('\n');
         }
@@ -223,7 +387,7 @@ fn render(rows: &[&Record], context: &QueryContext, anchors: &HashSet<&str>) -> 
         } else {
             " | context] "
         });
-        text.push_str(&m.body);
+        text.push_str(body);
     }
     text
 }
@@ -233,6 +397,63 @@ mod tests {
     use super::*;
     use crate::qwen::session_date;
     use crate::{Memory, Mutation, Options, Store};
+
+    #[test]
+    fn long_ranked_turns_leave_room_for_bridges_symmetric_neighbors_and_premises() {
+        let mut records = Vec::new();
+        let mut heads = im::HashMap::new();
+        let mut add = |key: &str, body: String| {
+            heads.insert(key.to_owned(), key.to_owned());
+            records.push(Record {
+                revision: 1,
+                supersedes: None,
+                memory: Memory {
+                    key: key.into(),
+                    id: key.into(),
+                    source: String::new(),
+                    body,
+                },
+            });
+            records.len() - 1
+        };
+        let long = format!(
+            "assistant: {} quartz ring {}",
+            "suggestion ".repeat(100),
+            "advice ".repeat(100)
+        );
+        let mut selected = vec![add("S:4", long.clone()), add("S:8", "user: last".into())];
+        for (key, text) in [
+            ("S:0", "user: premise"),
+            ("S:2", "user: prior"),
+            ("S:6", "user: bridge"),
+            ("S:10", "user: next"),
+        ] {
+            add(key, text.into());
+        }
+        add("S:5", long.clone());
+        for n in 0..18 {
+            selected.push(add(&format!("other-{n}"), long.clone()));
+        }
+        let blocks = Delivery {
+            heads: &heads,
+            context: &Default::default(),
+            sources: &HashMap::new(),
+            budget: 4096,
+            tokenizer: None,
+        }
+        .build(&records, &selected, |_| unreachable!(), "quartz", &[])
+        .unwrap();
+        let text = blocks
+            .iter()
+            .map(|b| format!("{}\n\n", b.text))
+            .collect::<String>();
+        assert!(text.len() <= 4096 && text.contains("quartz"));
+        assert_eq!(blocks.iter().map(|b| b.anchor_ids.len()).sum::<usize>(), 20);
+        for fact in ["user: bridge", "user: premise", "user: prior", "user: next"] {
+            assert!(text.contains(fact), "{fact}");
+        }
+        assert!(!blocks[0].source_ids.iter().any(|id| id == "S:5"));
+    }
 
     #[test]
     fn pinned_heads_survive_concurrent_replacement_and_skip_holes_and_future_turns() {
@@ -297,6 +518,7 @@ mod tests {
             context: &context,
             sources: &sources,
             budget: 4096,
+            tokenizer: None,
         };
         let blocks = delivery
             .build(
@@ -306,7 +528,8 @@ mod tests {
                     assert_eq!(ids, ["v10", "v14"]);
                     store.recalled_records(ids)
                 },
-                |s| Ok(s.len()),
+                "",
+                &[],
             )
             .unwrap();
         assert_eq!(blocks.len(), 3);
@@ -331,7 +554,8 @@ mod tests {
                 &records,
                 &[2, 0, 3],
                 |ids| store.recalled_records(ids),
-                |s| Ok(s.len()),
+                "",
+                &[],
             )
             .unwrap();
         assert_eq!(blocks.len(), 1);

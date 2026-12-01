@@ -1,7 +1,8 @@
 //! Pointwise Yuanbao decision scoring with its trained chat template.
 mod windows;
 use super::mps;
-use windows::{Document, Excerpt, MARKER, OMISSION, query_terms};
+pub(super) use windows::query_terms;
+use windows::{Document, Excerpt, MARKER, OMISSION};
 
 use lru::LruCache;
 use std::{collections::HashMap, num::NonZeroUsize, path::Path, sync::Arc};
@@ -48,6 +49,28 @@ impl CardTokenizer {
             .encode_fast(text, false)
             .map(|enc| enc.len())
             .map_err(inference_error)
+    }
+
+    pub(super) fn reader_excerpt(
+        &self,
+        body: &str,
+        terms: &HashMap<String, u32>,
+        limit: usize,
+    ) -> Result<String> {
+        let encoding = self
+            .tokenizer
+            .encode(format!("{MARKER}{body}"), false)
+            .map_err(inference_error)?;
+        let doc = Document::new(encoding);
+        let window = doc.align(doc.windows(limit, 1, terms, || body)[0]);
+        let Some(excerpt) = doc.excerpt(window) else {
+            return Ok(body.to_owned());
+        };
+        let mut text = excerpt.text(body);
+        if !excerpt.reaches_end(body) {
+            text.push_str(OMISSION);
+        }
+        Ok(text)
     }
 
     fn length(&self, input: String) -> Result<usize> {
