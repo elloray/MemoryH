@@ -34,7 +34,9 @@ const INSTRUCTION: &str = concat!(
     r#"
 先判断：答案是否需要两条独立的记忆？只要需要，就填写两个 subquestions；即使只有一个筛选条件也要拆分。事件先后 → 查每个事件的日期；差值 → 查两个数值；以另一次经历为界的累计 → 选 inventory，分别查待累计的经历和边界事件的时间。只有单一事实或无需另一个事件的普通清点才输出 []。
 例：Which came first, signing the lease or changing schools? 输出 {"bridge_needed":false,"intent":"lookup","keywords":["lease","school"],"subquestions":["When was the lease signed?","When did the school change happen?"]}。
-例：How many classes had I taken before I got my license? 输出 {"bridge_needed":true,"intent":"inventory","keywords":["class","license"],"subquestions":["Which classes did I take, and when?","When did I get my license?"],"inventory_filters":[{"subject":"user","states":["completed"],"topics":["class"],"time_quote":"before I got my license","from":"","until":""}]}。"#,
+例：How many classes had I taken before I got my license? 输出 {"bridge_needed":true,"intent":"inventory","keywords":["class","license"],"subquestions":["Which classes did I take, and when?","When did I get my license?"],"inventory_filters":[{"subject":"user","states":["completed"],"topics":["class"],"time_quote":"before I got my license","from":"","until":""}]}。
+问获得物品（acquire/get/receive）且未限定付费时，states 同时填 purchased 和 owned，收礼也算获得；明确问购买才只选 purchased。已完成活动的 topics 可包含活动及其产物类别。
+相对提问日期的滚动范围必须换算成具体 ISO 起止日。例：Question date 2024-06-20，past two weeks 为 from="2024-06-06", until="2024-06-20"；last two months 为 from="2024-04-20", until="2024-06-20"。"#,
 );
 const PLAN_GRAMMAR: &str = r#"root ::= "{\"bridge_needed\":" boolean ",\"intent\":" (ordinary | inventory) "}"
 ordinary ::= ("\"lookup\"" | "\"recommendation\"") common
@@ -58,7 +60,7 @@ const SHORT_FACT_INSTRUCTION: &str = concat!(
     inventory_protocol!(),
     " Keep each independent source's mention on its own row."
 );
-const FILTERED_FACT_INSTRUCTION: &str = r#"Extract facts answering the inventory question. Match the subject, topic and state of one numbered filter, including a fact mentioned in passing in a user's question. Use the actual state in the sentence. Owning an item alone does not establish a purchase or repair. Ignore suggestions and hypothetical events. Copy the literal item or event name and any stated occurrence day. Use "" for an unknown day. Exclude known dates outside the matching filter. Return one row per source, state and filter: [source,["literal name"],"state","event_day",filter_index], with zero-based indices. Example: for a purchase filter at index 0 and source 2 "I bought an oak table yesterday", return {"facts":[[2,["oak table"],"purchased","yesterday",0]]}. Return {"facts":[]} when no source qualifies."#;
+const FILTERED_FACT_INSTRUCTION: &str = r#"Extract facts answering the inventory question. Match the subject, topic and state of one numbered filter, including a fact mentioned in passing in a user's question. Use the state supported by the sentence. For an activity topic, extract the named result of doing it (for example, a pot I made in a ceramics class is evidence of completed pottery). For an acquisition, receiving or getting an item establishes acquired ownership without a price. Mere continuing ownership does not establish a new acquisition or repair. Ignore suggestions and hypothetical events. Copy the literal item or event name and any stated occurrence day. Use "" for an unknown day. Exclude known dates outside the matching filter. Return one row per source, state and filter: [source,["literal name"],"state","event_day",filter_index], with zero-based indices. Example: for a purchase filter at index 0 and source 2 "I bought an oak table yesterday", return {"facts":[[2,["oak table"],"purchased","yesterday",0]]}. Return {"facts":[]} when no source qualifies."#;
 const MATCH_INSTRUCTION: &str = "Cluster the confirmed inventory items within each date/domain bucket. Rows contain [ID,name,quote,session,event day]. Return one group ID per row in input order. Use the earliest ID of the very same instance within its bucket, otherwise its own ID. Distinct possessions, recurring events and items enumerated together stay separate.";
 
 pub(super) struct InventoryFact {
@@ -110,6 +112,10 @@ pub(super) struct InventoryQuery<'a> {
 }
 
 impl InventoryQuery<'_> {
+    pub(super) fn has_date_bound(self) -> bool {
+        self.filters.iter().any(atoms::Filter::has_date_bound)
+    }
+
     fn schema(self, sources: usize) -> SchemaSpec {
         let filtered = !self.filters.is_empty();
         let indices = (0..sources)
@@ -180,12 +186,15 @@ fn passage(source: usize, text: &str, day: Option<Date>) -> Value {
 fn batch_ranges(
     costs: impl Iterator<Item = (usize, usize)>,
     originals: usize,
+    separate: impl Fn(usize) -> bool,
 ) -> Vec<std::ops::Range<usize>> {
     let (mut start, mut end, mut bytes, mut sentences) = (0, 0, 2, 0);
     let mut batches = Vec::new();
     for (size, count) in costs {
         if start < end
-            && (end - start == originals
+            && (separate(end)
+                || separate(start)
+                || end - start == originals
                 || bytes + size > PASSAGE_BYTES
                 || sentences + count > PASSAGE_SENTENCES)
         {
@@ -203,7 +212,10 @@ fn batch_ranges(
 }
 
 impl InventoryChunk<'_> {
-    pub(super) fn batches(chunks: &[Self]) -> Vec<std::ops::Range<usize>> {
+    pub(super) fn batches(
+        chunks: &[Self],
+        separate: impl Fn(usize) -> bool,
+    ) -> Vec<std::ops::Range<usize>> {
         batch_ranges(
             chunks.iter().map(|c| {
                 evidence_sentences(c.text).fold((0, 0), |(bytes, n), text| {
@@ -218,6 +230,7 @@ impl InventoryChunk<'_> {
                 })
             }),
             4,
+            separate,
         )
     }
 }
@@ -330,7 +343,15 @@ impl Splitter {
             query
         };
         let output = self.complete(LlmRole::Plan, INSTRUCTION, input, schema, 512, None)?;
-        parse(query, output.get("plan").unwrap_or(&output))
+        let mut plan = parse(query, output.get("plan").unwrap_or(&output))?;
+        if let Some(day) = date
+            && !plan.bridge_needed
+        {
+            for filter in &mut plan.inventory {
+                filter.resolve_window(query, day);
+            }
+        }
+        Ok(plan)
     }
 
     pub(super) fn follow_up(
@@ -536,10 +557,7 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
                 .filter(|&n| n < chunks.len())
                 .ok_or_else(|| CompletionError::failed("invalid inventory source"))?;
             let c = &chunks[i];
-            let mut day = span
-                .as_str()
-                .and_then(|span| extracted_day(span, c.text, c.day));
-            if filtered {
+            let constraints = if filtered {
                 let Some(filter) = filter_index
                     .and_then(Value::as_u64)
                     .and_then(|n| usize::try_from(n).ok())
@@ -550,25 +568,35 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
                 let Ok(state) = serde_json::from_value::<atoms::State>(status.clone()) else {
                     continue;
                 };
-                if !filter.allows_state(state)
-                    || day.is_some_and(|d| !filter.allows_day(&d.to_string()))
-                {
+                if !filter.allows_state(state) {
                     continue;
                 }
-                // A purchase date qualifies the item but is not part of a possession's identity.
-                if matches!(state, atoms::State::Owned | atoms::State::Purchased) {
-                    day = None;
-                }
-            } else if status != "confirmed" {
+                Some((filter, state))
+            } else if status == "confirmed" {
+                None
+            } else {
                 continue;
-            }
+            };
             let names = names.ok_or_else(|| CompletionError::failed("missing inventory items"))?;
+            let span = span.as_str().unwrap_or("").trim();
             for mention in names.iter().filter_map(Value::as_str) {
-                if let Some(name) = verbatim_mention(c.text, mention) {
-                    found[i].push(InventoryFact::new(name, c.text.trim(), &c.session, day));
-                } else {
+                let Some((quote, name)) = evidence_sentences(c.text)
+                    .filter_map(|quote| verbatim_mention(quote, mention).map(|name| (quote, name)))
+                    .min_by_key(|(quote, _)| !quote.contains(span))
+                else {
                     unsupported = true;
+                    continue;
+                };
+                let mut day = extracted_day(span, quote, c.day);
+                if let Some((filter, state)) = constraints {
+                    if day.is_some_and(|d| !filter.allows_day(&d.to_string())) {
+                        continue;
+                    }
+                    if matches!(state, atoms::State::Owned | atoms::State::Purchased) {
+                        day = None;
+                    }
                 }
+                found[i].push(InventoryFact::new(name, quote.trim(), &c.session, day));
             }
         }
         Ok((found, unsupported))
@@ -582,6 +610,38 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
         session_day: Option<Date>,
         deadline: Instant,
     ) -> ExtractedChunk {
+        // A filtered original can contain a self-report after several unrelated
+        // sentences. Give it one source number and ground each name in its own
+        // sentence below, so its attribution survives the surrounding discussion.
+        if query.has_date_bound() && part.len() <= CHUNK_BYTES {
+            let original = InventoryChunk {
+                text: part,
+                session: session.to_owned(),
+                day: session_day,
+            };
+            match self.indexed_facts(
+                Passages::OneOriginal,
+                query,
+                &[original],
+                deadline,
+                self.chunk_timeout,
+            ) {
+                Ok((items, _)) => {
+                    return ExtractedChunk {
+                        facts: items.into_iter().flatten().collect(),
+                        incomplete: false,
+                    };
+                }
+                // A long original may still fit sentence by sentence.
+                Err(CompletionError::ContextLimit | CompletionError::Truncated) => {}
+                Err(_) => {
+                    return ExtractedChunk {
+                        facts: Vec::new(),
+                        incomplete: true,
+                    };
+                }
+            }
+        }
         let sentences: Vec<_> = evidence_sentences(part)
             .map(|text| InventoryChunk {
                 text,
@@ -599,7 +659,7 @@ If another passage says Mara plays the harp, return {"anchor":"","status":"suffi
             )
         });
         let mut chunk = ExtractedChunk::default();
-        for range in batch_ranges(costs, PASSAGE_SENTENCES) {
+        for range in batch_ranges(costs, PASSAGE_SENTENCES, |_| false) {
             match self.indexed_facts(
                 Passages::OneOriginal,
                 query,

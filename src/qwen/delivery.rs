@@ -15,6 +15,7 @@ pub struct DeliveryBlock {
 }
 
 pub(super) struct Delivery<'a> {
+    pub core_anchors: usize,
     pub heads: &'a im::HashMap<String, String>,
     pub context: &'a QueryContext,
     pub sources: &'a HashMap<String, Vec<String>>,
@@ -245,6 +246,7 @@ impl Delivery<'_> {
                     continue;
                 }
                 let tier = match (cost <= 160, bridge, opener) {
+                    (true, _, true) if rank < self.core_anchors => 0,
                     (true, true, _) => 0,
                     (true, false, false) => 1,
                     (true, false, true) => 2,
@@ -399,6 +401,49 @@ mod tests {
     use crate::{Memory, Mutation, Options, Store};
 
     #[test]
+    fn core_opener_precedes_a_weaker_anchors_short_neighbor() {
+        let records: Vec<_> = ["A:4", "B:4", "A:0", "B:6"]
+            .into_iter()
+            .map(|id| Record {
+                revision: 1,
+                supersedes: None,
+                memory: Memory {
+                    id: id.into(),
+                    key: id.into(),
+                    body: "user: evidence".into(),
+                    source: String::new(),
+                },
+            })
+            .collect();
+        let heads = records
+            .iter()
+            .map(|r| (r.memory.key.clone(), r.memory.id.clone()))
+            .collect();
+        let mut delivery = Delivery {
+            core_anchors: 1,
+            heads: &heads,
+            context: &Default::default(),
+            sources: &HashMap::new(),
+            budget: 0,
+            tokenizer: None,
+        };
+        let row = |i: usize| (&records[i], Cow::Borrowed(records[i].memory.body.as_str()));
+        let anchors = HashSet::from(["A:4", "B:4"]);
+        delivery.budget = render(&[row(2), row(0)], delivery.context, &anchors).len()
+            + render(&[row(1)], delivery.context, &anchors).len()
+            + 4;
+        for (core, expected) in [(1, "A:0"), (0, "B:6")] {
+            delivery.core_anchors = core;
+            let blocks = delivery
+                .build(&records, &[0, 1], |_| unreachable!(), "", &[])
+                .unwrap();
+            let ids: Vec<_> = blocks.iter().flat_map(|b| &b.source_ids).collect();
+            assert_eq!(ids.len(), 3);
+            assert!(ids.iter().any(|id| id.as_str() == expected));
+        }
+    }
+
+    #[test]
     fn long_ranked_turns_leave_room_for_bridges_symmetric_neighbors_and_premises() {
         let mut records = Vec::new();
         let mut heads = im::HashMap::new();
@@ -435,6 +480,7 @@ mod tests {
             selected.push(add(&format!("other-{n}"), long.clone()));
         }
         let blocks = Delivery {
+            core_anchors: 2,
             heads: &heads,
             context: &Default::default(),
             sources: &HashMap::new(),
@@ -514,6 +560,7 @@ mod tests {
         };
         let sources = HashMap::from([("page".to_owned(), vec!["s1".to_owned(), "s2".to_owned()])]);
         let delivery = Delivery {
+            core_anchors: 0,
             heads: &heads,
             context: &context,
             sources: &sources,

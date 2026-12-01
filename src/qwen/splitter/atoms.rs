@@ -46,10 +46,70 @@ pub(in crate::qwen) struct Filter {
     until: String,
 }
 
+// Calendar arithmetic is deterministic only for a range explicitly tied to the
+// question day. An event used as a boundary must be resolved from its evidence.
+fn question_window_start(quote: &str, asked: time::Date) -> Option<time::Date> {
+    let phrase = quote.to_ascii_lowercase();
+    let words: Vec<_> = phrase.split_whitespace().collect();
+    let range = words
+        .strip_prefix(&["in"])
+        .or_else(|| words.strip_prefix(&["over"]))
+        .unwrap_or(&words);
+    let range = range.strip_prefix(&["the"]).unwrap_or(range);
+    let (count, unit) = match range {
+        [
+            "since",
+            "the",
+            "start" | "beginning",
+            "of",
+            "the" | "this",
+            "year",
+        ] => return time::Date::from_ordinal_date(asked.year(), 1).ok(),
+        ["past", unit] => (1, *unit),
+        ["past" | "last", amount @ .., unit] => {
+            let count = match amount {
+                ["a" | "one"] => 1,
+                ["two"] => 2,
+                ["three" | "few"] | ["a", "few"] => 3,
+                ["four"] => 4,
+                [number] => number.parse::<u32>().ok().filter(|n| *n > 0)?,
+                _ => return None,
+            };
+            (count, *unit)
+        }
+        _ => return None,
+    };
+    match unit {
+        "day" | "days" => asked.checked_sub(time::Duration::days(i64::from(count))),
+        "week" | "weeks" => asked.checked_sub(time::Duration::weeks(i64::from(count))),
+        "month" | "months" => {
+            let index = i64::from(asked.year()) * 12 + asked.month() as i64 - 1 - i64::from(count);
+            let year = i32::try_from(index.div_euclid(12)).ok()?;
+            let month = time::Month::try_from((index.rem_euclid(12) + 1) as u8).ok()?;
+            time::Date::from_calendar_date(year, month, asked.day().min(month.length(year))).ok()
+        }
+        _ => None,
+    }
+}
+
 impl Filter {
+    pub(super) fn resolve_window(&mut self, query: &str, asked: time::Date) {
+        let quote = self.time_quote.trim();
+        if query.contains(quote)
+            && let Some(start) = question_window_start(quote, asked)
+        {
+            self.from = start.to_string();
+            self.until = asked.to_string();
+        }
+    }
+
     pub(super) fn allows_state(&self, state: State) -> bool {
         self.states.contains(&state)
             || (state == State::Purchased && self.states.contains(&State::Owned))
+    }
+
+    pub(super) fn has_date_bound(&self) -> bool {
+        !self.from.is_empty() || !self.until.is_empty()
     }
 
     pub(super) fn allows_day(&self, iso: &str) -> bool {
@@ -605,6 +665,44 @@ impl Splitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grounded_rolling_windows_use_the_question_day_and_clamp_calendar_months() {
+        let asked = crate::qwen::session_date("2024-03-31").unwrap();
+        for (quote, from) in [
+            ("past month", "2024-02-29"),
+            ("since the start of the year", "2024-01-01"),
+            ("last two months", "2024-01-31"),
+            ("in the past few months", "2023-12-31"),
+            ("over the past two weeks", "2024-03-17"),
+        ] {
+            let query = format!("What did I finish {quote}?");
+            let mut f = filters(
+                &query,
+                &json!([{"subject":"user","topics":["task"],
+                "states":["completed"],"time_quote":quote,"from":"","until":""}]),
+            )
+            .pop()
+            .unwrap();
+            f.resolve_window(&query, asked);
+            assert_eq!(f.from, from);
+            assert_eq!(f.until, "2024-03-31");
+            assert!(f.allows_day(from) && f.allows_day(&f.until));
+            assert!(!f.allows_day("2024-04-01"));
+        }
+        let query = "What did I finish before I moved?";
+        for quote in ["before I moved", "past month", ""] {
+            let mut f = filters(
+                query,
+                &json!([{"subject":"user","topics":["task"],
+                "states":["completed"],"time_quote":quote,"from":"","until":""}]),
+            )
+            .pop()
+            .unwrap();
+            f.resolve_window(query, asked);
+            assert!(f.from.is_empty() && f.until.is_empty());
+        }
+    }
 
     #[test]
     fn a_named_actor_in_a_reported_event_takes_precedence_over_the_speaker() {

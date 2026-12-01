@@ -417,16 +417,17 @@ pub(super) fn reserve_aspects(
     reserved
 }
 
-/// Keep independent facts and reserved aspect/hop evidence. Fill remaining slots
-/// from uncovered delivery windows, preserving the calibrated order within each tier.
+/// Reorder the head for delivery and return the length of its supported prefix.
+/// The complete ranking (and thus the caller's requested k) survives packing.
 pub(super) fn pack_anchors(
     order: &mut Vec<usize>,
     records: &[Record],
+    relevance: &[f32],
     facts: &std::collections::BTreeMap<String, BTreeSet<String>>,
     protected: &[usize],
     k: usize,
 ) -> usize {
-    let slots = k.min(INVENTORY_HEAD);
+    let slots = k.min(INVENTORY_HEAD).min(order.len());
     // A caller asking for a longer ranked list still gets its full selection.
     let candidates = if k > slots {
         &order[..k.min(order.len())]
@@ -439,9 +440,19 @@ pub(super) fn pack_anchors(
     let mut third = Vec::new();
     let mut adjacent = Vec::new();
     let mut selected = Vec::new();
+    let supported = |i: usize| {
+        relevance[i] >= -0.5
+            || protected.contains(&i)
+            || facts
+                .get(&records[i].memory.id)
+                .is_some_and(|fs| !fs.is_empty())
+    };
     for &i in candidates {
         if selected.len() == slots {
             break;
+        }
+        if !supported(i) {
+            continue;
         }
         let m = &records[i].memory;
         let labels = facts.get(&m.id);
@@ -480,15 +491,66 @@ pub(super) fn pack_anchors(
             selected.push(i);
         }
     }
-    let count = if k > slots {
-        candidates.len()
+    let core_len = selected.len();
+    if core_len == 0 && slots >= 8 {
+        // With no supported hits, the head can contain only assistant advice
+        // for an otherwise relevant session. Pair up to two such sessions
+        // with a ranked user account, without introducing any new session.
+        let head = &candidates[..slots];
+        let mut assistant_only: HashSet<_> =
+            head.iter().map(|&i| session_key(&records[i])).collect();
+        for &i in head {
+            if role_body(&records[i].memory.body).0 != Some("assistant") {
+                assistant_only.remove(session_key(&records[i]));
+            }
+        }
+        let premises: Vec<_> = candidates[slots..candidates.len().min(2 * slots)]
+            .iter()
+            .copied()
+            .filter(|&i| {
+                role_body(&records[i].memory.body).0 == Some("user")
+                    && assistant_only.remove(session_key(&records[i]))
+            })
+            .take((slots / 8).min(2))
+            .collect();
+        let repeated_advice: Vec<_> = (0..slots)
+            .rev()
+            .filter(|&rank| {
+                let r = &records[head[rank]];
+                role_body(&r.memory.body).0 == Some("assistant")
+                    && head[..rank]
+                        .iter()
+                        .any(|&i| session_key(&records[i]) == session_key(r))
+            })
+            .take(premises.len())
+            .collect();
+        selected.extend(
+            head.iter()
+                .enumerate()
+                .filter(|(rank, _)| !repeated_advice.contains(rank))
+                .map(|(_, &i)| i),
+        );
+        selected.extend(premises.into_iter().take(repeated_advice.len()));
     } else {
-        selected.len()
-    };
+        // Explore only near misses already in the calibrated head. Deeper hits need
+        // independent evidence to displace a ranked turn from its delivery window.
+        let mut sessions: HashSet<_> = selected.iter().map(|&i| session_key(&records[i])).collect();
+        let spare = slots - selected.len();
+        selected.extend(
+            candidates[..slots]
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    (-3.0..-0.5).contains(&relevance[i])
+                        && sessions.insert(session_key(&records[i]))
+                })
+                .take(spare.min(2)),
+        );
+    }
     let admitted: HashSet<_> = selected.iter().copied().collect();
     selected.extend(order.iter().copied().filter(|i| !admitted.contains(i)));
     *order = selected;
-    count
+    core_len
 }
 
 /// Preserve a channel winner corroborated near the top of the other channel.
@@ -878,14 +940,57 @@ mod tests {
         .map(|(i, f)| (rows[i].memory.id.clone(), BTreeSet::from([f.to_string()])))
         .collect();
         let mut order: Vec<_> = (0..rows.len()).collect();
-        let n = pack_anchors(&mut order, &rows, &facts, &[], 8);
-        assert_eq!(&order[..n], &[0, 2, 5, 6, 7, 8]);
-        assert_eq!(&order[n..], &[1, 3, 4]);
-        let mut order = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
-        let n = pack_anchors(&mut order, &rows, &Default::default(), &[], 5);
-        assert_eq!(&order[..n], &[0, 3, 7, 8, 4]);
-        let n = pack_anchors(&mut order, &rows, &Default::default(), &[], 200);
-        assert_eq!(n, rows.len());
+        let scores = [2., 2., 2., 1., 1., 1., 1., -1., -8.];
+        let core = pack_anchors(&mut order, &rows, &scores, &facts, &[], 8);
+        assert_eq!(&order[..core], &[0, 2, 5, 6]);
+        assert_eq!(&order[..8], &[0, 2, 5, 6, 7, 1, 3, 4]);
+        let mut order: Vec<_> = (0..rows.len()).collect();
+        let core = pack_anchors(&mut order, &rows, &scores, &Default::default(), &[], 5);
+        assert_eq!(core, 3);
+        assert_eq!(&order[..5], &[0, 3, 4, 1, 2]);
+        let mut single = (0..7).collect();
+        pack_anchors(&mut single, &rows, &scores, &Default::default(), &[], 20);
+        assert_eq!(single, [0, 3, 4, 1, 2, 5, 6]);
+    }
+
+    #[test]
+    fn one_long_session_keeps_full_top_k_and_deep_negatives_cannot_buy_diversity() {
+        let keys: Vec<_> = (0..30).map(|n| format!("A:{n}")).collect();
+        let mut rows = originals(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+        let keys: Vec<_> = (0..30).map(|n| format!("tail{n}:0")).collect();
+        rows.extend(originals(
+            &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
+        let mut order: Vec<_> = (0..rows.len()).collect();
+        let mut scores = vec![1.; 30];
+        scores.resize(rows.len(), -8.);
+        let core = pack_anchors(&mut order, &rows, &scores, &Default::default(), &[], 20);
+        assert_eq!(&order[..core], &[0, 3, 6]);
+        assert_eq!(
+            order[..20].iter().copied().collect::<BTreeSet<_>>(),
+            (0..20).collect()
+        );
+        assert_eq!(&order[20..], &(20..rows.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn all_weak_inventory_keeps_a_user_account_for_an_assistant_only_head_session() {
+        let mut rows = originals(&[
+            "A:5", "B:0", "B:1", "B:2", "B:3", "B:4", "B:5", "B:6", "C:0", "A:2",
+        ]);
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.memory.body = if matches!(i, 0 | 7) {
+                "assistant: Try this."
+            } else {
+                "user: I have one."
+            }
+            .into();
+        }
+        let mut order: Vec<_> = (0..rows.len()).collect();
+        let core = pack_anchors(&mut order, &rows, &[-7.; 10], &Default::default(), &[], 8);
+        assert_eq!(core, 0);
+        assert_eq!(&order[..8], &[0, 1, 2, 3, 4, 5, 6, 9]);
+        assert_eq!(&order[8..], &[7, 8]);
     }
 
     #[test]

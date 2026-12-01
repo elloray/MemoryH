@@ -1307,14 +1307,22 @@ impl QwenStore {
                 && aggregate
                 && !plan.bridge_needed
                 && rerank_queries == 1);
-        let k = if pack {
-            evidence::pack_anchors(&mut order, &records, &inventory.facts, &protected, k)
+        let core_anchors = if pack {
+            evidence::pack_anchors(
+                &mut order,
+                &records,
+                &relevance,
+                &inventory.facts,
+                &protected,
+                k,
+            )
         } else {
-            k
+            0
         };
 
         let delivery_start = Instant::now();
         let delivery_blocks = delivery::Delivery {
+            core_anchors,
             heads: &heads,
             context,
             sources: &groups,
@@ -1603,7 +1611,16 @@ fn select_inventory(
                     day: context.date_of(&records[i]),
                 })
                 .collect();
-            let groups = splitter::InventoryChunk::batches(&sources);
+            // Keep dated events and the premise that locates them in one source.
+            // Independent premises still run concurrently on the available lanes.
+            let dated = query.has_date_bound();
+            let groups = splitter::InventoryChunk::batches(&sources, |pos| {
+                let record = &records[round[pos].0];
+                dated
+                    && evidence::role_body(&record.memory.body).0 == Some("user")
+                    && evidence::turn(&record.memory.key).is_some_and(|(_, turn, _)| turn == 0)
+                    && !splitter::single_sentence(sources[pos].text)
+            });
             let extract = |range: std::ops::Range<usize>| {
                 if Instant::now() >= deadline {
                     return Ok(None);
