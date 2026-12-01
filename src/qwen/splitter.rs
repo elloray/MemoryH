@@ -351,6 +351,14 @@ impl Splitter {
                 filter.resolve_window(query, day);
             }
         }
+        if let [filter] = plan.inventory.as_slice()
+            && !plan.bridge_needed
+            && filter.has_date_bound()
+            && let [_, first, second] = plan.variants.as_slice()
+            && (same_dated_action(first, second) || same_dated_action(second, first))
+        {
+            plan.variants.truncate(1);
+        }
         Ok(plan)
     }
 
@@ -908,6 +916,36 @@ fn clause_terms(normalized: &str) -> Vec<&str> {
         .collect()
 }
 
+// A bounded inventory already checks when each event happened. Only collapse
+// "which X did S do, and when?" / "when did S do X?" when the subject,
+// predicate and object match in order after moving the interrogative object.
+fn same_dated_action(items: &str, time: &str) -> bool {
+    let items = crate::retrieval::normalized_text(items);
+    let time = crate::retrieval::normalized_text(time);
+    let tokens = crate::retrieval::tokenize(&items);
+    let ["which" | "what", clause @ .., "and", "when"] = tokens.as_slice() else {
+        return false;
+    };
+    let Some(aux) = clause
+        .iter()
+        .position(|t| matches!(*t, "do" | "does" | "did"))
+    else {
+        return false;
+    };
+    let (object, action) = clause.split_at(aux);
+    let tokens = crate::retrieval::tokenize(&time);
+    let Some(timed) = tokens.strip_prefix(&["when"]) else {
+        return false;
+    };
+    !object.is_empty()
+        && action.len() > 1
+        && action
+            .iter()
+            .chain(object)
+            .filter(|&&w| w != "the")
+            .eq(timed.iter().filter(|&&w| w != "the"))
+}
+
 fn remove_restatements(query: &str, clauses: &mut Vec<&str>, allow_omissions: bool) {
     let original = crate::retrieval::normalized_text(query);
     let terms = clause_terms(&original);
@@ -1083,6 +1121,20 @@ mod tests {
             parse(query, &output).unwrap().variants,
             [query, count, boundary]
         );
+    }
+
+    #[test]
+    fn dated_action_projection_preserves_distinct_actors_objects_and_actions() {
+        let items = "Which classes did I attend, and when?";
+        assert!(same_dated_action(items, "When did I attend the classes?"));
+        for other in [
+            "When did she attend the classes?",
+            "When did I teach the classes?",
+            "When did I attend the lectures?",
+            "Which classes did I attend first?",
+        ] {
+            assert!(!same_dated_action(items, other));
+        }
     }
 
     #[test]
