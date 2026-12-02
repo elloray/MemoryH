@@ -1,0 +1,170 @@
+# 系统架构、数据模型与检索原理
+
+本文档介绍 MemoryH 的数据模型约定、分层存储检索架构以及核心子系统的设计细节。返回主页请参阅 [README.md](../README.md)。
+
+---
+
+## 目录
+
+- [1. 数据模型与字段约定](#1-数据模型与字段约定)
+- [2. 总体分层架构](#2-总体分层架构)
+- [3. 自适应多阶段检索与多跳流水线](#3-自适应多阶段检索与多跳流水线)
+- [4. 核心子系统设计详解](#4-核心子系统设计详解)
+- [5. 工程边界与并发模型](#5-工程边界与并发模型)
+
+---
+
+## 1. 数据模型与字段约定
+
+MemoryH 中的每条记忆由 `Memory { id, key, source, body }` 四个字段组成，并通过原子事务批 `Mutation` 演进生命周期：
+
+- **`Mutation::Put(memory)`**：为当前不存在活跃记录的 `key` 写入初始记忆。
+- **`Mutation::Replace { expected_id, memory }`**：校验该 `key` 当前生效版本必须等于 `expected_id`，原子替换为新记忆；旧版本立即从当前快照检索中隐藏，但仍可通过 `get_by_id` 或 `get_at(key, revision)` 追溯。
+- **`Mutation::Retract { key, expected_id }`**：校验 `expected_id` 后撤回该 `key`，使其对当前检索不可见，同时保留历史审计记录。
+
+遵循以下字段格式约定，即可自动激活上下文增强与跨期时间推理能力：
+
+| 字段 | 作用说明 | 推荐格式与自动解锁能力 |
+| --- | --- | --- |
+| `id` | **不可变版本标识** | 全局唯一字符串（如 `"s12-t1-v2"`），用于乐观并发校验与 `anchor_ids` / `source_ids` 溯源。**注意**：禁止使用内部保留前缀 `__derived__/`。 |
+| `key` | **逻辑键 / 会话轮次键** | • **独立键值事实**：任意名称（如 `"prefs.coffee"`），同一 `key` 仅最新版本可见。<br>• **多轮对话发言**：使用 **`<session_id>:<turn_no>`**（如 `"chat-42:1"`、`"chat-42:0002"`）或 **`<session_id>_c<turn_no>`**，自动启用**前 16 轮实体继承 BM25**、**会话窗口打包蒸馏**及 **`DeliveryBlock` 邻轮（`±1/±2`）上下文补齐**。 |
+| `source` | **来源描述与会话日期** | 以 **`YYYY-MM-DD`** 或 **`YYYY/MM/DD`** 开头（后接空格、`T`、`(` 或结尾，如 `"2026-06-10 Session 12"`），自动激活 **`question_date` 未来事实屏蔽**、**重排器相对天数/周/月跨度提示注入**与 **As-Of 动态时间线组卡**（亦可通过 `QueryContext::session_dates` 显式覆盖）。 |
+| `body` | **记忆原文内容** | 推荐为对话轮次保留 **`User: ...` / `Assistant: ...`**（或 **`用户: ...` / `助手: ...`**）前缀：超长发言在向量编码时自动按角色保留首尾核心窗口（用户 `512+256` tokens、助手 `256+128` tokens），同时完整保留磁盘原文供重排证据窗截取。 |
+
+---
+
+## 2. 总体分层架构
+
+MemoryH 采用**主库权威 WAL + 异步派生视图旁库 + MVCC 快照隔离多阶段检索**的分层架构。所有派生索引（`.mhi` 封段文件、ScaNN 分区、`.memoryh-views-v2/` L1 摘要与清点原子项）均以主库不可变记录 ID 和修订号为唯一真源，支持损坏自愈与无损跨精度重编码。
+
+```mermaid
+flowchart TB
+    subgraph Client["宿主接入层 (Rust Crate / PyO3 memoryh_store)"]
+        WriteAPI["写入与版本演进 API (apply / ingest: Put, Replace, Retract)"]
+        ReadAPI["检索与交付 API (retrieve / retrieve_with_context / search_blocks)"]
+    end
+
+    subgraph Storage["版本化存储与 MVCC 快照内核 (src/lib.rs, log.rs, group.rs, checkpoint.rs, cache.rs)"]
+        GC["机会式组提交队列 (SharedStore: 最多 64 请求 / 1 MiB 共享 fsync)"]
+        WAL["追加式段日志 (.mhl WAL: 修订号 + CRC32 帧校验)"]
+        MHI["封段内存映射索引 (.mhi MHIDX003: 64 KiB 惰性校验)"]
+        Cache["双层内存缓存 (字节预算原文 LRU + 4 KiB 对齐块缓存)"]
+        Snap["无锁 MVCC 读取快照 (im 持久化结构: heads + 活跃位图)"]
+    end
+
+    subgraph Index["双路混合召回索引层 (src/retrieval/)"]
+        BM25["词法索引 (Jieba 分词 + Block-Max BM25 + 前 16 轮实体继承)"]
+        SQ8["精确向量层 (≤19,999 行: WAL SQ8 + NEON sdot + FP32 残差上界复算)"]
+        ScaNN["大规模近似层 (≥20,000 行: 原生 ScaNN 分区 + 50 ms 后台增量索引)"]
+    end
+
+    subgraph Derived["后台双粒度派生旁库 (.memoryh-views-v2/ · src/qwen/distilled/)"]
+        Cursor["增量修订游标 (RevisionCursor 续读主库提交)"]
+        Distiller["打包窗口蒸馏器 (每包最多 4 窗 / 32 轮, GBNF 强约束)"]
+        L1["L1 结构化摘要 (事件 / 关系 / 偏好 / 限期计划 + 行号与时限引文)"]
+        Atoms["核验清点原子项快照 (六字段定长元组: 实体 / 持有人 / 状态 / 日期)"]
+        Rollup["查询时动态组卡 (偏好时间线 / 实体卡 / 宽域事件时间线)"]
+    end
+
+    subgraph QueryPipe["自适应多阶段检索与交付层 (src/qwen/)"]
+        Planner["意图识别与子问规划 + 条件多跳追索 (hop.rs)"]
+        Rerank["证据窗交叉重排 (Yuanbao 512-token 集中窗 + 级联早停)"]
+        InvVerify["清点条件过滤 + 未覆盖尾部在线补抽 (atoms.rs)"]
+        Delivery["逐字证据块组装 (DeliveryBlock: 锚点轮 + 可见邻轮合并, 4K 预算)"]
+    end
+
+    subgraph Backends["可插拔跨平台推理与四角色路由层 (src/qwen/mps/, adapters.rs, llm/)"]
+        NativeGPU["进程内 GGML C ABI (Apple Metal / Linux CUDA, 共享前缀 KV)"]
+        ORT["本地 CPU ONNX Runtime (INT8 / FP16 多会话长度分桶)"]
+        Remote["OpenAI / vLLM / SGLang 兼容 HTTP 与宿主 Callback 适配器"]
+    end
+
+    WriteAPI --> GC --> WAL
+    WAL --> MHI
+    WAL --> Snap
+    MHI --> Snap
+    WAL --> Cache
+    WAL --> Cursor --> Distiller
+    Distiller --> L1 & Atoms
+    L1 --> Rollup
+
+    Snap --> BM25 & SQ8 & ScaNN & Rollup
+    ReadAPI --> Planner
+    Planner --> BM25 & SQ8 & ScaNN & L1 & Rollup
+    BM25 & SQ8 & ScaNN & L1 & Rollup --> Rerank
+    Atoms --> InvVerify
+    Rerank --> InvVerify --> Delivery
+    Cache --> Delivery
+
+    Distiller -.-> Backends
+    Planner -.-> Backends
+    Rerank -.-> Backends
+    InvVerify -.-> Backends
+```
+
+---
+
+## 3. 自适应多阶段检索与多跳流水线
+
+单次查询在同一个不可变读取快照上完成从意图分流、多角度召回、证据窗重排、条件追索到逐字证据块打包的全过程：
+
+```mermaid
+flowchart LR
+    Q["用户问题 + 可选提问日期 (QueryContext)"] --> Gate{"快路径准入判断"}
+    Gate -- "明确单问" --> EncOnly["整题向量编码 + 词法分词"]
+    Gate -- "复合 / 时间 / 清点 / 建议" --> PlanPar["并行: Qwen3.5-2B 规划拆问 + 整题/子问编码"]
+
+    EncOnly & PlanPar --> Recall["多角度双路召回 (每路 128 向量 + 32 BM25) + L1 摘要展开 + 动态时间线组卡"]
+    Recall --> Cascade["Yuanbao 证据窗重排 (首批 24 对 → 按证据饱和度早停或扩展至 64 对)"]
+
+    Cascade --> Route{"分支判别"}
+    Route -- "缺少桥接事实 / 子问强弱悬殊" --> Hop2["核验已读锚点 → 生成追问 → 同快照二跳/三跳取证"]
+    Route -- "清点题 (Inventory)" --> Inv["匹配快照已核验原子项 (≤ 0.1 ms) + 仅对新原话在线补抽"]
+    Route -- "证据充分" --> Pack["子问保底 + 会话多样性排序 + 邻轮展开打包 (DeliveryBlock)"]
+
+    Hop2 --> Pack
+    Inv --> Pack
+```
+
+---
+
+## 4. 核心子系统设计详解
+
+### 4.1 版本化持久存储与 MVCC 快照（`Store` / `SharedStore`）
+
+- **追加式段日志与崩溃自愈**：每个非空事务分配递增修订号并写入带 CRC32 的 `.mhl` 二进制段（默认目标 `64 MiB`），启动自动截断崩溃留下的半帧并校验完整帧；段封存时原子生成 `MHIDX003` `.mhi` 内存映射索引，按 `64 KiB` 块首次访问惰性校验 CRC。
+- **机会式组提交与多级缓存**：并发写入时首个线程充当 Leader，自动合并等待队列中最多 `64` 个请求或 `1 MiB` 负载共享一次 `fsync`（单写者零等待）；冷读按段偏移排序批量 `pread`，配合字节预算原文 LRU（默认 `16 MiB`）与可选 `4 KiB` 对齐块缓存降低随机 I/O。
+- **无锁读取快照**：基于 `im` 持久化结构维护当前 `heads` 与活跃位图，读取无需持有写入互斥锁。
+
+### 4.2 混合召回索引（实体继承 BM25 + WAL SQ8 + ScaNN）
+
+- **会话实体继承 BM25**：识别 `<session_id>:<turn_no>` 对话轮次键后，自动向前追溯 16 轮内最近 8 条发言，提取最多 12 个专名、书名/引号词与字母数字混合型号锚点，以 `0.25×` 词频计入倒排索引；前序轮次发生 `Replace` 或 `Retract` 时自动同步重算。
+- **双层向量索引**：
+  - `≤ 19,999` 活跃向量：常驻每维 1 字节 INT8 标量量化码，利用 ARM64 NEON `sdot` 与双侧量化残差上界筛选候选后回读 WAL 映射做 FP32 精确复算，常驻内存缩减至 1/4 且 Top-K 精度零损失。
+  - `≥ 20,000` 活跃向量：后台无锁构建 Google ScaNN k-means 分区索引（十万级以上自动启用非对称哈希 AH 候选与 BF16 重排），新写入实时点积可见并按 `50 ms` 窗口后台增量合并。
+
+### 4.3 后台双粒度蒸馏与动态时间线组卡（`src/qwen/distilled/`）
+
+- **版本锚定的 L1 摘要与原子项快照**：后台 `Distiller` 通过 `RevisionCursor` 增量打包最多 4 窗 / 32 轮会话，在 GBNF 语法强约束下提取带原句行号引文的**事件、关系、偏好、限期计划（含 `limit_quote`）**，并同步抽取紧凑六元组**清点原子项快照**（减少约 32.5% 输出 token）。
+- **实时核验动态组卡**：查询首跳按当前快照即时拼装最多 3 张（每张 ≤ 10 行 / 320 tokens）的 **As-Of 偏好时间线**、**实体全景卡**与**宽域事件时间线**，逐行对照当前主库可见性与 `question_date` 过滤已更正或晚于提问日的信息。
+
+### 4.4 证据窗重排、级联早停与预算化逐字交付（`yuanbao/`、`hop.rs`、`delivery.rs`）
+
+- **证据窗与共享前缀重排**：超 512-token 长文保留开头最多 48 tokens 并按查询词密度截取核心窗口（线索分散时补打互补窗取最高分）；同问题候选共享一次指令与问题前缀 KV。
+- **级联早停与有据多跳**：本地重排首批最多 24 条；请求量 `≤ 16` 的单事实查询命中高置信原文时直接跳过后续批次；非聚合查询在至少 `min(k, 4)` 条不同原文获正分且各子问均命中正分原文后跳过扩展重排；缺桥接事实时先核验已读锚点真实存在，再发起最多 2–3 跳追索。
+- **逐字证据块组装（`DeliveryBlock`）**：先为 Top-K 锚点分配预算（超长轮次保留开头与命中片段并以省略号标明截取），随后在同会话可见的 `±1/±2` 轮中优先补齐短空洞与短发言（可附短篇会话首轮），在默认 `4,096` tokens 总预算内保留 `anchor_ids` 与 `source_ids` 出处溯源。
+- **双交付模式**：默认 `EvidenceMode::OriginalsOnly` 严格交付逐字原话（即使摘要卡在重排中胜出，也会展开为其下最高分原始发言）；传入 `EvidenceMode::Hybrid`（Python `hybrid=True`）则允许直接返回 L1 摘要或动态时间线组卡。
+
+### 4.5 跨平台推理与前台优先调度（`src/qwen/mps/`、`adapters.rs`、`llm/`）
+
+- 原生动态库 `libmemoryh-ggml-ffi` 自动适配 Apple Metal（默认微批 512）与 Linux CUDA（默认微批 2,048），同时保留 CPU ONNX Runtime 路径与每库 2,048 条 BPE 缓存。
+- 当编码、重排或在线拆问与后台蒸馏共用本机 GPU 时，前台查询进入活跃区间会自动暂停投递新的后台蒸馏批次，优先保障在线查询尾延迟。
+
+---
+
+## 5. 工程边界与并发模型
+
+- **单进程独占文件锁，进程内高并发**：单个 MemoryH 目录通过文件锁由**单进程独占打开**；进程内多线程请共享同一个 `SharedStore` 或 `QwenStore`（支持 `Clone`），以复用无锁读取快照与机会式组提交。多进程共享建议在外部封装轻量 HTTP/gRPC 服务。
+- **批量导入 vs 原子事务**：`apply(&mutations)` 将整批变更作为单个原子修订提交；大批量历史导入可使用 `QwenStore::ingest(&mutations)`（按 128 条窗口流水线编码并分段持久化，中途报错会保留已提交前缀）。
+- **向量空间一致性保护**：`QwenStore` 首次写入时在库目录记录编码器精度标记（如 `INT8`、`MPS_FP16`、`GGML_Q8_0`），防止不同量化后端混写造成向量空间漂移；切换编码后端时请使用 [跨精度迁移工具](deployment-and-routing.md#5-检索预算调优与跨精度迁移)。
+- **格式版本保护**：项目处于 `0.1.x` 演进阶段，`.mhl` 段日志与 `MHIDX003` `.mhi` 索引均包含显式魔数、版本号与 CRC32 保护。
