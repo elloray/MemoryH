@@ -1,5 +1,5 @@
 //! Persistent JSONL transport used by the LongMemEval-V2 Insert/Query adapter.
-use memoryh::qwen::{QwenModels, QwenStore};
+use memoryh::engine::{EngineModels, MemoryEngine};
 use memoryh::{Memory, Mutation, Options};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ enum Request {
     Query { question: String },
 }
 
-fn dispatch(store: &QwenStore, request: Request) -> Result<Value, Box<dyn Error>> {
+fn dispatch(store: &MemoryEngine, request: Request) -> Result<Value, Box<dyn Error>> {
     match request {
         Request::Insert { states } => {
             for batch in states.chunks(4) {
@@ -56,13 +56,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("expected STORE MODEL_DIR ORT THREADS".into());
     };
     let models = PathBuf::from(model_dir);
-    let models = QwenModels::load(
+    let models = EngineModels::load(
         models.join("qwen"),
         models.join("yuanbao"),
         runtime,
         threads.to_str().ok_or("invalid thread count")?.parse()?,
     )?;
-    let store = QwenStore::open(dir, Options::default(), models)?;
+    let store = MemoryEngine::open(dir, Options::default(), models)?;
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let request = serde_json::from_str(&line?)?;

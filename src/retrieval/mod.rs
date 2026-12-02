@@ -3,7 +3,7 @@ pub(crate) mod context;
 mod fusion;
 mod numbers;
 mod rows;
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 pub(crate) mod scann;
 pub(crate) mod sealed;
 #[cfg(test)]
@@ -12,14 +12,14 @@ mod text;
 mod tree;
 
 use fusion::{fuse, merge_variants, ranked, top_scores};
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 use scann::{ScannBase, ScannLibrary};
 use std::collections::{HashMap, HashSet};
 pub use text::query_variants;
 pub(crate) use text::{PreparedText, SEGMENTER, dot, normalize, normalized_text, tokenize};
 use tree::Tree;
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -96,7 +96,7 @@ pub(crate) struct RetrievalIndex {
     vectors: rows::VectorRows,
     // Only live vectors, ordered by insertion generation for bounded delta scans.
     vector_ids: numbers::VectorIds,
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     user_turns: im::HashSet<u64>,
     lexicon: im::HashMap<Arc<str>, u64>,
     postings: im::HashMap<u64, PostingList>,
@@ -108,7 +108,7 @@ pub(crate) struct RetrievalIndex {
     tree: Option<(TreeLayout, Arc<Tree>)>,
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 #[derive(Clone, Debug)]
 pub struct RecallHit {
     pub id: String,
@@ -116,14 +116,14 @@ pub struct RecallHit {
 }
 
 /// Each channel is in descending score order, with rank one at index zero.
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 #[derive(Debug)]
 pub struct VariantRecall {
     pub vector: Vec<RecallHit>,
     pub keyword: Vec<RecallHit>,
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 pub(crate) struct RecallPool {
     pub ids: Vec<String>,
     pub lanes: Vec<VariantRecall>,
@@ -187,7 +187,7 @@ impl RetrievalIndex {
         let user = body
             .split_once(':')
             .is_some_and(|(role, _)| role.trim().eq_ignore_ascii_case("user"));
-        #[cfg(feature = "qwen")]
+        #[cfg(feature = "engine")]
         if user {
             self.user_turns.insert(number);
         }
@@ -264,7 +264,7 @@ impl RetrievalIndex {
     pub(crate) fn remove(&mut self, id: &str) {
         if let Some(document) = self.documents.remove(id) {
             self.set_context(&document.key, None);
-            #[cfg(feature = "qwen")]
+            #[cfg(feature = "engine")]
             self.user_turns.remove(&document.number);
             if let Some(row) = document.vector {
                 self.vector_ids.remove(&row);
@@ -427,23 +427,23 @@ impl RetrievalIndex {
         ))
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub(crate) fn contains_id(&self, id: &str) -> bool {
         self.documents.contains_key(id)
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub(crate) fn key_of(&self, id: &str) -> &str {
         &self.documents[id].key
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub(crate) fn embedding_of(&self, id: &str) -> Option<std::borrow::Cow<'_, [f32]>> {
         self.vector(self.documents.get(id)?)
     }
 
     /// Use one immutable generation for both channels and every query variant.
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub(crate) fn candidates(
         &self,
         queries: &[Query<'_>],

@@ -26,10 +26,10 @@ struct Shared {
 
 struct Committed {
     revision: u64,
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     cursor: crate::RevisionCursor,
     heads: im::HashMap<String, String>,
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     retrieval: Arc<crate::retrieval::RetrievalIndex>,
     locations: im::HashMap<String, RecordLocation>,
 }
@@ -38,14 +38,14 @@ impl Committed {
     fn from_store(store: &Store) -> Option<Self> {
         (!store.recovery_required).then(|| Self {
             revision: store.revision(),
-            #[cfg(feature = "qwen")]
+            #[cfg(feature = "engine")]
             cursor: crate::RevisionCursor {
                 position: store.log.end(),
                 revision: store.revision(),
                 hash: store.index.history_hash,
             },
             heads: store.index.heads.clone(),
-            #[cfg(feature = "qwen")]
+            #[cfg(feature = "engine")]
             retrieval: store.index.retrieval.clone(),
             locations: store.index.by_id.clone(),
         })
@@ -136,7 +136,7 @@ impl SharedStore {
         }
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub(crate) fn import_frames(
         &self,
         mut frames: impl Iterator<Item = Result<(Vec<u8>, Vec<Option<crate::retrieval::PreparedText>>)>>,
@@ -262,7 +262,7 @@ impl SharedStore {
         self.recalled_records(&ids)
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub(crate) fn retrieval_snapshot(&self) -> Result<Arc<crate::RetrievalIndex>> {
         self.inner
             .committed
@@ -273,7 +273,7 @@ impl SharedStore {
             .ok_or(Error::RecoveryRequired)
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub(crate) fn retrieval_with_heads(
         &self,
     ) -> Result<(
@@ -290,7 +290,7 @@ impl SharedStore {
         ))
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub(crate) fn journal_end(&self) -> Result<crate::RevisionCursor> {
         self.inner
             .committed
@@ -381,7 +381,7 @@ mod tests {
         })
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     #[test]
     fn another_writer_can_publish_while_bulk_waits_for_encoding() {
         let dir = tempdir().unwrap();
@@ -436,7 +436,7 @@ mod tests {
             .collect()
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     #[test]
     fn committed_snapshot_and_original_do_not_take_the_append_lock() {
         let dir = tempdir().unwrap();

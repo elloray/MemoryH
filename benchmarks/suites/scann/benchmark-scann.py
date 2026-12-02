@@ -106,7 +106,7 @@ def prepare_splitter(path, llama):
 
 def prepare(models, example="scann_benchmark", target_dir=None):
     subprocess.run(
-        [ROOT / "scripts/fetch-qwen-models.sh", models, "yuanbao"], check=True
+        [ROOT / "scripts/fetch-models.sh", models, "yuanbao"], check=True
     )
     path = models / "splitter" / GGUF
     llama = Path(os.environ.get("MEMORYH_LLAMA_SERVER", DEPS / "llama/llama-server"))
@@ -147,7 +147,7 @@ def prepare(models, example="scann_benchmark", target_dir=None):
             "--locked",
             "--release",
             "--features",
-            "qwen",
+            "engine",
             "--example",
             example,
         ],

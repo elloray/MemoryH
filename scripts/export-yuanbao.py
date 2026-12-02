@@ -16,7 +16,7 @@ import onnxruntime as ort
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from qwen_weights import prepare_source
+from model_weights import prepare_source
 
 
 class DecisionHead(torch.nn.Module):

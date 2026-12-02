@@ -1,5 +1,5 @@
-#[cfg(feature = "qwen")]
-mod qwen;
+#[cfg(feature = "engine")]
+mod engine;
 use std::path::PathBuf;
 
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
@@ -214,8 +214,8 @@ fn query_variants(question: &str) -> Vec<String> {
 #[pymodule]
 fn memoryh_store(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyStore>()?;
-    #[cfg(feature = "qwen")]
-    module.add_class::<qwen::PyQwenStore>()?;
+    #[cfg(feature = "engine")]
+    module.add_class::<engine::PyMemoryEngine>()?;
     module.add_function(wrap_pyfunction!(query_variants, module)?)?;
     Ok(())
 }

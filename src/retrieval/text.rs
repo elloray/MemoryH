@@ -21,7 +21,7 @@ impl PreparedText {
             }
             crate::Mutation::Retract { .. } => None,
         };
-        #[cfg(feature = "qwen")]
+        #[cfg(feature = "engine")]
         if mutations.len() > 1 {
             use rayon::prelude::*;
             return mutations.par_iter().map(prepare).collect();

@@ -161,7 +161,7 @@ impl Store {
     }
 
     // Summary vectors and unindexed sidecar metadata share one atomic WAL frame.
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub(crate) fn apply_derived(
         &mut self,
         ops: &[Mutation],

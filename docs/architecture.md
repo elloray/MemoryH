@@ -58,7 +58,7 @@ flowchart TB
         ScaNN["大规模近似层 (≥20,000 行: 原生 ScaNN 分区 + 50 ms 后台增量索引)"]
     end
 
-    subgraph Derived["后台双粒度派生旁库 (.memoryh-views-v2/ · src/qwen/distilled/)"]
+    subgraph Derived["后台双粒度派生旁库 (.memoryh-views-v2/ · src/engine/distilled/)"]
         Cursor["增量修订游标 (RevisionCursor 续读主库提交)"]
         Distiller["打包窗口蒸馏器 (每包最多 4 窗 / 32 轮, GBNF 强约束)"]
         L1["L1 结构化摘要 (事件 / 关系 / 偏好 / 限期计划 + 行号与时限引文)"]
@@ -66,14 +66,14 @@ flowchart TB
         Rollup["查询时动态组卡 (偏好时间线 / 实体卡 / 宽域事件时间线)"]
     end
 
-    subgraph QueryPipe["自适应多阶段检索与交付层 (src/qwen/)"]
+    subgraph QueryPipe["自适应多阶段检索与交付层 (src/engine/)"]
         Planner["意图识别与子问规划 + 条件多跳追索 (hop.rs)"]
         Rerank["证据窗交叉重排 (Yuanbao 512-token 集中窗 + 级联早停)"]
         InvVerify["清点条件过滤 + 未覆盖尾部在线补抽 (atoms.rs)"]
         Delivery["逐字证据块组装 (DeliveryBlock: 锚点轮 + 可见邻轮合并, 4K 预算)"]
     end
 
-    subgraph Backends["可插拔跨平台推理与四角色路由层 (src/qwen/mps/, adapters.rs, llm/)"]
+    subgraph Backends["可插拔跨平台推理与四角色路由层 (src/engine/ggml/, adapters.rs, llm/)"]
         NativeGPU["进程内 GGML C ABI (Apple Metal / Linux CUDA, 共享前缀 KV)"]
         ORT["本地 CPU ONNX Runtime (INT8 / FP16 多会话长度分桶)"]
         Remote["OpenAI / vLLM / SGLang 兼容 HTTP 与宿主 Callback 适配器"]
@@ -143,7 +143,7 @@ flowchart LR
   - `≤ 19,999` 活跃向量：常驻每维 1 字节 INT8 标量量化码，利用 ARM64 NEON `sdot` 与双侧量化残差上界筛选候选后回读 WAL 映射做 FP32 精确复算，常驻内存缩减至 1/4 且 Top-K 精度零损失。
   - `≥ 20,000` 活跃向量：后台无锁构建 Google ScaNN k-means 分区索引（十万级以上自动启用非对称哈希 AH 候选与 BF16 重排），新写入实时点积可见并按 `50 ms` 窗口后台增量合并。
 
-### 4.3 后台双粒度蒸馏与动态时间线组卡（`src/qwen/distilled/`）
+### 4.3 后台双粒度蒸馏与动态时间线组卡（`src/engine/distilled/`）
 
 - **版本锚定的 L1 摘要与原子项快照**：后台 `Distiller` 通过 `RevisionCursor` 增量打包最多 4 窗 / 32 轮会话，在 GBNF 语法强约束下提取带原句行号引文的**事件、关系、偏好、限期计划（含 `limit_quote`）**，并同步抽取紧凑六元组**清点原子项快照**（减少约 32.5% 输出 token）。
 - **实时核验动态组卡**：查询首跳按当前快照即时拼装最多 3 张（每张 ≤ 10 行 / 320 tokens）的 **As-Of 偏好时间线**、**实体全景卡**与**宽域事件时间线**，逐行对照当前主库可见性与 `question_date` 过滤已更正或晚于提问日的信息。
@@ -155,7 +155,7 @@ flowchart LR
 - **逐字证据块组装（`DeliveryBlock`）**：先为 Top-K 锚点分配预算（超长轮次保留开头与命中片段并以省略号标明截取），随后在同会话可见的 `±1/±2` 轮中优先补齐短空洞与短发言（可附短篇会话首轮），在默认 `4,096` tokens 总预算内保留 `anchor_ids` 与 `source_ids` 出处溯源。
 - **双交付模式**：默认 `EvidenceMode::OriginalsOnly` 严格交付逐字原话（即使摘要卡在重排中胜出，也会展开为其下最高分原始发言）；传入 `EvidenceMode::Hybrid`（Python `hybrid=True`）则允许直接返回 L1 摘要或动态时间线组卡。
 
-### 4.5 跨平台推理与前台优先调度（`src/qwen/mps/`、`adapters.rs`、`llm/`）
+### 4.5 跨平台推理与前台优先调度（`src/engine/ggml/`、`adapters.rs`、`llm/`）
 
 - 原生动态库 `libmemoryh-ggml-ffi` 自动适配 Apple Metal（默认微批 512）与 Linux CUDA（默认微批 2,048），同时保留 CPU ONNX Runtime 路径与每库 2,048 条 BPE 缓存。
 - 当编码、重排或在线拆问与后台蒸馏共用本机 GPU 时，前台查询进入活跃区间会自动暂停投递新的后台蒸馏批次，优先保障在线查询尾延迟。
@@ -164,7 +164,7 @@ flowchart LR
 
 ## 5. 工程边界与并发模型
 
-- **单进程独占文件锁，进程内高并发**：单个 MemoryH 目录通过文件锁由**单进程独占打开**；进程内多线程请共享同一个 `SharedStore` 或 `QwenStore`（支持 `Clone`），以复用无锁读取快照与机会式组提交。多进程共享建议在外部封装轻量 HTTP/gRPC 服务。
-- **批量导入 vs 原子事务**：`apply(&mutations)` 将整批变更作为单个原子修订提交；大批量历史导入可使用 `QwenStore::ingest(&mutations)`（按 128 条窗口流水线编码并分段持久化，中途报错会保留已提交前缀）。
-- **向量空间一致性保护**：`QwenStore` 首次写入时在库目录记录编码器精度标记（如 `INT8`、`MPS_FP16`、`GGML_Q8_0`），防止不同量化后端混写造成向量空间漂移；切换编码后端时请使用 [跨精度迁移工具](deployment-and-routing.md#5-检索预算调优与跨精度迁移)。
+- **单进程独占文件锁，进程内高并发**：单个 MemoryH 目录通过文件锁由**单进程独占打开**；进程内多线程请共享同一个 `SharedStore` 或 `MemoryEngine`（支持 `Clone`），以复用无锁读取快照与机会式组提交。多进程共享建议在外部封装轻量 HTTP/gRPC 服务。
+- **批量导入 vs 原子事务**：`apply(&mutations)` 将整批变更作为单个原子修订提交；大批量历史导入可使用 `MemoryEngine::ingest(&mutations)`（按 128 条窗口流水线编码并分段持久化，中途报错会保留已提交前缀）。
+- **向量空间一致性保护**：`MemoryEngine` 首次写入时在库目录记录编码器精度标记（如 `INT8`、`MPS_FP16`、`GGML_Q8_0`），防止不同量化后端混写造成向量空间漂移；切换编码后端时请使用 [跨精度迁移工具](deployment-and-routing.md#5-检索预算调优与跨精度迁移)。
 - **格式版本保护**：项目处于 `0.1.x` 演进阶段，`.mhl` 段日志与 `MHIDX003` `.mhi` 索引均包含显式魔数、版本号与 CRC32 保护。

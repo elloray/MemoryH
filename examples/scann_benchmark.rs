@@ -1,7 +1,7 @@
 mod common;
 use common::{Fixture, InputRecord};
-use memoryh::qwen::{
-    QueryContext, QwenModels, QwenStore, RecallOptions, SearchProfile, session_date,
+use memoryh::engine::{
+    EngineModels, MemoryEngine, QueryContext, RecallOptions, SearchProfile, session_date,
 };
 use memoryh::{Mutation, Options};
 use serde::Deserialize;
@@ -48,9 +48,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(v) = env::var_os("MEMORYH_EVAL_PROBES") {
         options.partitions_to_search = Some(v.to_string_lossy().parse()?);
     }
-    let models = QwenModels::load(encoder, reranker, runtime, 2)?.with_recall_options(options);
+    let models = EngineModels::load(encoder, reranker, runtime, 2)?.with_recall_options(options);
     let dir = tempfile::tempdir()?;
-    let store = QwenStore::open(dir.path(), Options::default(), models.clone())?;
+    let store = MemoryEngine::open(dir.path(), Options::default(), models.clone())?;
     let data = match env::var_os("MEMORYH_EVAL_FIXTURE") {
         Some(path) => std::fs::read_to_string(path)?,
         None => include_str!("../benchmarks/fixtures/cases.json").to_owned(),
@@ -141,7 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     drop(store);
-    let store = QwenStore::open(dir.path(), Options::default(), models)?;
+    let store = MemoryEngine::open(dir.path(), Options::default(), models)?;
     for (q, top) in &reopen_checks {
         set_date(&mut context, q)?;
         assert_eq!(

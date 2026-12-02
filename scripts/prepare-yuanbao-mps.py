@@ -14,7 +14,7 @@ from pathlib import Path
 # Unsupported model ops must fail visibly.
 os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "0"
 
-from qwen_weights import EMBEDDING
+from model_weights import EMBEDDING
 
 import torch
 from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer, DynamicCache

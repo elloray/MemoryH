@@ -1,4 +1,4 @@
-"""Loopback-only dashboard for an active longmemeval_qwen.py run."""
+"""Loopback-only dashboard for an active longmemeval_session.py run."""
 
 import argparse
 import fcntl

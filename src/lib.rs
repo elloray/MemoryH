@@ -1,16 +1,16 @@
 //! Embedded storage for versioned memories with a bounded RAM cache and a
 //! durable, append-only disk tier. All mutations in a batch share one revision.
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
+pub mod engine;
+#[cfg(feature = "engine")]
 mod inference;
 #[cfg(feature = "python")]
 mod python;
-#[cfg(feature = "qwen")]
-pub mod qwen;
 mod retrieval;
 mod storage;
 
-#[cfg(any(test, feature = "qwen"))]
+#[cfg(any(test, feature = "engine"))]
 pub(crate) use retrieval::RetrievalIndex;
 pub use retrieval::{
     PrefixLeaf, Query, Ranking, SearchMethod, SearchOptions, SearchResult, TreeLayout,

@@ -1,6 +1,6 @@
-#![cfg(feature = "qwen")]
+#![cfg(feature = "engine")]
 
-use memoryh::qwen::{
+use memoryh::engine::{
     EmbeddingAdapter, HttpEmbeddingAdapter, HttpRerankAdapter, MEMORY_INSTRUCTION, RerankAdapter,
     RerankDialect,
 };
@@ -200,8 +200,8 @@ fn bad_shapes_indices_or_missing_logits_fail_the_entire_batch() {
 #[test]
 #[ignore = "requires the ScaNN shared library and MEMORYH_DERIVED_VIEWS=0"]
 fn two_stores_share_an_http_adapter_with_overlapping_queries() {
-    use memoryh::qwen::{
-        QwenModels, QwenStore,
+    use memoryh::engine::{
+        EngineModels, MemoryEngine,
         llm::{CallbackAdapter, ModelRouter, ResourceKind, StructuredRequest},
     };
     use memoryh::{Memory, Mutation, Options};
@@ -240,7 +240,7 @@ fn two_stores_share_an_http_adapter_with_overlapping_queries() {
             json!({"intent": "lookup", "keywords": ["needle", "item"], "bridge_needed": false, "subquestions": []}),
         )
     });
-    let models = QwenModels::load_with_adapters(
+    let models = EngineModels::load_with_adapters(
         dir.path(),
         dir.path(),
         Path::new("absent-ort"),
@@ -254,8 +254,8 @@ fn two_stores_share_an_http_adapter_with_overlapping_queries() {
     let stores: Vec<_> = ["one", "two"]
         .iter()
         .map(|&id| {
-            let store =
-                QwenStore::open(dir.path().join(id), Options::default(), models.clone()).unwrap();
+            let store = MemoryEngine::open(dir.path().join(id), Options::default(), models.clone())
+                .unwrap();
             store
                 .apply(&[Mutation::Put(Memory {
                     id: id.into(),
@@ -282,8 +282,8 @@ fn two_stores_share_an_http_adapter_with_overlapping_queries() {
 #[test]
 #[ignore = "requires the ScaNN shared library and MEMORYH_DERIVED_VIEWS=0"]
 fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
-    use memoryh::qwen::{
-        FP16_MARKER, QwenModels, QwenStore,
+    use memoryh::engine::{
+        EngineModels, FP16_MARKER, MemoryEngine,
         llm::{CallbackAdapter, LlmRole, ModelRouter, ResourceKind, StructuredRequest},
     };
     use memoryh::{Memory, Mutation, Options, Result};
@@ -361,7 +361,7 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
             )
         },
     );
-    let models = QwenModels::load_with_adapters(
+    let models = EngineModels::load_with_adapters(
         dir.path(),
         dir.path(),
         Path::new("absent-ort"),
@@ -381,7 +381,7 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
         })
     };
     let path = dir.path().join("budget");
-    let remote = QwenStore::open(
+    let remote = MemoryEngine::open(
         &path,
         Options::default(),
         models.clone().with_max_hops(1).unwrap(),
@@ -417,7 +417,7 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
         .unwrap()
         .with_max_hops(1)
         .unwrap();
-    let local = QwenStore::open(&path, Options::default(), local).unwrap();
+    let local = MemoryEngine::open(&path, Options::default(), local).unwrap();
     for (q, pairs, calls) in [
         ("all positive", 24, 1),
         ("sparse", 24, 1),
@@ -438,7 +438,7 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
     assert_eq!(probe.ranked_ids.len(), 80);
     assert_eq!(probe.records[0].memory.id, "r000");
     let chain = dir.path().join("chain");
-    let store = QwenStore::open(&chain, Options::default(), models.clone()).unwrap();
+    let store = MemoryEngine::open(&chain, Options::default(), models.clone()).unwrap();
     store
         .apply(&[
             make(0, "Zhou gave me the gift."),
@@ -453,7 +453,7 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
     drop(store);
     shared.lock().unwrap().clear();
     let store =
-        QwenStore::open(&chain, Options::default(), models.with_max_hops(3).unwrap()).unwrap();
+        MemoryEngine::open(&chain, Options::default(), models.with_max_hops(3).unwrap()).unwrap();
     let p = store.retrieve_profiled(q, 3).unwrap();
     assert_eq!(*shared.lock().unwrap(), ["Zhou", "Ming"]);
     assert_eq!(p.follow_up_hops, 2);

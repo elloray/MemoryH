@@ -116,7 +116,7 @@ impl RetrievalIndex {
             let id: Arc<str> = id.into();
             self.names.insert(doc.number, id.clone());
             self.total_terms += doc.len;
-            #[cfg(feature = "qwen")]
+            #[cfg(feature = "engine")]
             {
                 if doc.user {
                     self.user_turns.insert(doc.number);

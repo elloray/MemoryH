@@ -171,7 +171,7 @@ def open_native(
     with (OUT / "native.log").open("a") as log:
         p = subprocess.Popen(
             [
-                ROOT / "target/release/examples/locomo_qwen",
+                ROOT / "target/release/examples/locomo_runner",
                 index,
                 ROOT / "target/memoryh-models",
                 runtime,
@@ -211,7 +211,7 @@ def runtime_context():
     spec.loader.exec_module(bench)
     status("retrieve", "正在加载 MemoryH 本机模型")
     llama, splitmodel, library, runtime = bench.prepare(
-        ROOT / "target/memoryh-models", example="locomo_qwen"
+        ROOT / "target/memoryh-models", example="locomo_runner"
     )
     with bench.local_splitter(llama, splitmodel, OUT) as address:
         yield runtime, address, library

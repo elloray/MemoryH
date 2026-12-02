@@ -26,9 +26,9 @@ class GenerationRoutingTest(unittest.TestCase):
             self.assertNotEqual(routing_manifest(), manifest)
 
     @unittest.skipUnless(os.environ.get("MEMORYH_TEST_GGML_DIR"),
-                         "requires the qwen Python extension and local models")
+                         "requires the engine Python extension and local models")
     def test_python_callbacks_with_native_retraction_and_as_of_search(self):
-        from memoryh_store import QwenStore
+        from memoryh_store import MemoryEngine
 
         root = Path(__file__).resolve().parents[1] / "target"
         generated = threading.Event()
@@ -49,7 +49,7 @@ class GenerationRoutingTest(unittest.TestCase):
         env.update(MEMORYH_ENCODER_MPS_DIR=ggml, MEMORYH_YUANBAO_MPS_DIR=ggml,
                    MEMORYH_ENCODER_INSTANCES="1")
         with tempfile.TemporaryDirectory() as path, patch.dict(os.environ, env, clear=True):
-            store = QwenStore(path, root / "memoryh-models/qwen", root / "memoryh-models/yuanbao",
+            store = MemoryEngine(path, root / "memoryh-models/qwen", root / "memoryh-models/yuanbao",
                               root / "ort-cpu/build/Release/libonnxruntime.1.32.0.dylib",
                               callbacks={"plan": ("remote_api", plan), "distill": ("remote_api", distill)})
             try:
@@ -68,7 +68,7 @@ class GenerationRoutingTest(unittest.TestCase):
 class HostInferenceTest(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("MEMORYH_TEST_GGML_DIR"), "requires the Python extension, ScaNN and tokenizers")
     def test_host_inference_with_only_tokenizers(self):
-        from memoryh_store import QwenStore
+        from memoryh_store import MemoryEngine
 
         assets = Path(os.environ["MEMORYH_TEST_GGML_DIR"])
         observed = set()
@@ -93,7 +93,7 @@ class HostInferenceTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"MEMORYH_DERIVED_VIEWS": "0"}):
             calls = {role: ("remote_api", cb) for role, cb in [("embedding", embed), ("rerank", rank), ("plan", plan)]}
-            store = QwenStore(tmp, assets / "qwen", assets / "yuanbao", Path(tmp) / "absent-ort", callbacks=calls)
+            store = MemoryEngine(tmp, assets / "qwen", assets / "yuanbao", Path(tmp) / "absent-ort", callbacks=calls)
             try:
                 text = "assistant: needle " + "notes " * 1500 + "tail"
                 store.apply([("raw", "D0:0", "2025-01-01", text, None),

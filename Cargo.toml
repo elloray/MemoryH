@@ -12,7 +12,7 @@ description = "An embedded store and retrieval engine for versioned memories"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-qwen = ["inference", "dep:rayon", "dep:ureq", "dep:serde_json", "dep:libloading", "dep:time", "dep:url", "dep:httpdate", "dep:unicode-segmentation"]
+engine = ["inference", "dep:rayon", "dep:ureq", "dep:serde_json", "dep:libloading", "dep:time", "dep:url", "dep:httpdate", "dep:unicode-segmentation"]
 inference = ["dep:ort", "dep:tokenizers"]
 python = ["dep:pyo3"]
 
@@ -50,25 +50,25 @@ serde_json = "1"
 name = "group_commit_benchmark"
 
 [[example]]
-name = "qwen_benchmark"
-required-features = ["qwen"]
+name = "engine_benchmark"
+required-features = ["engine"]
 
 [[example]]
-name = "qwen_reindex"
-required-features = ["qwen"]
+name = "reindex"
+required-features = ["engine"]
 
 [[example]]
 name = "scann_benchmark"
-required-features = ["qwen"]
+required-features = ["engine"]
 
 [[example]]
-name = "longmemeval_qwen"
-required-features = ["qwen"]
+name = "longmemeval_runner"
+required-features = ["engine"]
 
 [[example]]
 name = "longmemeval_v2"
-required-features = ["qwen"]
+required-features = ["engine"]
 
 [[example]]
-name = "locomo_qwen"
-required-features = ["qwen"]
+name = "locomo_runner"
+required-features = ["engine"]

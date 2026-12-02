@@ -1,4 +1,4 @@
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 use super::scann::ScannVectors;
 use super::*;
 
@@ -106,7 +106,7 @@ mod context_tests {
     }
 
     #[test]
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     fn envelopes_follow_input_order_and_deduplicate_after_contextualization() {
         let batch = [
             put("a", "D3:1", "Alice met Bob."),
@@ -146,7 +146,7 @@ mod context_tests {
 #[cfg(test)]
 mod lexical_tests {
     use super::*;
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     #[test]
     fn personal_keyword_hits_follow_live_speaker_turns_across_corrections() {
         let mut index = RetrievalIndex::default();
@@ -185,7 +185,7 @@ mod lexical_tests {
     }
 }
 
-#[cfg(all(test, feature = "qwen"))]
+#[cfg(all(test, feature = "engine"))]
 mod candidate_tests {
     use super::*;
 

@@ -177,7 +177,7 @@ type Session = im::OrdMap<(u64, String), Arc<Turn>>;
 pub(crate) struct SessionAnchors(im::HashMap<String, Session>);
 
 impl SessionAnchors {
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub(crate) fn keys_in_window(
         &self,
         session: &str,
@@ -191,7 +191,7 @@ impl SessionAnchors {
         })
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub(crate) fn envelope<'a>(
         &mut self,
         m: &'a crate::Mutation,
@@ -211,7 +211,7 @@ impl SessionAnchors {
             return Ok(Some(body));
         }
         let names = self.context(&m.key);
-        let date = crate::qwen::session_date(&m.source);
+        let date = crate::engine::session_date(&m.source);
         self.set(&m.key, Some((0, anchors.to_vec())));
         let mut header = Vec::new();
         if let Some(date) = date {
@@ -226,7 +226,7 @@ impl SessionAnchors {
         Ok(Some(format!("[{}]\n{body}", header.join(" | ")).into()))
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub(crate) fn context(&self, key: &str) -> Vec<String> {
         let Some((session, n, _)) = turn(key) else {
             return Vec::new();

@@ -2,7 +2,7 @@
 //! block of floats. Retired slots are ignored, and empty blocks are released.
 use crate::storage::{RecordLocation, checkpoint, format};
 use std::{borrow::Cow, sync::Arc};
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 mod sq8;
 
 const ROWS: usize = 128;
@@ -33,7 +33,7 @@ struct WalBlock {
     verified: std::sync::OnceLock<bool>,
     rows: Vec<Option<(Arc<memmap2::Mmap>, usize)>>,
     dim: usize,
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     quantized: std::sync::OnceLock<sq8::Codes>,
 }
 
@@ -44,7 +44,7 @@ impl Clone for WalBlock {
             verified: self.verified.clone(),
             rows: self.rows.clone(),
             dim: self.dim,
-            #[cfg(feature = "qwen")]
+            #[cfg(feature = "engine")]
             quantized: Default::default(),
         }
     }
@@ -219,7 +219,7 @@ impl VectorRows {
                         verified: Default::default(),
                         rows,
                         dim,
-                        #[cfg(feature = "qwen")]
+                        #[cfg(feature = "engine")]
                         quantized: Default::default(),
                     }))
                 } else {
@@ -271,7 +271,7 @@ impl VectorRows {
                     verified: Default::default(),
                     rows: Vec::new(),
                     dim: vector.len(),
-                    #[cfg(feature = "qwen")]
+                    #[cfg(feature = "engine")]
                     quantized: Default::default(),
                 }));
             }
@@ -279,7 +279,7 @@ impl VectorRows {
                 let w = Arc::make_mut(w);
                 // A checkpoint tail is checked before appending to it.
                 w.checksum = None;
-                #[cfg(feature = "qwen")]
+                #[cfg(feature = "engine")]
                 {
                     w.quantized.take();
                 }
@@ -310,7 +310,7 @@ impl VectorRows {
         }
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub(super) fn pack(
         &self,
         count: usize,
@@ -341,7 +341,7 @@ impl VectorRows {
         self.blocks[&key].values.row(row, dim)
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub fn scores_batch<'a>(
         &self,
         queries: &[&[f32]],
@@ -425,14 +425,14 @@ impl VectorRows {
     }
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 #[derive(Clone, Copy)]
 struct Neighbor<'a> {
     id: &'a str,
     score: f32,
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 impl Ord for Neighbor<'_> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         other
@@ -442,21 +442,21 @@ impl Ord for Neighbor<'_> {
     }
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 impl PartialOrd for Neighbor<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 impl PartialEq for Neighbor<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
     }
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 impl Eq for Neighbor<'_> {}
 
 fn slot(generation: u64) -> (u64, usize) {
@@ -464,7 +464,7 @@ fn slot(generation: u64) -> (u64, usize) {
     (index / ROWS as u64, (index % ROWS as u64) as usize)
 }
 
-#[cfg(all(feature = "qwen", target_os = "macos"))]
+#[cfg(all(feature = "engine", target_os = "macos"))]
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {
     fn cblas_sgemv(
@@ -499,7 +499,7 @@ unsafe extern "C" {
     );
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 fn multiply(rows: &[f32], queries: &[f32], dim: usize, count: usize, out: &mut [f32]) {
     assert_eq!(rows.len(), (out.len() / count) * dim);
     assert_eq!(queries.len(), count * dim);
@@ -553,7 +553,7 @@ fn multiply(rows: &[f32], queries: &[f32], dim: usize, count: usize, out: &mut [
     }
 }
 
-#[cfg(all(test, feature = "qwen"))]
+#[cfg(all(test, feature = "engine"))]
 mod tests {
     use super::*;
 

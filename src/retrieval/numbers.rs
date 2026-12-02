@@ -77,11 +77,11 @@ impl VectorIds {
             u64::from(n)
         }
     }
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub fn len(&self) -> usize {
         self.small.len()
     }
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "engine")]
     pub fn range(&self, r: impl std::ops::RangeBounds<u64>) -> impl Iterator<Item = u64> + '_ {
         self.small.range(r).map(|(k, _)| *k)
     }

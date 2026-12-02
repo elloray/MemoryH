@@ -114,7 +114,7 @@ pub(crate) fn encode_inputs<'a>(
     })
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "engine")]
 pub(crate) fn ingest_encoded(
     store: &SharedStore,
     mutations: &[Mutation],
@@ -164,7 +164,7 @@ pub(crate) fn ingest_encoded(
     })
 }
 
-#[cfg(all(test, feature = "qwen"))]
+#[cfg(all(test, feature = "engine"))]
 mod tests {
     use super::*;
     use crate::{Memory, Options, Store};

@@ -24,7 +24,7 @@
 | [EverOS 官宣基线](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/README.md) | 多轮检索，最多 20 个归纳 episode | Gemini 3.6 Flash | — | 94.0% | — |
 | [官方 BM25 基线](../benchmarks/reports/longmemeval-results.md) | 会话级 BM25，Top 5 完整会话 | `gpt-4o-2024-08-06` | 14,312 | 366 / 500（73.2%） | 75.1% |
 
-> **评测说明**：与 EverOS 官宣分数的对比属于同一公开评测协议与裁判规则下的端到端系统对比，两侧使用的阅读器作答模型不同（见“作答模型”列）；如需在相同 `gpt-4o` 阅读器下做会话级对照，可使用下方 `longmemeval_qwen.py` 复现脚本并参考[会话级对照报告](../benchmarks/reports/longmemeval-results.md)。
+> **评测说明**：与 EverOS 官宣分数的对比属于同一公开评测协议与裁判规则下的端到端系统对比，两侧使用的阅读器作答模型不同（见“作答模型”列）；如需在相同 `gpt-4o` 阅读器下做会话级对照，可使用下方 `longmemeval_session.py` 复现脚本并参考[会话级对照报告](../benchmarks/reports/longmemeval-results.md)。
 
 ### 分题型准确率明细（`44fa3eb`）
 
@@ -108,18 +108,18 @@ python3 -m unittest discover -s tests
 - **EverOS 协议 500 题端到端评测（94.2% 路线，常驻 Metal 进程 + 逐字交付块）**：
   ```sh
   export MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-44fa3eb-repro"
-  uv run --script scripts/prepare-qwen-ggml.py
+  uv run --script scripts/prepare-ggml.py
   python3 benchmarks/suites/longmemeval/longmemeval-everos-retrieve.py --prepare-only
   python3 benchmarks/suites/longmemeval/longmemeval-everos-supervise.py
   # 实时查看评测进度面板（http://127.0.0.1:8766/everos）
   python3 benchmarks/suites/longmemeval/longmemeval-progress.py --out target/lme-qwen-main --everos-out "$MEMORYH_EVEROS_OUT" --port 8766
   ```
 
-- **官方 cleaned 500 题会话级评测（`QwenStore` Top 5 完整会话 + GPT-4o Chain-of-Note）**：
+- **官方 cleaned 500 题会话级评测（`MemoryEngine` Top 5 完整会话 + GPT-4o Chain-of-Note）**：
   ```sh
   RUN_DIR=target/lme-qwen-main
-  uv run --script benchmarks/suites/longmemeval/longmemeval_qwen.py --data "$LME_DIR/longmemeval_s_cleaned.json" --official-dir "$LME_DIR" --out "$RUN_DIR"
-  uv run --script benchmarks/suites/longmemeval/longmemeval_qwen.py --data "$LME_DIR/longmemeval_s_cleaned.json" --official-dir "$LME_DIR" --out "$RUN_DIR" --follow-qa --budget 45
+  uv run --script benchmarks/suites/longmemeval/longmemeval_session.py --data "$LME_DIR/longmemeval_s_cleaned.json" --official-dir "$LME_DIR" --out "$RUN_DIR"
+  uv run --script benchmarks/suites/longmemeval/longmemeval_session.py --data "$LME_DIR/longmemeval_s_cleaned.json" --official-dir "$LME_DIR" --out "$RUN_DIR" --follow-qa --budget 45
   ```
 
 ### 5.3 LongMemEval-V2 Small 复现
@@ -152,9 +152,9 @@ cargo run --release --locked --example group_commit_benchmark -- verify /tmp
 # 百万行封段快照冷打开与 FP32 vs SQ8 精确向量扫描对照
 export MEMORYH_CHECKPOINT_BENCH_DIR="$(mktemp -d)"
 MEMORYH_CHECKPOINT_BENCH_PHASE=build MEMORYH_BENCH_ROWS=1000000 \
-  cargo test --locked --release --features qwen --lib benchmark_checkpoint_open -- --ignored --nocapture
+  cargo test --locked --release --features engine --lib benchmark_checkpoint_open -- --ignored --nocapture
 for mode in dense sq8; do
-  MEMORYH_BENCH_VECTOR_MODE="$mode" cargo test --locked --release --features qwen --lib \
+  MEMORYH_BENCH_VECTOR_MODE="$mode" cargo test --locked --release --features engine --lib \
     benchmark_wal_vector_search -- --ignored --nocapture
 done
 ```

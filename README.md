@@ -27,7 +27,7 @@
 你可以按场景渐进式接入，无需为轻量需求承担重度开销：
 
 - **`Store`（零模型纯存储检索内核，微秒级）**：无任何模型或网络依赖，开箱提供 MVCC 原子版本演进、实体继承 Block-Max BM25 与自带向量的无损 SQ8 精确扫描。
-- **`QwenStore`（全链路时间感知与多跳记忆引擎）**：内置快路径分流（单事实查询低至百毫秒级）、后台双粒度蒸馏、证据窗重排与多跳清点，支持本机 Metal/CUDA/CPU 与远程 OpenAI/vLLM 四角色混合路由。
+- **`MemoryEngine`（全链路时间感知与多跳记忆引擎）**：内置快路径分流（单事实查询低至百毫秒级）、后台双粒度蒸馏、证据窗重排与多跳清点，支持本机 Metal/CUDA/CPU 与远程 OpenAI/vLLM 四角色混合路由。
 
 ---
 
@@ -64,13 +64,13 @@
 
 ### 1. 安装
 
-**环境要求**：Rust **1.89+**（Edition 2024）；编译 `qwen` 特性或 Python 绑定需 Python **3.12+**、**[uv](https://docs.astral.sh/uv/)** 与系统 C/C++ 工具链。
+**环境要求**：Rust **1.89+**（Edition 2024）；编译 `engine` 特性或 Python 绑定需 Python **3.12+**、**[uv](https://docs.astral.sh/uv/)** 与系统 C/C++ 工具链。
 
 - **Rust（`Cargo.toml`）**：
   ```toml
   [dependencies]
   memoryh = { git = "https://github.com/elloray/MemoryH.git" }                     # 零模型纯内核 Store
-  # memoryh = { git = "https://github.com/elloray/MemoryH.git", features = ["qwen"] } # 全链路 QwenStore
+  # memoryh = { git = "https://github.com/elloray/MemoryH.git", features = ["engine"] } # 全链路 MemoryEngine
   ```
 
 - **Python（`memoryh_store`）**：
@@ -78,7 +78,7 @@
   git clone https://github.com/elloray/MemoryH.git && cd MemoryH
   uv venv --python 3.12 && source .venv/bin/activate
   uv pip install "maturin>=1.10,<2"
-  maturin develop --release --features python,qwen,pyo3/extension-module
+  maturin develop --release --features python,engine,pyo3/extension-module
   ```
 
 ### 2. 零模型 30 秒上手（Rust / Python `Store`）
@@ -119,15 +119,15 @@ fn main() -> memoryh::Result<()> {
 }
 ```
 
-### 3. 全链路时间感知与多跳检索（`QwenStore`）
+### 3. 全链路时间感知与多跳检索（`MemoryEngine`）
 
 首次运行前，先准备本地轻量模型栈（共 **2.42 GiB**）与原生加速库（macOS Apple Silicon 可直接运行 `python3 benchmarks/suites/scann/benchmark-scann.py` 一键准备并回归验证；启用进程内 `ggml-metal` / `ggml-cuda` GPU 加速如下）：
 
 ```sh
 bash scripts/build-scann.sh
-uv run --script scripts/prepare-qwen-ggml.py
-export MEMORYH_ENCODER_MPS_DIR="$PWD/target/qwen-ggml-q8"
-export MEMORYH_YUANBAO_MPS_DIR="$PWD/target/qwen-ggml-q8"
+uv run --script scripts/prepare-ggml.py
+export MEMORYH_ENCODER_GGML_DIR="$PWD/target/qwen-ggml-q8"
+export MEMORYH_RERANKER_GGML_DIR="$PWD/target/qwen-ggml-q8"
 
 # 启动本机 Qwen3.5-2B 规划与蒸馏服务（亦可改配 Ollama / vLLM / 云端 API）
 target/scann-eval/deps/llama/llama-server \
@@ -136,26 +136,26 @@ target/scann-eval/deps/llama/llama-server \
   -ngl 99 -fa on -t 2 -tb 2 -np 4 -c 16384 --reasoning off --cache-prompt --cache-ram 512
 ```
 
-在 Python Agent 中写入多轮对话并获取控制在 4K token 预算内的逐字证据块 `DeliveryBlock`（Rust `QwenStore` 同理支持 `retrieve` / `retrieve_profiled_with_context` / `ingest`）：
+在 Python Agent 中写入多轮对话并获取控制在 4K token 预算内的逐字证据块 `DeliveryBlock`（Rust `MemoryEngine` 同理支持 `retrieve` / `retrieve_profiled_with_context` / `ingest`）：
 
 ```python
 import os
-from memoryh_store import QwenStore
+from memoryh_store import MemoryEngine
 
 ort_lib = os.environ.get("ONNX_RUNTIME_LIB", "target/ort-cpu/build/Release/libonnxruntime.1.32.0.dylib")
-store = QwenStore("memoryh-demo", "target/memoryh-models/qwen", "target/memoryh-models/yuanbao", ort_lib)
+engine = MemoryEngine("memoryh-demo", "target/memoryh-models/qwen", "target/memoryh-models/yuanbao", ort_lib)
 
 try:
-    store.apply([
+    engine.apply([
         ("s1-t1", "sess-1:1", "2026-06-10 Session 1", "User: 最近准备控糖，晚餐尽量低碳水、不吃夜宵。", None),
         ("s1-t2", "sess-1:2", "2026-06-10 Session 1", "Assistant: 好的，已记下低碳水且戒夜宵的晚餐原则。", None),
     ])
 
-    blocks = store.search_blocks("我十天前定过什么晚餐饮食原则？", k=5, question_date="2026-06-20")
+    blocks = engine.search_blocks("我十天前定过什么晚餐饮食原则？", k=5, question_date="2026-06-20")
     for block in blocks:
         print(block["anchor_ids"], block["text"])
 finally:
-    store.close()
+    engine.close()
 ```
 
 > [!TIP]
@@ -194,7 +194,7 @@ MemoryH/
 │   ├── lib.rs                 # Crate 根入口：公开数据类型 (Error, Memory, Mutation, Options) 与重导出
 │   ├── storage/               # MVCC 版本化存储子系统：段日志 (.mhl)、封段索引 (.mhi)、组提交、缓存与游标
 │   ├── retrieval/             # 双路混合召回子系统：Jieba Block-Max BM25、实体继承、WAL SQ8、ScaNN 桥接
-│   ├── qwen/                  # 全链路引擎：模型池、规划拆问、L1 蒸馏、证据窗重排、多跳清点与逐字交付
+│   ├── engine/                # 全链路引擎：模型池、规划拆问、L1 蒸馏、证据窗重排、多跳清点与逐字交付
 │   └── python/                # PyO3 原生绑定扩展 (memoryh_store)
 ├── native/                    # 原生 C++ 桥接与补丁 (scann/, ggml/, mps/, onnxruntime/)
 ├── scripts/                   # 环境依赖编译与模型权重准备脚本
@@ -212,7 +212,7 @@ MemoryH/
 
 ```sh
 cargo test --locked                # 纯存储与混合检索内核测试
-cargo test --locked --all-features # 含 Qwen 路由、蒸馏恢复、Python 绑定与回环 Mock 的全量测试
+cargo test --locked --all-features # 含多角色模型路由、蒸馏恢复、Python 绑定与回环 Mock 的全量测试
 python3 -m unittest discover -s tests
 ```
 

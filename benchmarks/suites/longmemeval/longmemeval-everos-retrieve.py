@@ -303,12 +303,12 @@ def main(prepare_only):
         str(p.relative_to(ROOT)): digest(p)
         for p in [
             *sorted((ROOT / "src").rglob("*.rs")),
-            ROOT / "src/qwen/splitter/distill.gbnf",
-            ROOT / "examples/locomo_qwen.rs",
-            ROOT / "native/ggml/qwen-ggml.cpp",
-            ROOT / "native/ggml/qwen-ggml-b12779.patch",
-            ROOT / "scripts/prepare-qwen-ggml.py",
-            ROOT / "scripts/qwen_weights.py",
+            ROOT / "src/engine/splitter/distill.gbnf",
+            ROOT / "examples/locomo_runner.rs",
+            ROOT / "native/ggml/memoryh-ggml.cpp",
+            ROOT / "native/ggml/llama-b12779.patch",
+            ROOT / "scripts/prepare-ggml.py",
+            ROOT / "scripts/model_weights.py",
             ROOT / "native/mps/yuanbao-mps.cpp",
             ROOT / "scripts/prepare-yuanbao-mps.py",
             ROOT / "benchmarks/suites/scann/benchmark-scann.py",
@@ -322,9 +322,9 @@ def main(prepare_only):
         # target directory. Key the private build by the actual inputs being frozen.
         source_hash = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
         build = OUT / "native-build" / source_hash
-        bench.prepare(ROOT / "target/memoryh-models", example="locomo_qwen", target_dir=build)
+        bench.prepare(ROOT / "target/memoryh-models", example="locomo_runner", target_dir=build)
         temporary = binary.with_suffix(".tmp")
-        shutil.copy2(build / "release/examples/locomo_qwen", temporary)
+        shutil.copy2(build / "release/examples/locomo_runner", temporary)
         temporary.replace(binary)
     settings = prior["native_settings"] if prior else new_run_settings()
     manifest = {

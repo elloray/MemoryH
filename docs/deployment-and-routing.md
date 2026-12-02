@@ -1,6 +1,6 @@
 # 推理后端部署、四角色路由与性能调优
 
-本文档介绍 `QwenStore` 的本地 GPU/CPU 运行时构建、四角色混合路由配置、宿主语言自定义回调以及检索调优参数。返回主页请参阅 [README.md](../README.md)。
+本文档介绍 `MemoryEngine` 的本地 GPU/CPU 运行时构建、四角色混合路由配置、宿主语言自定义回调以及检索调优参数。返回主页请参阅 [README.md](../README.md)。
 
 ---
 
@@ -16,7 +16,7 @@
 
 ## 1. 本地轻量模型与原生加速构建
 
-`QwenStore` 默认本机模型栈包含三套固定校验和的轻量权重，总计仅 **2.42 GiB**：
+`MemoryEngine` 默认本机模型栈包含三套固定校验和的轻量权重，总计仅 **2.42 GiB**：
 
 - **规划 / 追索 / 清点 / 蒸馏**：`Qwen3.5-2B`（`Q4_K_M` GGUF，1.20 GiB）
 - **稠密编码**：`Qwen3-Embedding-0.6B`（`Q8_0` GGUF 610 MiB 或 CPU INT8 ONNX）
@@ -29,9 +29,9 @@
 bash scripts/build-scann.sh
 
 # 2. 转换并构建 GGML Q8_0 编码器、Yuanbao 重排器与进程内动态库 libmemoryh-ggml-ffi
-uv run --script scripts/prepare-qwen-ggml.py
-export MEMORYH_ENCODER_MPS_DIR="$PWD/target/qwen-ggml-q8"
-export MEMORYH_YUANBAO_MPS_DIR="$PWD/target/qwen-ggml-q8"
+uv run --script scripts/prepare-ggml.py
+export MEMORYH_ENCODER_GGML_DIR="$PWD/target/qwen-ggml-q8"
+export MEMORYH_RERANKER_GGML_DIR="$PWD/target/qwen-ggml-q8"
 
 # 3. 准备生成模型权重（若尚未下载）并启动本机四并发槽位 llama-server（默认监听 127.0.0.1:8080）
 target/scann-eval/deps/llama/llama-server \
@@ -49,15 +49,15 @@ python3 benchmarks/suites/scann/benchmark-scann.py
 
 ### Linux 环境补充说明
 
-- 运行 `bash scripts/build-scann.sh` 与 `bash scripts/fetch-qwen-models.sh` 可自动拉取模型并编译 ScaNN 动态库。
-- 如使用 NVIDIA GPU，安装 CUDA Toolkit 后执行 `uv run --script scripts/prepare-qwen-ggml.py` 即可生成 `ggml-cuda` 版 `libmemoryh-ggml-ffi.so`。
+- 运行 `bash scripts/build-scann.sh` 与 `bash scripts/fetch-models.sh` 可自动拉取模型并编译 ScaNN 动态库。
+- 如使用 NVIDIA GPU，安装 CUDA Toolkit 后执行 `uv run --script scripts/prepare-ggml.py` 即可生成 `ggml-cuda` 版 `libmemoryh-ggml-ffi.so`。
 - 如使用 CPU ONNX 或自建 `llama-server`，请通过环境变量 `ONNX_RUNTIME_LIB` 与 `MEMORYH_LLAMA_SERVER` 指定对应路径（或直接通过下方路由环境变量接入 vLLM / SGLang / Ollama / 云端 API）。
 
 ---
 
 ## 2. 四角色路由与环境变量矩阵
 
-`QwenModels::load` 支持通过环境变量独立覆盖**编码器**、**重排器**以及四个**结构化生成角色**：
+`EngineModels::load` 支持通过环境变量独立覆盖**编码器**、**重排器**以及四个**结构化生成角色**：
 
 | 角色 / 组件 | 环境变量前缀 | 核心职责 |
 | --- | --- | --- |
@@ -93,7 +93,7 @@ export MEMORYH_LLM_DIALECT=local_compat
 
 ### 拓扑 3：无本地权重的纯远程推理池
 
-存储节点本地无需 GPU 与模型权重，仅需保留两个 `tokenizer.json`（可通过 `bash scripts/fetch-qwen-models.sh` 在已设置 `MEMORYH_EMBED_BASE_URL` 与 `MEMORYH_RERANK_BASE_URL` 时仅拉取分词器）及 ScaNN 动态库：
+存储节点本地无需 GPU 与模型权重，仅需保留两个 `tokenizer.json`（可通过 `bash scripts/fetch-models.sh` 在已设置 `MEMORYH_EMBED_BASE_URL` 与 `MEMORYH_RERANK_BASE_URL` 时仅拉取分词器）及 ScaNN 动态库：
 
 ```sh
 export MEMORYH_EMBED_BASE_URL=https://embed.example/v1
@@ -114,7 +114,7 @@ export MEMORYH_DISTILL_CONCURRENCY=16
 ### 4.1 Rust `ModelRouter` 编程式配置
 
 ```rust
-use memoryh::qwen::llm::{Dialect, HttpAdapter, LlmRole, ModelRouter, ProviderConfig};
+use memoryh::engine::llm::{Dialect, HttpAdapter, LlmRole, ModelRouter, ProviderConfig};
 use std::sync::Arc;
 
 let mut cloud = ProviderConfig::new(
@@ -133,11 +133,11 @@ let models = models.with_llm_router(router);
 
 ### 4.2 Python `callbacks` 注入宿主自定义推理函数
 
-`memoryh_store.QwenStore` 支持按 `"embedding"`、`"rerank"`、`"default"`、`"plan"`、`"followup"`、`"inventory"`、`"distill"` 键传入 `(resource_kind, callable)`，其中 `resource_kind` 为 `"remote_api"` 或 `"local_gpu"`：
+`memoryh_store.MemoryEngine` 支持按 `"embedding"`、`"rerank"`、`"default"`、`"plan"`、`"followup"`、`"inventory"`、`"distill"` 键传入 `(resource_kind, callable)`，其中 `resource_kind` 为 `"remote_api"` 或 `"local_gpu"`：
 
 ```python
 import json
-from memoryh_store import QwenStore
+from memoryh_store import MemoryEngine
 
 def host_generate(req: dict) -> dict:
     # req 字段: role, instruction, input, schema (JSON Schema), grammar (GBNF), max_tokens, timeout_s
@@ -149,7 +149,7 @@ def host_generate(req: dict) -> dict:
     )
     return json.loads(raw_json)
 
-store = QwenStore(
+engine = MemoryEngine(
     "memoryh-data",
     "target/memoryh-models/qwen",
     "target/memoryh-models/yuanbao",
@@ -184,7 +184,7 @@ store = QwenStore(
 当在 CPU INT8、Metal FP16 或 GGML `Q8_0` 等不同向量空间之间切换时，可在关闭源库后按原始事务顺序无损重编码至新目录：
 
 ```sh
-cargo run --locked --release --features qwen --example qwen_reindex -- \
+cargo run --locked --release --features engine --example reindex -- \
   "$SOURCE_STORE" "$OUTPUT_PARENT" target/memoryh-models/qwen \
   target/memoryh-models/yuanbao "$ONNX_RUNTIME_LIB"
 ```
