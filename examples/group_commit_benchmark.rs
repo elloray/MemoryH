@@ -1,8 +1,7 @@
-//! Compare independently acknowledged writes; also exercise real crash recovery.
+//! Compare independently acknowledged writes and exercise crash recovery on the storage kernel.
 mod common;
 use common::InputRecord;
-use memoryh::bge::{BgeSmallZh, BgeStore};
-use memoryh::{Memory, Mutation, Options, SharedStore, Store};
+use memoryh::{Memory, Mutation, Options, Query, SearchMethod, SearchOptions, SharedStore, Store};
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
@@ -29,8 +28,6 @@ type BenchResult<T> = Result<T, Box<dyn std::error::Error>>;
 enum Writer {
     Single(Box<Mutex<Store>>),
     Group(SharedStore),
-    SingleText(Box<Mutex<(Store, BgeSmallZh)>>),
-    GroupText(BgeStore),
 }
 
 impl Writer {
@@ -42,12 +39,6 @@ impl Writer {
                 .unwrap()
                 .apply_with_embeddings(one, &[Some(vector)]),
             Self::Group(store) => store.apply_with_embeddings(one, &[Some(vector)]),
-            Self::SingleText(pair) => {
-                let (store, encoder) = &mut *pair.lock().unwrap();
-                let vectors = encoder.embed(&[&record(mutation).body])?;
-                store.apply_with_embeddings(one, &[Some(&vectors[0])])
-            }
-            Self::GroupText(store) => store.apply(one),
         }
     }
 
@@ -55,10 +46,27 @@ impl Writer {
         Ok(match self {
             Self::Single(store) => store.lock().unwrap().data_syncs(),
             Self::Group(store) => store.data_syncs()?,
-            Self::SingleText(pair) => pair.lock().unwrap().0.data_syncs(),
-            Self::GroupText(store) => store.data_syncs()?,
         })
     }
+}
+
+fn synthetic_vector(text: &str) -> Vec<f32> {
+    let mut state = crc32fast::hash(text.as_bytes()).max(1);
+    let mut values = Vec::with_capacity(128);
+    let mut norm = 0.0_f32;
+    for _ in 0..128 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let v = (state as f32 / u32::MAX as f32) * 2.0 - 1.0;
+        norm += v * v;
+        values.push(v);
+    }
+    let scale = norm.sqrt().max(1e-6).recip();
+    for v in &mut values {
+        *v *= scale;
+    }
+    values
 }
 
 fn record(mutation: &Mutation) -> &Memory {
@@ -132,8 +140,6 @@ fn measure(
 }
 
 fn bench(
-    model: &Path,
-    runtime: &Path,
     fixture: &Fixture,
     mode: &str,
     workers: usize,
@@ -150,22 +156,18 @@ fn bench(
         .cloned()
         .collect();
     let sets = copies(&rows, count);
-    let mut encoder = BgeSmallZh::load(model, runtime, 2)?;
-    let vectors = encoder.embed(&rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>())?;
+    let vectors: Vec<_> = rows.iter().map(|r| synthetic_vector(&r.text)).collect();
     let dir = tempfile::tempdir_in(root)?;
     let store = Store::open(dir.path(), Options::default())?;
     let workload = mode.strip_suffix("-burst").unwrap_or(mode);
     let writer = match workload {
         "single" => Writer::Single(Box::new(Mutex::new(store))),
         "group" => Writer::Group(store.into_shared()),
-        "single-text" => Writer::SingleText(Box::new(Mutex::new((store, encoder)))),
-        "group-text" => Writer::GroupText(BgeStore::with_store(store, encoder)?),
-        _ => return Err("unknown mode".into()),
+        _ => return Err("unknown mode (expected single or group, optional -burst suffix)".into()),
     };
     let (duration, times) = measure(&writer, &sets, &vectors, workers, workload != mode);
     let syncs = writer.syncs()?;
     drop(writer);
-    // Every independently acknowledged revision and original must survive reopening.
     let mut store = Store::open(dir.path(), Options::default())?;
     assert_eq!(store.revision() as usize, times.len());
     for mutation in sets.iter().flatten() {
@@ -177,16 +179,29 @@ fn bench(
     }
     println!(
         "{}",
-        json!({"mode":mode,"workers":workers,"writes":times.len(),
-        "seconds":duration.as_secs_f64(),"data_syncs":syncs,"latency_ns":times})
+        json!({
+            "mode": mode,
+            "workers": workers,
+            "writes": times.len(),
+            "seconds": duration.as_secs_f64(),
+            "data_syncs": syncs,
+            "latency_ns": times
+        })
     );
     Ok(())
 }
 
-// Query using the corrected original text as a probe, and verify exact source
-// and body. This isolates storage visibility from paraphrase-recall quality.
-fn check_hit(store: &BgeStore, row: &InputRecord) -> memoryh::Result<()> {
-    let hits = store.retrieve(&row.text)?;
+fn search_hits(store: &SharedStore, text: &str) -> memoryh::Result<Vec<memoryh::Record>> {
+    let vector = synthetic_vector(text);
+    let query = Query {
+        text,
+        embedding: Some(&vector),
+    };
+    store.retrieve(&[query], &SearchOptions::default(), SearchMethod::Flat)
+}
+
+fn check_hit(store: &SharedStore, row: &InputRecord) -> memoryh::Result<()> {
+    let hits = search_hits(store, &row.text)?;
     assert!(
         hits.iter().any(|r| r.memory.id == row.id
             && r.memory.body == row.text
@@ -204,15 +219,14 @@ fn check_hit(store: &BgeStore, row: &InputRecord) -> memoryh::Result<()> {
     Ok(())
 }
 
-fn correction_probes(store: &BgeStore, fixture: &Fixture) -> BenchResult<serde_json::Value> {
+fn correction_probes(store: &SharedStore, fixture: &Fixture) -> BenchResult<serde_json::Value> {
     let mut cases = serde_json::Map::new();
     for question in fixture
         .questions
         .iter()
         .filter(|q| q.group == "记忆更正" && q.stage == "after")
     {
-        let ids: Vec<_> = store
-            .retrieve(&question.text)?
+        let ids: Vec<_> = search_hits(store, &question.text)?
             .into_iter()
             .map(|r| r.memory.id)
             .collect();
@@ -220,21 +234,19 @@ fn correction_probes(store: &BgeStore, fixture: &Fixture) -> BenchResult<serde_j
         cases.insert(
             question.id.clone(),
             json!({
-                "hits":ids, "complete":question.expected.iter().all(|id| ids.contains(id))
+                "hits": ids,
+                "complete": question.expected.iter().all(|id| ids.contains(id))
             }),
         );
     }
     Ok(cases.into())
 }
 
-fn verify_child(model: &Path, runtime: &Path, fixture: &Fixture, path: &Path) -> BenchResult<()> {
-    let store = BgeStore::open(
-        path,
-        Options::default(),
-        BgeSmallZh::load(model, runtime, 2)?,
-    )?;
+fn verify_child(fixture: &Fixture, path: &Path) -> BenchResult<()> {
+    let store = Store::open(path, Options::default())?.into_shared();
     for row in &fixture.memories {
-        store.apply(&[row.clone().into()])?;
+        let v = synthetic_vector(&row.text);
+        store.apply_with_embeddings(&[row.clone().into()], &[Some(&v)])?;
     }
     let start = Barrier::new(fixture.corrections.len());
     thread::scope(|scope| {
@@ -242,8 +254,11 @@ fn verify_child(model: &Path, runtime: &Path, fixture: &Fixture, path: &Path) ->
             let start = &start;
             let store = store.clone();
             scope.spawn(move || {
+                let v = synthetic_vector(&row.text);
                 start.wait();
-                store.apply(&[row.clone().into()]).unwrap();
+                store
+                    .apply_with_embeddings(&[row.clone().into()], &[Some(&v)])
+                    .unwrap();
                 check_hit(&store, row).unwrap();
             });
         }
@@ -251,16 +266,13 @@ fn verify_child(model: &Path, runtime: &Path, fixture: &Fixture, path: &Path) ->
     let probes = correction_probes(&store, fixture)?;
     println!("ack {} {}", store.data_syncs()?, probes);
     std::io::stdout().flush()?;
-    // Parent keeps stdin open and kills us after observing the acknowledgements.
     std::io::stdin().read_line(&mut String::new())?;
     Ok(())
 }
 
-fn verify(model: &Path, runtime: &Path, fixture: &Fixture, root: &Path) -> BenchResult<()> {
+fn verify(fixture: &Fixture, root: &Path) -> BenchResult<()> {
     let dir = tempfile::tempdir_in(root)?;
     let mut child = Command::new(std::env::current_exe()?)
-        .arg(model)
-        .arg(runtime)
         .arg("verify-child")
         .arg(dir.path())
         .stdin(Stdio::piped())
@@ -288,7 +300,7 @@ fn verify(model: &Path, runtime: &Path, fixture: &Fixture, root: &Path) -> Bench
     for row in &fixture.corrections {
         assert_eq!(raw.get(&row.key)?.unwrap().memory.id, row.id);
     }
-    let store = BgeStore::with_store(raw, BgeSmallZh::load(model, runtime, 2)?)?;
+    let store = raw.into_shared();
     for row in &fixture.corrections {
         check_hit(&store, row)?;
     }
@@ -307,11 +319,13 @@ fn verify(model: &Path, runtime: &Path, fixture: &Fixture, root: &Path) -> Bench
 
 fn main() -> BenchResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let fixture: Fixture = serde_json::from_str(include_str!("../cases.json"))?;
+    let fixture: Fixture = serde_json::from_str(include_str!("../benchmarks/fixtures/cases.json"))?;
     match args.as_slice() {
-        [model, rt, mode, dir] if mode == "verify-child" => verify_child(model.as_ref(), rt.as_ref(), &fixture, dir.as_ref()),
-        [model, rt, mode, dir] if mode == "verify" => verify(model.as_ref(),rt.as_ref(),&fixture,dir.as_ref()),
-        [model, rt, mode, workers, count, dir] => bench(model.as_ref(),rt.as_ref(),&fixture,mode,workers.parse()?,count.parse()?,dir.as_ref()),
-        _ => Err("usage: MODEL RUNTIME MODE WORKERS COPIES DIR (MODE: single, group, single-text, group-text; optional -burst suffix), or MODEL RUNTIME verify DIR".into()),
+        [mode, dir] if mode == "verify-child" => verify_child(&fixture, dir.as_ref()),
+        [mode, dir] if mode == "verify" => verify(&fixture, dir.as_ref()),
+        [mode, workers, count, dir] => {
+            bench(&fixture, mode, workers.parse()?, count.parse()?, dir.as_ref())
+        }
+        _ => Err("usage: MODE WORKERS COPIES DIR (MODE: single, group, single-burst, group-burst), or verify DIR".into()),
     }
 }

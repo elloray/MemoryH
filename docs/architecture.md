@@ -44,7 +44,7 @@ flowchart TB
         ReadAPI["检索与交付 API (retrieve / retrieve_with_context / search_blocks)"]
     end
 
-    subgraph Storage["版本化存储与 MVCC 快照内核 (src/lib.rs, log.rs, group.rs, checkpoint.rs, cache.rs)"]
+    subgraph Storage["版本化存储与 MVCC 快照内核 (src/storage/)"]
         GC["机会式组提交队列 (SharedStore: 最多 64 请求 / 1 MiB 共享 fsync)"]
         WAL["追加式段日志 (.mhl WAL: 修订号 + CRC32 帧校验)"]
         MHI["封段内存映射索引 (.mhi MHIDX003: 64 KiB 惰性校验)"]

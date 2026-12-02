@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = QwenStore::open(dir.path(), Options::default(), models.clone())?;
     let data = match env::var_os("MEMORYH_EVAL_FIXTURE") {
         Some(path) => std::fs::read_to_string(path)?,
-        None => include_str!("../cases.json").to_owned(),
+        None => include_str!("../benchmarks/fixtures/cases.json").to_owned(),
     };
     let fixture: Fixture<Question> = serde_json::from_str(&data)?;
     let mut context = QueryContext::default();

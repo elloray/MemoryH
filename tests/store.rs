@@ -449,7 +449,8 @@ fn segment(directory: &Path, number: u64) -> std::path::PathBuf {
 
 #[test]
 fn imports_the_chinese_fixture_and_reopens_both_read_views() {
-    let fixture: Value = serde_json::from_str(include_str!("../cases.json")).unwrap();
+    let fixture: Value =
+        serde_json::from_str(include_str!("../benchmarks/fixtures/cases.json")).unwrap();
     let mutations = |name: &str| {
         fixture[name]
             .as_array()

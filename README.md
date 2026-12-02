@@ -51,7 +51,7 @@
 | --- | --- | --- | ---: | ---: | ---: |
 | **MemoryH（`44fa3eb`）** | 双路召回 + 证据窗重排 + 逐字证据块 | GPT-5.6 Terra（`xhigh`） | **4,912** | **471 / 500（94.2%）** | **96.0%** |
 | [EverOS 官宣基线](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/README.md) | 多轮检索，最多 20 个归纳 episode | Gemini 3.6 Flash | — | 94.0% | — |
-| [官方 BM25 基线](longmemeval-results.md) | 会话级 BM25，Top 5 完整会话 | `gpt-4o-2024-08-06` | 14,312 | 366 / 500（73.2%） | 75.1% |
+| [官方 BM25 基线](benchmarks/reports/longmemeval-results.md) | 会话级 BM25，Top 5 完整会话 | `gpt-4o-2024-08-06` | 14,312 | 366 / 500（73.2%） | 75.1% |
 
 - **LongMemEval-S 分题型准确率**：单会话用户 **100.0%**（70/70）· 单会话偏好 **100.0%**（30/30）· 单会话助手 **98.2%**（55/56）· 知识更新 **97.4%**（76/78）· 时间推理 **93.2%**（124/133）· 多会话综合 **87.2%**（116/133）。
 - **存储与检索内核性能**：热读 P50 **0.33 µs**（比 SQLite 快 **9.5×**）· 8 写者组提交 **1,410 req/s**（`SIGKILL` 零丢写）· 百万行 1,024 维 SQ8 精确扫描 **28.61 ms**（常驻内存缩至 1/4，Top-16 与 FP32 **100% 一致**）· 在线快路径 CPU P50 **57.2 ms** / Metal GPU **220 ms** · 500 题多跳端到端检索 P50 **9.31 s**。
@@ -121,7 +121,7 @@ fn main() -> memoryh::Result<()> {
 
 ### 3. 全链路时间感知与多跳检索（`QwenStore`）
 
-首次运行前，先准备本地轻量模型栈（共 **2.42 GiB**）与原生加速库（macOS Apple Silicon 可直接运行 `python3 scripts/benchmark-scann.py` 一键准备并回归验证；启用进程内 `ggml-metal` / `ggml-cuda` GPU 加速如下）：
+首次运行前，先准备本地轻量模型栈（共 **2.42 GiB**）与原生加速库（macOS Apple Silicon 可直接运行 `python3 benchmarks/suites/scann/benchmark-scann.py` 一键准备并回归验证；启用进程内 `ggml-metal` / `ggml-cuda` GPU 加速如下）：
 
 ```sh
 bash scripts/build-scann.sh
@@ -191,14 +191,17 @@ flowchart LR
 ```text
 MemoryH/
 ├── src/
-│   ├── lib.rs / log.rs / group.rs / checkpoint.rs / cache.rs  # MVCC 版本化存储、组提交、封段索引与缓存
-│   ├── retrieval/             # 混合召回内核：Jieba Block-Max BM25、实体继承、WAL SQ8、ScaNN 桥接
-│   ├── qwen/                  # 全链路引擎：规划拆问、L1 蒸馏、Yuanbao 重排、条件多跳、交付块与路由
-│   └── python.rs              # PyO3 原生扩展模块 (memoryh_store)
-├── native/scann/              # Google Research ScaNN C++ 原生桥接层
-├── scripts/ & examples/       # 模型构建、GGML Metal/CUDA 编译、重编码工具与自动化评测脚本
+│   ├── lib.rs                 # Crate 根入口：公开数据类型 (Error, Memory, Mutation, Options) 与重导出
+│   ├── storage/               # MVCC 版本化存储子系统：段日志 (.mhl)、封段索引 (.mhi)、组提交、缓存与游标
+│   ├── retrieval/             # 双路混合召回子系统：Jieba Block-Max BM25、实体继承、WAL SQ8、ScaNN 桥接
+│   ├── qwen/                  # 全链路引擎：模型池、规划拆问、L1 蒸馏、证据窗重排、多跳清点与逐字交付
+│   └── python/                # PyO3 原生绑定扩展 (memoryh_store)
+├── native/                    # 原生 C++ 桥接与补丁 (scann/, ggml/, mps/, onnxruntime/)
+├── scripts/                   # 环境依赖编译与模型权重准备脚本
+├── benchmarks/                # 评测套件 (suites/)、公开报告 (reports/)、测试夹具与归档产物
 ├── docs/                      # 架构原理、模型路由部署与基准复现技术文档
-└── tests/                     # 事务一致性、崩溃恢复、HTTP 路由与常驻进程单元测试
+├── examples/                  # Rust 原生运维工具与微基准示例
+└── tests/                     # 事务一致性、崩溃恢复、HTTP 路由与常驻进程测试
 ```
 
 ---
@@ -208,9 +211,9 @@ MemoryH/
 无需下载外部模型即可运行核心测试套件：
 
 ```sh
-cargo test --locked                        # 纯存储与混合检索内核测试
-cargo test --locked --features qwen,python # 含路由、蒸馏恢复与本地回环 Mock 的集成测试
-python3 -m unittest discover -s tests      # Python 路由与监督单元测试
+cargo test --locked                # 纯存储与混合检索内核测试
+cargo test --locked --all-features # 含 Qwen 路由、蒸馏恢复、Python 绑定与回环 Mock 的全量测试
+python3 -m unittest discover -s tests
 ```
 
 欢迎提交 Issue 与 Pull Request 参与共建！本项目基于 [MIT License](LICENSE) 开源。

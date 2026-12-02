@@ -1,7 +1,10 @@
 //! The frozen part of each posting list is a chain of immutable mapped arrays.
 //! Retractions update live document counts and the snapshot's document-number map.
 use super::*;
-use crate::checkpoint::{Mapped, Mapping, Span, Writer};
+use crate::storage::{
+    RecordLocation,
+    checkpoint::{Mapped, Mapping, Span, Writer},
+};
 use serde::{Deserialize, Serialize};
 
 pub(super) struct PostingRun {
@@ -37,7 +40,7 @@ impl RetrievalIndex {
         &self,
         ids: impl Iterator<Item = &'a str>,
         since: u64,
-        locations: &im::HashMap<String, crate::RecordLocation>,
+        locations: &im::HashMap<String, RecordLocation>,
         writer: &mut Writer,
     ) -> Result<Segment> {
         let docs: Vec<_> = ids

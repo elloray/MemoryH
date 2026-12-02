@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         |q| store.retrieve_top_k(q, usize::MAX),
     )?;
     let fixture: common::Fixture<text_benchmark::Question> =
-        serde_json::from_str(include_str!("../cases.json"))?;
+        serde_json::from_str(include_str!("../benchmarks/fixtures/cases.json"))?;
     let mut checks = Vec::new();
     for question in fixture.questions.iter().filter(|q| q.stage == "after") {
         let hits = store.retrieve(&question.text)?;

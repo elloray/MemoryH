@@ -7,7 +7,7 @@ workspace="$(cd "${1:-$repo/target/ort-cpu}" && pwd)"
 version=1.32.0
 archive="$workspace/onnxruntime-$version.tar.gz"
 source_dir="$workspace/source"
-patch_file="$repo/scripts/onnxruntime-cpu-stderr.patch"
+patch_file="$repo/native/onnxruntime/onnxruntime-cpu-stderr.patch"
 source_url="https://downloads.sourceforge.net/project/onnx-runtime.mirror/v${version}/ONNX%20Runtime%20v${version}%20source%20code.tar.gz"
 source_sha256=c8752f1f7d79a624341826d0a23a9c06f3a7ee0201f1927023355264d04137e9
 

@@ -22,9 +22,9 @@
 | --- | --- | --- | ---: | ---: | ---: |
 | **MemoryH（Qwen + Yuanbao，`44fa3eb`）** | 本机双路召回 + 证据窗重排 + 逐字证据块 | GPT-5.6 Terra（`xhigh`） | **4,912** | **471 / 500（94.2%）** | **96.0%** |
 | [EverOS 官宣基线](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/README.md) | 多轮检索，最多 20 个归纳 episode | Gemini 3.6 Flash | — | 94.0% | — |
-| [官方 BM25 基线](../longmemeval-results.md) | 会话级 BM25，Top 5 完整会话 | `gpt-4o-2024-08-06` | 14,312 | 366 / 500（73.2%） | 75.1% |
+| [官方 BM25 基线](../benchmarks/reports/longmemeval-results.md) | 会话级 BM25，Top 5 完整会话 | `gpt-4o-2024-08-06` | 14,312 | 366 / 500（73.2%） | 75.1% |
 
-> **评测说明**：与 EverOS 官宣分数的对比属于同一公开评测协议与裁判规则下的端到端系统对比，两侧使用的阅读器作答模型不同（见“作答模型”列）；如需在相同 `gpt-4o` 阅读器下做会话级对照，可使用下方 `longmemeval_qwen.py` 复现脚本并参考[会话级对照报告](../longmemeval-results.md)。
+> **评测说明**：与 EverOS 官宣分数的对比属于同一公开评测协议与裁判规则下的端到端系统对比，两侧使用的阅读器作答模型不同（见“作答模型”列）；如需在相同 `gpt-4o` 阅读器下做会话级对照，可使用下方 `longmemeval_qwen.py` 复现脚本并参考[会话级对照报告](../benchmarks/reports/longmemeval-results.md)。
 
 ### 分题型准确率明细（`44fa3eb`）
 
@@ -38,7 +38,7 @@
 | `multi-session`（多会话综合与清点） | 116 / 133 | **87.2%** | 子问保底、条件多跳与原子项清点协同 |
 | **全量合计（Overall）** | **471 / 500** | **94.2%** | 拒答题 **26/30（86.7%）**，Top 20 命中全部标注会话 **451/470（96.0%）** |
 
-仓库同时附带前一里程碑版本（`7aa26ae`，`468/500 = 93.6%`）的[完整分阶段报告](../longmemeval-everos-results.md)与 [500 题脱敏逐题原始归档](../longmemeval-everos-raw.tar.gz)供逐题核查。
+仓库同时附带前一里程碑版本（`7aa26ae`，`468/500 = 93.6%`）的[完整分阶段报告](../benchmarks/reports/longmemeval-everos-results.md)与 [500 题脱敏逐题原始归档](../benchmarks/artifacts/longmemeval-everos-raw.tar.gz)供逐题核查。
 
 ---
 
@@ -81,9 +81,9 @@
 
 ## 4. 专项基准与历史演进报告索引
 
-- **存储与并发写入**：[并发组提交基准报告](../group-commit-results.md) · [SQLite 读写对照报告](../storage-results.md) · [4 KiB 块缓存报告](../storage-block-results.md)
-- **混合检索与重排演进**：[ScaNN 分区索引报告](../scann-results.md) · [Yuanbao 重排对照报告](../yuanbao-results.md) · [早期 Qwen 基线报告](../qwen-results.md) · [中文 21 题逐题报告（Top-3 100% 命中，0 旧版本误召回）](../results.md)
-- **LoCoMo 评测**：[LoCoMo 发言级评测报告](../locomo-results.md) · [LoCoMo 二叉树 Beam 对照报告](../locomo-beam-results.md)
+- **存储与并发写入**：[并发组提交基准报告](../benchmarks/reports/group-commit-results.md) · [SQLite 读写对照报告](../benchmarks/reports/storage-results.md) · [4 KiB 块缓存报告](../benchmarks/reports/storage-block-results.md)
+- **混合检索与重排演进**：[ScaNN 分区索引报告](../benchmarks/reports/scann-results.md) · [Yuanbao 重排对照报告](../benchmarks/reports/yuanbao-results.md) · [早期 Qwen 基线报告](../benchmarks/reports/qwen-results.md) · [中文 21 题逐题报告（Top-3 100% 命中，0 旧版本误召回）](../benchmarks/reports/results.md)
+- **LoCoMo 评测**：[LoCoMo 发言级评测报告](../benchmarks/reports/locomo-results.md) · [LoCoMo 二叉树 Beam 对照报告](../benchmarks/reports/locomo-beam-results.md)
 - **原生推理与蒸馏加速实测**：`ggml-metal` C ABI 相比早期 TorchScript 冷启动从 `70.60 s` 降至 **3.51–7.63 s**，80 对 Yuanbao 重排从 `10.70 s` 降至 **4.72 s**；409 轮后台打包 L1 蒸馏从 `124.08 s` 降至 **54.41 s**；相机清点题补建原子项快照后筛选从 `6.27 s` 降至 **0.035 ms**（整题端到端 **2.65–2.80 s**）。
 
 ---
@@ -97,7 +97,7 @@
 cargo test --locked
 
 # 2. 全特性单元与集成测试（含本地回环 HTTP Mock 路由测试）
-cargo test --locked --features qwen,python
+cargo test --locked --all-features
 
 # 3. Python 侧路由与常驻监督单元测试
 python3 -m unittest discover -s tests
@@ -109,17 +109,17 @@ python3 -m unittest discover -s tests
   ```sh
   export MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-44fa3eb-repro"
   uv run --script scripts/prepare-qwen-ggml.py
-  python3 scripts/longmemeval-everos-retrieve.py --prepare-only
-  python3 scripts/longmemeval-everos-supervise.py
+  python3 benchmarks/suites/longmemeval/longmemeval-everos-retrieve.py --prepare-only
+  python3 benchmarks/suites/longmemeval/longmemeval-everos-supervise.py
   # 实时查看评测进度面板（http://127.0.0.1:8766/everos）
-  python3 scripts/longmemeval-progress.py --out target/lme-qwen-main --everos-out "$MEMORYH_EVEROS_OUT" --port 8766
+  python3 benchmarks/suites/longmemeval/longmemeval-progress.py --out target/lme-qwen-main --everos-out "$MEMORYH_EVEROS_OUT" --port 8766
   ```
 
 - **官方 cleaned 500 题会话级评测（`QwenStore` Top 5 完整会话 + GPT-4o Chain-of-Note）**：
   ```sh
   RUN_DIR=target/lme-qwen-main
-  uv run --script longmemeval_qwen.py --data "$LME_DIR/longmemeval_s_cleaned.json" --official-dir "$LME_DIR" --out "$RUN_DIR"
-  uv run --script longmemeval_qwen.py --data "$LME_DIR/longmemeval_s_cleaned.json" --official-dir "$LME_DIR" --out "$RUN_DIR" --follow-qa --budget 45
+  uv run --script benchmarks/suites/longmemeval/longmemeval_qwen.py --data "$LME_DIR/longmemeval_s_cleaned.json" --official-dir "$LME_DIR" --out "$RUN_DIR"
+  uv run --script benchmarks/suites/longmemeval/longmemeval_qwen.py --data "$LME_DIR/longmemeval_s_cleaned.json" --official-dir "$LME_DIR" --out "$RUN_DIR" --follow-qa --budget 45
   ```
 
 ### 5.3 LongMemEval-V2 Small 复现
@@ -128,25 +128,26 @@ python3 -m unittest discover -s tests
 
 ```sh
 for domain in web enterprise; do
-  python longmemeval_v2.py run "$domain" || exit 1
+  python benchmarks/suites/longmemeval/longmemeval_v2.py run "$domain" || exit 1
 done
-python longmemeval_v2.py compare
+python benchmarks/suites/longmemeval/longmemeval_v2.py compare
 ```
 
 ### 5.4 中文定向用例、LoCoMo 与存储 / 百万向量微基准
 
 ```sh
 # 中文日期、比较、建议与清点定向用例验证
-python3 scripts/benchmark-scann.py --rounds 0 --fixture tests/fixtures/evidence-zh.json
-python3 scripts/benchmark-scann.py --rounds 0 --fixture tests/fixtures/events-zh.json
+python3 benchmarks/suites/scann/benchmark-scann.py --rounds 0 --fixture tests/fixtures/evidence-zh.json
+python3 benchmarks/suites/scann/benchmark-scann.py --rounds 0 --fixture tests/fixtures/events-zh.json
 
-# LoCoMo 英文 1,540 题（MPS GPU 重排）与中文 1,986 题评测
-uv run scripts/locomo-compare.py retrieve --reranker mps --vector-limit 128 --keyword-limit 32
-uv run scripts/locomo-compare.py grade
-uv run --script locomo_benchmark.py --predictions locomo-predictions.jsonl > locomo-results.md
+# LoCoMo 英文 1,540 题（MPS GPU 重排）评测
+uv run benchmarks/suites/locomo/locomo-compare.py retrieve --reranker mps --vector-limit 128 --keyword-limit 32
+uv run benchmarks/suites/locomo/locomo-compare.py grade
 
-# 存储延迟与 4 KiB 块缓存微基准
-uv run --with . --script storage_benchmark.py --rounds 60
+# 存储读取延迟、4 KiB 块缓存与并发组提交微基准（零外部模型依赖）
+uv run --with . --script benchmarks/suites/storage/storage_benchmark.py --rounds 60
+cargo run --release --locked --example group_commit_benchmark -- group 8 32 /tmp
+cargo run --release --locked --example group_commit_benchmark -- verify /tmp
 
 # 百万行封段快照冷打开与 FP32 vs SQ8 精确向量扫描对照
 export MEMORYH_CHECKPOINT_BENCH_DIR="$(mktemp -d)"

@@ -1,0 +1,437 @@
+use lru::LruCache;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroUsize;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use super::Index;
+use super::format::{FRAME_HEADER_SIZE, SEGMENT_HEADER, frame_header, frame_info};
+use crate::{Error, Result};
+
+#[derive(
+    Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub(crate) struct Location {
+    pub(crate) segment: u64,
+    pub(crate) offset: u64,
+}
+
+pub(crate) struct Log {
+    directory: PathBuf,
+    active: File,
+    segment: u64,
+    length: u64,
+    target_bytes: u64,
+    dirty: bool,
+    pub(crate) data_syncs: u64,
+    #[cfg(test)]
+    pub(crate) fail_next_sync: bool,
+    _lock: DirectoryLock,
+}
+
+struct DirectoryLock(File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain this open file description until exec.
+        // Releasing our lock explicitly makes a subsequent open deterministic.
+        let _ = self.0.unlock();
+    }
+}
+
+impl Log {
+    pub(crate) fn open(path: &Path, target_bytes: u64, state: &mut Index) -> Result<Self> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(path) {
+            Ok(()) => {
+                let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+                sync_directory(parent.unwrap_or_else(|| Path::new(".")))?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+            Err(error) => return Err(error.into()),
+        }
+        let directory = fs::canonicalize(path)?;
+        let lock = private_file_options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("LOCK"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(Error::Locked),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+
+        let lock = DirectoryLock(lock);
+        let segments = list_segments(&directory)?;
+        let mut active = None;
+        for (index, segment) in segments.iter().copied().enumerate() {
+            let last = index + 1 == segments.len();
+            if !last && state.resume_segment(&directory, segment) {
+                continue;
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(last)
+                .open(segment_path(&directory, segment))?;
+            // Replay only truncates an incomplete tail; no published row refers to it.
+            let mapping = unsafe { memmap2::Mmap::map(&file) }
+                .ok()
+                .map(std::sync::Arc::new);
+            let (file, length) = replay_segment(file, segment, last, &mut |location, payload| {
+                state
+                    .replay(location, payload, mapping.as_ref())
+                    .map_err(|err| {
+                        at_batch(err, segment, location.offset - FRAME_HEADER_SIZE as u64)
+                    })
+            })?;
+            if last {
+                active = Some((segment, file, length));
+            } else {
+                state.seal(&directory, segment);
+            }
+        }
+        let (segment, active, length) = match active {
+            Some(active) => active,
+            None => (
+                1,
+                create_segment(&directory, 1)?,
+                SEGMENT_HEADER.len() as u64,
+            ),
+        };
+        Ok(Self {
+            directory,
+            active,
+            segment,
+            length,
+            target_bytes,
+            dirty: false,
+            data_syncs: 0,
+            #[cfg(test)]
+            fail_next_sync: false,
+            _lock: lock,
+        })
+    }
+
+    pub(crate) fn vector_frame(
+        &self,
+        at: Location,
+        len: usize,
+    ) -> Option<std::sync::Arc<memmap2::Mmap>> {
+        // Published frame bytes are immutable. Only the suffix beyond this range is appended.
+        unsafe {
+            memmap2::MmapOptions::new()
+                .offset(at.offset)
+                .len(len)
+                .map(&self.active)
+        }
+        .ok()
+        .map(std::sync::Arc::new)
+    }
+
+    pub(crate) fn end(&self) -> Location {
+        Location {
+            segment: self.segment,
+            offset: self.length,
+        }
+    }
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Read verified, complete frames under the source store's exclusive handle.
+    pub(crate) fn visit_committed(&self, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        for segment in 1..=self.segment {
+            let file = File::open(segment_path(&self.directory, segment))?;
+            replay_segment(file, segment, false, &mut |_, payload| visit(payload))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append_frame(&mut self, payload: &[u8], state: &mut Index) -> Result<Location> {
+        let frame_size = (FRAME_HEADER_SIZE + payload.len()) as u64;
+        let next_length = self.length.saturating_add(frame_size);
+        if self.length > SEGMENT_HEADER.len() as u64 && next_length > self.target_bytes {
+            self.sync_pending()?;
+            let next_segment = self
+                .segment
+                .checked_add(1)
+                .ok_or(Error::SequenceExhausted)?;
+            self.active = create_segment(&self.directory, next_segment)?;
+            state.seal(&self.directory, self.segment);
+            self.segment = next_segment;
+            self.length = SEGMENT_HEADER.len() as u64;
+        }
+        let location = Location {
+            segment: self.segment,
+            offset: self.length + FRAME_HEADER_SIZE as u64,
+        };
+        self.active.write_all(&frame_header(payload))?;
+        self.active.write_all(payload)?;
+        self.dirty = true;
+        self.length += frame_size;
+        Ok(location)
+    }
+
+    pub(crate) fn sync_pending(&mut self) -> Result<()> {
+        if self.dirty {
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_next_sync) {
+                return Err(io::Error::other("injected data sync failure").into());
+            }
+            self.active.sync_all()?;
+            self.dirty = false;
+            self.data_syncs += 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reader(&self) -> LogReader {
+        LogReader {
+            directory: self.directory.clone(),
+            uncached_reads: false,
+            segments: LruCache::new(NonZeroUsize::new(16).unwrap()),
+        }
+    }
+}
+
+pub(crate) struct LogReader {
+    directory: PathBuf,
+    uncached_reads: bool,
+    segments: LruCache<u64, File>,
+}
+
+impl LogReader {
+    fn segment(&mut self, number: u64) -> io::Result<&mut File> {
+        self.segments.try_get_or_insert_mut(number, || {
+            let file = File::open(segment_path(&self.directory, number))?;
+            if self.uncached_reads {
+                disable_read_cache(&file)?;
+            }
+            Ok(file)
+        })
+    }
+
+    pub(crate) fn read(&mut self, location: Location, len: usize) -> Result<Vec<u8>> {
+        let file = self.segment(location.segment)?;
+        let mut data = vec![0; len];
+        #[cfg(unix)]
+        file.read_exact_at(&mut data, location.offset)?;
+        #[cfg(not(unix))]
+        {
+            file.seek(SeekFrom::Start(location.offset))?;
+            file.read_exact(&mut data)?;
+        }
+        Ok(data)
+    }
+
+    pub(crate) fn read_block(&mut self, location: Location, len: usize) -> Result<Vec<u8>> {
+        let file = self.segment(location.segment)?;
+        let mut data = vec![0; len];
+        let mut read = 0;
+        #[cfg(not(unix))]
+        file.seek(SeekFrom::Start(location.offset))?;
+        while read < len {
+            #[cfg(unix)]
+            let next = file.read_at(&mut data[read..], location.offset + read as u64);
+            #[cfg(not(unix))]
+            let next = file.read(&mut data[read..]);
+            match next {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        data.truncate(read);
+        Ok(data)
+    }
+
+    pub(crate) fn set_uncached_reads(&mut self, enabled: bool) -> io::Result<()> {
+        if enabled && !cfg!(target_os = "macos") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "uncached reads require macOS",
+            ));
+        }
+        if self.uncached_reads != enabled {
+            self.segments.clear();
+            self.uncached_reads = enabled;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn disable_read_cache(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // The descriptor is open for the lifetime of the call. F_NOCACHE takes an int.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn disable_read_cache(_: &File) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "uncached reads require macOS",
+    ))
+}
+
+pub(crate) fn segment_path(directory: &Path, id: u64) -> PathBuf {
+    directory.join(format!("{id:016x}.mhl"))
+}
+
+fn list_segments(directory: &Path) -> Result<Vec<u64>> {
+    let mut segments = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".mhl")) else {
+            continue;
+        };
+        let id = u64::from_str_radix(stem, 16)
+            .map_err(|_| Error::Corrupt("invalid segment name".into()))?;
+        if stem != format!("{id:016x}") || !entry.file_type()?.is_file() {
+            return Err(Error::Corrupt("invalid segment file".into()));
+        }
+        segments.push(id);
+    }
+    segments.sort_unstable();
+    for (index, segment) in segments.iter().enumerate() {
+        if *segment != index as u64 + 1 {
+            return Err(Error::Corrupt("gap in segment sequence".into()));
+        }
+    }
+    Ok(segments)
+}
+
+fn create_segment(directory: &Path, id: u64) -> Result<File> {
+    let path = segment_path(directory, id);
+    if path.try_exists()? {
+        return Err(Error::Corrupt(format!("segment {id} already exists")));
+    }
+    // Only the current lock holder can publish a segment. A pending file from
+    // an interrupted publication can be removed without touching any segment.
+    let temporary = directory.join(".memoryh-pending-segment");
+    match fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut file = private_file_options()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    file.write_all(SEGMENT_HEADER)?;
+    file.sync_all()?;
+    fs::rename(temporary, &path)?;
+    sync_directory(directory)?;
+    Ok(OpenOptions::new().read(true).append(true).open(path)?)
+}
+
+pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+fn private_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    options
+}
+
+fn replay_segment(
+    file: File,
+    segment: u64,
+    last: bool,
+    replay: &mut impl FnMut(Location, &[u8]) -> Result<()>,
+) -> Result<(File, u64)> {
+    let length = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    let mut segment_header = [0; SEGMENT_HEADER.len()];
+    if length < SEGMENT_HEADER.len() as u64 {
+        return Err(Error::Corrupt(format!("short header in segment {segment}")));
+    }
+    reader.read_exact(&mut segment_header)?;
+    if segment_header != *SEGMENT_HEADER {
+        return Err(Error::Corrupt(format!(
+            "unknown format in segment {segment}"
+        )));
+    }
+    let mut offset = SEGMENT_HEADER.len() as u64;
+    let mut payload = Vec::new();
+    while length - offset >= FRAME_HEADER_SIZE as u64 {
+        let mut header = [0; FRAME_HEADER_SIZE];
+        reader.read_exact(&mut header)?;
+        let (len, checksum) =
+            frame_info(header).map_err(|error| at_batch(error, segment, offset))?;
+        let start = offset + FRAME_HEADER_SIZE as u64;
+        if length - start < len as u64 {
+            break;
+        }
+        payload.resize(len, 0);
+        reader.read_exact(&mut payload)?;
+        if crc32fast::hash(&payload) != checksum {
+            return Err(Error::Corrupt(format!(
+                "checksum mismatch in segment {segment} at byte {offset}"
+            )));
+        }
+        replay(
+            Location {
+                segment,
+                offset: start,
+            },
+            &payload,
+        )?;
+        offset = start + len as u64;
+    }
+    let mut file = reader.into_inner();
+    if offset != length {
+        if !last {
+            return Err(Error::Corrupt(format!(
+                "incomplete batch in sealed segment {segment}"
+            )));
+        }
+        file.set_len(offset)?;
+        file.sync_all()?;
+    }
+    if last {
+        file.seek(SeekFrom::Start(offset))?;
+    }
+    Ok((file, offset))
+}
+
+fn at_batch(error: Error, segment: u64, offset: u64) -> Error {
+    Error::Corrupt(format!("segment {segment} at byte {offset}: {error}"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use crate::{Error, Options, Store};
+
+    #[test]
+    fn dropping_store_releases_lock_with_a_duplicated_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || Store::open(directory.path(), Options::default());
+        let store = open().unwrap();
+        let duplicate = store.log._lock.0.try_clone().unwrap();
+        assert!(matches!(open(), Err(Error::Locked)));
+        drop(store);
+        let reopened = open().unwrap();
+        drop(duplicate);
+        assert!(matches!(open(), Err(Error::Locked)));
+        drop(reopened);
+        assert!(open().is_ok());
+    }
+}

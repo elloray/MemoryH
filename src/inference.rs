@@ -38,16 +38,6 @@ pub(crate) fn inference_error(error: impl Display) -> Error {
     Error::Embedding(error.to_string())
 }
 
-#[cfg(feature = "bge")]
-pub(crate) fn apply_encoded(
-    store: &SharedStore,
-    mutations: &[Mutation],
-    embed: impl FnOnce(&[&str]) -> Result<Vec<Vec<f32>>>,
-) -> Result<u64> {
-    let batch = encode_mutations(mutations, embed)?;
-    batch.commit(store, mutations, mutations.len().max(1))
-}
-
 pub(crate) struct EncodedBatch {
     pub(crate) prepared: Vec<Option<crate::retrieval::PreparedText>>,
     values: Vec<Vec<f32>>,
@@ -82,7 +72,7 @@ impl EncodedBatch {
     }
 }
 
-#[cfg(any(feature = "bge", test))]
+#[cfg(test)]
 fn encode_mutations(
     mutations: &[Mutation],
     embed: impl FnOnce(&[&str]) -> Result<Vec<Vec<f32>>>,
@@ -148,7 +138,7 @@ pub(crate) fn ingest_encoded(
                             .map(|p| p.map(|i| encoded.values[i].as_slice()))
                             .collect();
                         Ok((
-                            crate::format::encode_batch(batch, Some(&rows))?,
+                            crate::storage::format::encode_batch(batch, Some(&rows))?,
                             encoded.prepared,
                         ))
                     });

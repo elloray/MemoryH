@@ -5,8 +5,9 @@
 """Convert the pinned HF weights and build a relocatable Metal or CUDA worker and in-process library."""
 
 import argparse
+import hashlib
+import os
 import platform
-import runpy
 import shutil
 import subprocess
 import sys
@@ -16,9 +17,32 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
-BENCH = runpy.run_path(str(SCRIPTS / "benchmark-scann.py"))
+NATIVE_GGML = ROOT / "native/ggml"
+DEPS = ROOT / "target/scann-eval/deps"
 SOURCE_ARCHIVE = "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/b12779"
 SOURCE_SHA = "5f211185da2b0588b5422f79c8d6c1c934f68932acdda569efde5edc5a8fb5b5"
+
+
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def fetch(url: str, path: Path, digest: str) -> None:
+    if path.is_file() and sha256_file(path) == digest:
+        print("Reusing", path, flush=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+    try:
+        print("Downloading", path.name, flush=True)
+        subprocess.run(["curl", "-fLsS", "--retry", "3", url, "-o", temporary], check=True)
+        if sha256_file(temporary) != digest:
+            raise ValueError(f"SHA-256 mismatch for {path.name}")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def extract(archive, dest):
@@ -38,29 +62,37 @@ def prepare(args):
     if args.native_only and not all((out / name).is_file() for name in ("qwen-embedding.gguf", "yuanbao.gguf")):
         raise SystemExit("--native-only requires an existing directory with both GGUF models")
     out.mkdir(parents=True, exist_ok=True)
-    cache = BENCH["DEPS"]
-    fetch = BENCH["fetch"]
-    source = cache / "llama-b12779-source.tar.gz"
+    source = DEPS / "llama-b12779-source.tar.gz"
     fetch(SOURCE_ARCHIVE, source, SOURCE_SHA)
     with tempfile.TemporaryDirectory(dir=out) as temp:
         stage = Path(temp)
         llama = stage / "llama"
         extract(source, llama)
-        subprocess.run(["patch", "-p1", "-i", SCRIPTS / "qwen-ggml-b12779.patch"], cwd=llama, check=True)
-        shutil.copyfile(SCRIPTS / "qwen-ggml.cpp", llama / "memoryh-ggml.cpp")
+        subprocess.run(["patch", "-p1", "-i", NATIVE_GGML / "qwen-ggml-b12779.patch"], cwd=llama, check=True)
+        shutil.copyfile(NATIVE_GGML / "qwen-ggml.cpp", llama / "memoryh-ggml.cpp")
         with (llama / "CMakeLists.txt").open("a") as build:
-            build.write("\nadd_executable(memoryh-ggml memoryh-ggml.cpp)\n"
-                        "target_link_libraries(memoryh-ggml PRIVATE llama)\n"
-                        "add_library(memoryh-ggml-ffi SHARED memoryh-ggml.cpp)\n"
-                        "target_link_libraries(memoryh-ggml-ffi PRIVATE llama)\n"
-                        "set_target_properties(memoryh-ggml-ffi PROPERTIES CXX_VISIBILITY_PRESET default)\n")
+            build.write(
+                "\nadd_executable(memoryh-ggml memoryh-ggml.cpp)\n"
+                "target_link_libraries(memoryh-ggml PRIVATE llama)\n"
+                "add_library(memoryh-ggml-ffi SHARED memoryh-ggml.cpp)\n"
+                "target_link_libraries(memoryh-ggml-ffi PRIVATE llama)\n"
+                "set_target_properties(memoryh-ggml-ffi PROPERTIES CXX_VISIBILITY_PRESET default)\n"
+            )
         cmake = ["uv", "run", "--no-project", "--with", "cmake==4.4.5", "--with", "ninja", "cmake"]
         build = stage / "build"
-        subprocess.run([*cmake, "-S", llama, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-                        "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON", *flags,
-                        *["-DLLAMA_BUILD_" + option + "=OFF" for option in
-                          ("COMMON", "TOOLS", "TESTS", "EXAMPLES", "SERVER", "APP")]], check=True)
-        subprocess.run([*cmake, "--build", build, "--target", "memoryh-ggml", "memoryh-ggml-ffi", "--parallel", "6"], check=True)
+        subprocess.run(
+            [
+                *cmake, "-S", llama, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+                "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON", *flags,
+                *["-DLLAMA_BUILD_" + option + "=OFF" for option in
+                  ("COMMON", "TOOLS", "TESTS", "EXAMPLES", "SERVER", "APP")],
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [*cmake, "--build", build, "--target", "memoryh-ggml", "memoryh-ggml-ffi", "--parallel", "6"],
+            check=True,
+        )
         worker = build / "bin/memoryh-ggml"
         ffi = next(build.rglob(f"libmemoryh-ggml-ffi.{extension}"))
         if args.native_only:
@@ -69,6 +101,7 @@ def prepare(args):
             return
 
         from qwen_weights import EMBEDDING, prepare_source
+
         for name in ("qwen-embedding", "yuanbao"):
             inputs = stage / name
             inputs.mkdir()
@@ -76,8 +109,13 @@ def prepare(args):
                 prepare_source(inputs, args.encoder_source, *EMBEDDING)
             else:
                 prepare_source(inputs, args.ranker_source)
-            subprocess.run([sys.executable, llama / "convert_hf_to_gguf.py", inputs, "--outtype", args.precision,
-                            "--outfile", stage / f"{name}.gguf"], check=True)
+            subprocess.run(
+                [
+                    sys.executable, llama / "convert_hf_to_gguf.py", inputs,
+                    "--outtype", args.precision, "--outfile", stage / f"{name}.gguf",
+                ],
+                check=True,
+            )
         for name, tokenizer_dir in (("qwen-embedding", "qwen"), ("yuanbao", "yuanbao")):
             (stage / f"{name}.gguf").replace(out / f"{name}.gguf")
             (out / tokenizer_dir).mkdir(exist_ok=True)

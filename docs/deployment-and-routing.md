@@ -44,7 +44,7 @@ target/scann-eval/deps/llama/llama-server \
 
 ```sh
 # 自动准备模型快照、编译 ScaNN 与 CPU ONNX Runtime，并运行 21 题中文多分支与更正回归验证
-python3 scripts/benchmark-scann.py
+python3 benchmarks/suites/scann/benchmark-scann.py
 ```
 
 ### Linux 环境补充说明

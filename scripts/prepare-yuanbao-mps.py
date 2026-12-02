@@ -200,7 +200,7 @@ def prepare(source_dir, output, embedding=False):
                 str(torch_dir / "include"),
                 "-I",
                 str(torch_dir / "include/torch/csrc/api/include"),
-                str(Path(__file__).with_name("yuanbao-mps.cpp")),
+                str(Path(__file__).resolve().parents[1] / "native/mps/yuanbao-mps.cpp"),
                 "-L",
                 str(lib),
                 "-ltorch",

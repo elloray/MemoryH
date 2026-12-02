@@ -12,7 +12,6 @@ description = "An embedded store and retrieval engine for versioned memories"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-bge = ["inference"]
 qwen = ["inference", "dep:rayon", "dep:ureq", "dep:serde_json", "dep:libloading", "dep:time", "dep:url", "dep:httpdate", "dep:unicode-segmentation"]
 inference = ["dep:ort", "dep:tokenizers"]
 python = ["dep:pyo3"]
@@ -48,12 +47,7 @@ libc = "0.2"
 serde_json = "1"
 
 [[example]]
-name = "bge_benchmark"
-required-features = ["bge"]
-
-[[example]]
 name = "group_commit_benchmark"
-required-features = ["bge"]
 
 [[example]]
 name = "qwen_benchmark"

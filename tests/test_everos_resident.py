@@ -13,9 +13,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+LONGMEMEVAL_SUITE = ROOT / "benchmarks/suites/longmemeval"
 sys.path.insert(0, str(SCRIPTS))
-spec = importlib.util.spec_from_file_location("everos_retrieve", SCRIPTS / "longmemeval-everos-retrieve.py")
+sys.path.insert(0, str(LONGMEMEVAL_SUITE))
+spec = importlib.util.spec_from_file_location("everos_retrieve", LONGMEMEVAL_SUITE / "longmemeval-everos-retrieve.py")
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 

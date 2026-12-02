@@ -55,7 +55,8 @@ pub fn run(
     retrieve: impl Fn(&str) -> memoryh::Result<Vec<Record>>,
     rank_pool: impl Fn(&str) -> memoryh::Result<Vec<Record>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let fixture: Fixture<Question> = serde_json::from_str(include_str!("../../cases.json"))?;
+    let fixture: Fixture<Question> =
+        serde_json::from_str(include_str!("../../benchmarks/fixtures/cases.json"))?;
     let mut report = Report {
         load_ns,
         cases: BTreeMap::new(),
