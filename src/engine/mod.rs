@@ -40,9 +40,11 @@ pub(in crate::engine) use inventory::InventoryOptions;
 pub(in crate::engine) use inventory::InventorySelection;
 use inventory::{CachedInventory, select_inventory};
 use models::{MODEL_MARKER, MPS_MARKER, Q8_MARKER, bind_model, positive_setting};
+#[cfg(test)]
+use ranking::lookup_covered;
 use ranking::{
     add_aspect_pairs, aggregate_question, aspect_candidates, effective_scores,
-    enough_positive_originals, fusion_order, fusion_scores, gated_order, lookup_covered,
+    enough_positive_originals, fusion_order, fusion_scores, gated_order, lookup_settled,
     prioritize_expansion, scored_inventory_hit,
 };
 use scorer::ScoreStats;
@@ -529,16 +531,18 @@ impl MemoryEngine {
             && !plan.bridge_needed
             && rerank_queries == 1;
         let aggregate = plan.intent == QueryIntent::Inventory || aggregate_question(question);
-        let adaptive =
-            single_lookup && k <= PROBE && candidate_count.min(limit) > PROBE && !aggregate;
+        let adaptive = single_lookup && !aggregate && k <= limit;
+        // A wider Top-K already needs the admitted wave. Test its scores before
+        // expanding to the ceiling, without splitting 24 rows into 20 + 4.
+        let short_probe = adaptive && k <= PROBE && candidate_count.min(limit) > PROBE;
         let gate_start = Instant::now();
-        let mut coarse = if candidate_count > limit || adaptive {
+        let mut coarse = if candidate_count > limit || short_probe {
             gated_order(&pool.ids, &pool.lanes, self.models.yuanbao)
         } else {
             (0..candidate_count).collect()
         };
-        let mut probe = adaptive.then(|| coarse.clone());
-        if candidate_count > limit || adaptive {
+        let mut probe = short_probe.then(|| coarse.clone());
+        if candidate_count > limit || short_probe {
             prioritize_expansion(&mut coarse, &pool.ids, &expansion.priority, &groups, limit);
         }
         if let Some(probe) = &mut probe {
@@ -649,19 +653,17 @@ impl MemoryEngine {
             let more = (stage == 0 && !tail.is_empty()) || (stage < 2 && !extra.is_empty());
             if adaptive
                 && more
-                && admitted
-                    .iter()
-                    .filter(|&&i| {
-                        direct[i].is_finite() && !expansion.summaries.contains_key(&pool.ids[i])
-                    })
-                    .take(k)
-                    .count()
-                    == k
-                && admitted.iter().any(|&i| {
-                    direct[i] >= 4.5f32.max(self.models.confidence)
-                        && !expansion.summaries.contains_key(&pool.ids[i])
-                        && lookup_covered(question, &plan.keywords, &records[i].memory.body)
-                })
+                && lookup_settled(
+                    admitted
+                        .iter()
+                        .copied()
+                        .filter(|&i| !records[i].memory.key.starts_with("__derived__/"))
+                        .map(|i| (direct[i], records[i].memory.body.as_str())),
+                    question,
+                    &plan.keywords,
+                    k,
+                    self.models.confidence,
+                )
             {
                 lookup_pairs_skipped = tail
                     .iter()

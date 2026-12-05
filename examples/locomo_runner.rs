@@ -20,6 +20,7 @@ struct Turn {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Ready,
+    Close,
     Reset {
         dir: PathBuf,
     },
@@ -46,6 +47,10 @@ fn handle(
 ) -> Result<Value, Box<dyn Error>> {
     match request {
         Request::Ready => Ok(json!({"ready": true})),
+        Request::Close => {
+            drop(store.take());
+            Ok(json!({"closed": true}))
+        }
         Request::Reset { dir } => {
             // A failed reset must never serve data from the previous history.
             drop(store.take());

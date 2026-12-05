@@ -29,6 +29,7 @@ from longmemeval_everos_common import (
     digest,
     load_adapter,
     put,
+    read,
 )
 
 LIB_SUFFIX = "dylib" if sys.platform == "darwin" else "so"
@@ -46,10 +47,14 @@ def ort_library():
 DEFAULT_SETTINGS = {
     "MEMORYH_INVENTORY_WINDOW": "40",
     "MEMORYH_ASPECT_CANDIDATES": "16",
-    **({"MEMORYH_YUANBAO_BATCH_SIZE": "16"} if sys.platform == "darwin" else {}),
     "MEMORYH_ENCODER_INSTANCES": "2",
     "MEMORYH_INVENTORY_BUDGET_SECS": "30",
 }
+
+DEVICE_SETTINGS = (
+    "MEMORYH_GGML_MAX_ROWS", "MEMORYH_GGML_TOKEN_BUDGET", "MEMORYH_GGML_UBATCH",
+    "MEMORYH_EMBED_UBATCH", "MEMORYH_YUANBAO_BATCH_SIZE",
+)
 
 
 def ggml_assets(directory, weights, *, allow_ffi=True):
@@ -75,7 +80,8 @@ def new_run_settings():
         role = "EMBED" if key == "MEMORYH_ENCODER_MPS_DIR" else "RERANK"
         if os.environ.get(f"MEMORYH_{role}_BASE_URL"):
             continue
-        override = os.environ.get(key)
+        alias = "MEMORYH_ENCODER_GGML_DIR" if role == "EMBED" else "MEMORYH_RERANKER_GGML_DIR"
+        override = os.environ.get(alias, os.environ.get(key))
         if override is not None:
             if override:
                 settings[key] = str(Path(override).expanduser().resolve())
@@ -92,7 +98,11 @@ def new_run_settings():
             native = prepared / f"{worker}-v2"
         if native.is_file() and native.with_suffix(".pt").is_file():
             settings[key] = str(prepared)
-    for key in ("MEMORYH_MAIN_CANDIDATES", "MEMORYH_ASPECT_CANDIDATES", "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS", "MEMORYH_MAX_HOPS", "MEMORYH_DELIVERY_TOKENS"):
+    if sys.platform == "darwin" and not os.environ.get("MEMORYH_RERANK_BASE_URL"):
+        ranker = Path(settings.get("MEMORYH_YUANBAO_MPS_DIR", ROOT / "target/yuanbao-mps"))
+        if not any((ranker / name).is_file() for name in (GGML_LIBRARY, "memoryh-ggml")):
+            settings["MEMORYH_YUANBAO_BATCH_SIZE"] = "16"
+    for key in (*DEVICE_SETTINGS, "MEMORYH_MAIN_CANDIDATES", "MEMORYH_ASPECT_CANDIDATES", "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS", "MEMORYH_MAX_HOPS", "MEMORYH_DELIVERY_TOKENS"):
         if key in os.environ:
             settings[key] = os.environ[key]
     return settings
@@ -145,7 +155,8 @@ def start_worker(binary, initial_store, address, settings, log, *, recall_limits
         MEMORYH_SCANN_EXACT_THRESHOLD="19999",
         MEMORYH_SCANN_LIB=str(scann_library()),
     )
-    for key in ("MEMORYH_ENCODER_MPS_DIR", "MEMORYH_MAIN_CANDIDATES",
+    for key in (*DEVICE_SETTINGS, "MEMORYH_ENCODER_GGML_DIR", "MEMORYH_RERANKER_GGML_DIR",
+                "MEMORYH_ENCODER_MPS_DIR", "MEMORYH_MAIN_CANDIDATES",
                 "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS", "MEMORYH_MAX_HOPS", "MEMORYH_DELIVERY_TOKENS"):
         if key not in settings:
             env.pop(key, None)
@@ -177,6 +188,70 @@ def build_index(proc, directory, number, turns, batch_size):
         "index_started_at": started_at, "index_finished_at": time.time(),
         "index_s": time.perf_counter() - timer,
     }
+
+
+def json_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def snapshot_namespace(manifest, encoder_assets):
+    # Hash persistent formats and document preparation independently of query
+    # code. The writer revision covers ingest semantics in mixed-purpose files.
+    sources = ("src/storage/format.rs", "src/storage/checkpoint.rs", "src/retrieval/context.rs",
+               "src/retrieval/text.rs", "src/metadata.rs")
+    remote = None
+    if manifest.get("encoder") == "Qwen HTTP":
+        remote = {
+            field: os.environ.get(f"MEMORYH_EMBED_{field}")
+            for field in ("BASE_URL", "MODEL", "SPACE", "DIMENSION")
+        }
+    contract = {
+        "writer_revision": manifest["history_writer_revision"],
+        "data": manifest["data_sha256"],
+        "insert_batch": manifest["insert_batch"],
+        "index_sources": {p: manifest["build_inputs_sha256"].get(p) for p in sources},
+        "encoder": {p.name: manifest["runtime_sha256"][os.path.relpath(p, ROOT)] for p in encoder_assets},
+        "remote_embedding": remote,
+    }
+    return json_digest(contract)
+
+
+def store_hashes(store):
+    return {str(p.relative_to(store)): digest(p) for p in store.rglob("*") if p.is_file()}
+
+
+def open_snapshot(proc, directory, number, turns, batch_size, cache, qid):
+    started, timer = time.time(), time.perf_counter()
+    cache.mkdir(parents=True, exist_ok=True)
+    name = f"{number:03}-{json_digest([qid, turns])}"
+    frozen = cache / name
+    status(number, "snapshot", turns=len(turns))
+    with (cache / f"{name}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        hit = frozen.is_dir()
+        if not hit:
+            with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                stage = Path(tmp) / "snapshot"
+                stage.mkdir()
+                store = stage / "store"
+                build_index(proc, store, number, turns, batch_size)
+                if request(proc, {"op": "close"}) != {"closed": True}:
+                    raise RuntimeError("native worker failed to release the indexed history")
+                # Only freeze the original store. Query-time and background
+                # products must belong to the run opening its private copy.
+                for sidecar in [*store.glob(".memoryh-views-*"), *store.glob(".memoryh-scann-*")]:
+                    shutil.rmtree(sidecar)
+                (store / "LOCK").unlink(missing_ok=True)
+                put(stage / "files.json", store_hashes(store))
+                stage.rename(frozen)
+    shutil.copytree(frozen / "store", directory)
+    if store_hashes(directory) != read(frozen / "files.json"):
+        raise ValueError(f"history snapshot checksum mismatch: {frozen}")
+    if request(proc, {"op": "reset", "dir": str(directory)}) != {"reset": True}:
+        raise RuntimeError("native worker failed to open the snapshot copy")
+    return {"index_started_at": started, "index_finished_at": time.time(),
+            "index_s": time.perf_counter() - timer, "snapshot_hit": hit,
+            "snapshot_id": f"{cache.name}/{name}"}
 
 
 def search_and_checkpoint(unit, proc, turns, index_timing):
@@ -239,7 +314,7 @@ def search_and_checkpoint(unit, proc, turns, index_timing):
     print(f"{number}/500 retrieval finished: {outcome}", flush=True)
 
 
-def run_pipeline(units, addr, binary, batch_size, settings):
+def run_pipeline(units, addr, binary, batch_size, settings, snapshot_cache=None):
     pending = []
     for unit in units:
         index = unit["index"]
@@ -275,8 +350,11 @@ def run_pipeline(units, addr, binary, batch_size, settings):
                 number = unit["index"] + 1
                 directory = stores / f"history-{number}"
                 turns = history_turns(unit)
-                print(f"{number}/500 indexing", flush=True)
-                index_timing = build_index(proc, directory, number, turns, batch_size)
+                if snapshot_cache is None:
+                    index_timing = build_index(proc, directory, number, turns, batch_size)
+                else:
+                    index_timing = open_snapshot(proc, directory, number, turns, batch_size,
+                                                 snapshot_cache, unit["qa"][0]["question_id"])
                 search_and_checkpoint(unit, proc, turns, index_timing)
                 # reset has released the previous store and joined its index worker.
                 # Delete its files outside both timed stages.
@@ -391,11 +469,13 @@ def main(prepare_only):
         paths.extend([mps / worker, mps / f"{worker}.pt"])
     if remote_embed:
         manifest["encoder"] = "Qwen HTTP"
+        weights = None
     elif encoder := settings.get("MEMORYH_ENCODER_MPS_DIR"):
         directory = Path(encoder)
         if knows_ggml and ((directory / "memoryh-ggml").is_file() or
                            (knows_ffi and (directory / GGML_LIBRARY).is_file())):
             paths.extend(ggml_assets(directory, "qwen-embedding.gguf", allow_ffi=knows_ffi))
+            weights = directory / "qwen-embedding.gguf"
             if knows_ffi and (directory / GGML_LIBRARY).is_file():
                 paths.append(directory / GGML_LIBRARY)
         else:
@@ -405,9 +485,25 @@ def main(prepare_only):
                 if all((directory / name).is_file() for name in (f"{worker}-v2", f"{worker}-v2.pt")):
                     worker += "-v2"
             paths.extend([directory / worker, directory / f"{worker}.pt"])
+            weights = directory / f"{worker}.pt"
     else:
-        paths.append(models / "qwen/model_int8.onnx")
+        weights = models / "qwen/model_int8.onnx"
+        paths.append(weights)
     manifest["runtime_sha256"] = {os.path.relpath(p, ROOT): digest(p) for p in dict.fromkeys(paths)}
+    assets = [models / "qwen/tokenizer.json"] + ([weights] if weights else [])
+    snapshot_cache = None
+    if prior is None:
+        root = os.environ.get("MEMORYH_EVEROS_SNAPSHOTS", str(ROOT / "target/longmemeval-history-snapshots"))
+        if root:
+            # Bump when changing how the runner writes turns or encodes documents.
+            manifest["history_writer_revision"] = 1
+            namespace = snapshot_namespace(manifest, assets)
+            manifest["history_snapshots"] = str(Path(root).expanduser().resolve() / namespace)
+    frozen_manifest = prior or manifest
+    if frozen_manifest.get("history_snapshots"):
+        snapshot_cache = Path(frozen_manifest["history_snapshots"])
+        if snapshot_cache.name != snapshot_namespace(frozen_manifest, assets):
+            raise RuntimeError("Embedding or index configuration changed for this frozen run")
     if prior is not None:
         if prior["runtime_sha256"] != manifest["runtime_sha256"]:
             raise RuntimeError(f"Model or runtime changed for frozen run {OUT}")
@@ -439,7 +535,7 @@ def main(prepare_only):
         slots=manifest["splitter_slots"], cache_prompt=manifest["cache_prompt"],
         context_per_slot=manifest["context_per_slot"], cache_mib=manifest["cache_mib"],
     ) as addr:
-        run_pipeline(units, addr, binary, manifest["insert_batch"], settings)
+        run_pipeline(units, addr, binary, manifest["insert_batch"], settings, snapshot_cache)
     put(
         OUT / "retrieval-status.json",
         {"phase": "complete", "ranked": 500, "updated": time.time()},

@@ -68,7 +68,7 @@
     <div>
       <h2>每题耗时</h2>
       <table><thead><tr><th>阶段</th><th>已完成题目的中位数</th></tr></thead><tbody>
-        <tr><td>本机建库</td><td id="index-time">—</td></tr>
+        <tr><td>历史库准备</td><td id="index-time">—</td></tr>
         <tr><td>检索与重排</td><td id="search-time">—</td></tr>
       </tbody></table>
     </div>
@@ -138,10 +138,11 @@ function draw(d) {
     cells[i].title="第 "+(i+1)+" 题 · "+labels[state];
   });
   const activity = workers.map(a => {
+    if (a.phase === "snapshot") return "第 "+a.question+" 题正在检查或恢复历史快照";
     if (a.phase === "index") return "第 "+a.question+" 题正在建库，已写入 "+a.written+" / "+a.turns+" 条发言（"+pct(a.written,a.turns)+"）";
     if (a.phase === "ready") return "第 "+a.question+" 题已完成建库，等待重排";
     const elapsed = Math.max(0, Date.parse(d.time)/1000 - a.updated);
-    return "第 "+a.question+" 题已写完 "+a.turns+" 条发言，检索与重排已用 "+mins(elapsed);
+    return "第 "+a.question+" 题共 "+a.turns+" 条发言，检索与重排已用 "+mins(elapsed);
   });
   if (d.grading && d.answered > d.judged) activity.push("第 "+(d.judged+1)+" 题待判分或正在判分");
   else if (d.grading && d.retrieved > d.answered) activity.push("第 "+(d.answered+1)+" 题待作答或正在作答");

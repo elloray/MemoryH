@@ -28,6 +28,7 @@ def main():
     counts, right = Counter(), Counter()
     recall_hits, recall_n, abs_hits, abs_n = 0, 0, 0, 0
     failed_searches = 0
+    snapshot_hits = 0
     skipped_chunks = 0
     inventory_fallbacks = 0
     latencies, ingestion, tokens = [], [], []
@@ -79,6 +80,7 @@ def main():
         tokens.append(ans["usage"].get("prompt_tokens", 0))
         latencies.append(ret["search_s"])
         ingestion.append(ret["index_s"])
+        snapshot_hits += bool(ret.get("snapshot_hit"))
     correct = sum(right.values())
     if sum(counts.values()) != 500 or correct != run["correct"]:
         raise ValueError("Final count mismatch")
@@ -117,7 +119,8 @@ def main():
         "",
         f"双方使用 EverOS 的 precise 作答提示、hybrid 判分规则、温度 0 的 GPT-4o-mini 单次判分。MemoryH 作答温度采用 Terra API 默认值 1，EverOS 的 Gemini 作答温度为 0。两侧作答上限均设置为 32,768 token，Terra 上限包含推理 token。MemoryH 的提取器只向裁判传递最终答案。 [EverOS 配置]({cfg})",
         "",
-        f"MemoryH 每题作答输入平均 {mean(tokens):,.0f} token。检索耗时中位数 {median(latencies):.1f} 秒，本地写入中位数 {median(ingestion):.1f} 秒。",
+        f"MemoryH 每题作答输入平均 {mean(tokens):,.0f} token。检索耗时中位数 {median(latencies):.1f} 秒，历史库准备耗时中位数 {median(ingestion):.2f} 秒。500 题中有 {snapshot_hits} 题从快照恢复。",
+        f"本轮复用了基线的 {run.get('answers_reused', 0)} 份作答和 {run.get('judgments_reused', 0)} 份判分。",
         "",
         "本轮沿用了 EverOS 的说话人别名。官方模板在别名中保留题号，30 道不可作答题的题号带有 _abs 后缀。MemoryH 的写入、检索和重排只见历史内容、日期和查询，题型和标准答案只用于判分与统计。",
         "",
