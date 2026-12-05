@@ -115,6 +115,20 @@ python3 -m unittest discover -s tests
   python3 benchmarks/suites/longmemeval/longmemeval-progress.py --out target/lme-qwen-main --everos-out "$MEMORYH_EVEROS_OUT" --port 8766
   ```
 
+**增量对照**。新运行默认把每题已关闭的原文库保存在 `target/longmemeval-history-snapshots`。首次检索会建库，此后从快照复制到各自的临时目录，校验文件摘要后重新检索。检索结果的 `snapshot_hit` 标记是否命中，`index_s` 包含本次建库或恢复的实际耗时。历史内容、编码权重或精度、分词器、写入格式和导入批次都参与兼容性检查。调整查询、重排或 Metal 微批大小可以共用快照。修改写入语义时同步更新评测脚本的 `history_writer_revision`。用 `MEMORYH_EVEROS_SNAPSHOTS` 指定共享目录，设为空串可测从空库写入的耗时。
+
+对照时将 `MEMORYH_EVEROS_BASELINE` 指向已有的评测输出目录。配置一致且同一题的最终阅读提示完全相同时，复用该题的作答。判分还要求作答文本一致。已有作答但缺少判分时只调用裁判。复用数记录在 `score.json`，复用的文件保留来源及原始 token 用量。运行示例：
+
+```sh
+export MEMORYH_EVEROS_BASELINE="$PWD/target/lme-s-everos-20261201-44fa3eb"
+export MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-comparison"
+python3 benchmarks/suites/longmemeval/longmemeval-everos-supervise.py
+```
+
+macOS 新构建的 GGML 默认每个窗口容纳 4096 个有效 token，Embedding 微批为 1024，Yuanbao 每批最多 32 行。可用 `MEMORYH_GGML_TOKEN_BUDGET`、`MEMORYH_EMBED_UBATCH` 和 `MEMORYH_YUANBAO_BATCH_SIZE` 在新运行中覆盖这些值。
+
+在 16 GB M4 上，128 条原文共 26,539 token。改用 4096/1024 后，Embedding FFI 调用从 14 次降到 7 次，两组计时的吞吐差异在几个百分点内。LongMemEval-S 第 1、8、11 题的隔离历史首次准备耗时中位数为 38.97 秒，新版热跑为 0.26 秒。第 1 题在 24 对后早停，另外两题扩至 64 对，三题的最终阅读提示均与历史基线一致。另用 12 月 4 日保存的全部检索结果对照 `44fa3eb` 运行，500 份作答与 500 份判分全部复用，API 调用为 0。
+
 - **官方 cleaned 500 题会话级评测（`MemoryEngine` Top 5 完整会话 + GPT-4o Chain-of-Note）**：
   ```sh
   RUN_DIR=target/lme-qwen-main

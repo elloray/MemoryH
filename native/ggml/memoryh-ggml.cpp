@@ -180,7 +180,7 @@ public:
         if (!cuda) backend = ggml_backend_reg_by_name("MTL");
         require(backend && ggml_backend_reg_dev_count(backend), "no CUDA or Metal device available");
         max_rows = setting("MEMORYH_GGML_MAX_ROWS", cuda ? 128 : 32, 1, 256);
-        token_budget = setting("MEMORYH_GGML_TOKEN_BUDGET", cuda ? 8192 : 2048, 2048, 65536);
+        token_budget = setting("MEMORYH_GGML_TOKEN_BUDGET", cuda ? 8192 : 4096, 2048, 65536);
         ggml_backend_dev_t devices[] = {ggml_backend_reg_dev_get(backend, 0), nullptr};
         auto mp = llama_model_default_params();
         mp.devices = devices;
@@ -190,7 +190,7 @@ public:
         auto cp = llama_context_default_params();
         cp.n_ctx = token_budget + (embedding ? 0 : 512);
         cp.n_batch = token_budget;
-        cp.n_ubatch = setting("MEMORYH_GGML_UBATCH", cuda ? 2048 : 512, 32, token_budget);
+        cp.n_ubatch = setting("MEMORYH_GGML_UBATCH", cuda ? 2048 : (embedding ? 1024 : 512), 32, token_budget);
         if (embedding) cp.n_ubatch = setting("MEMORYH_EMBED_UBATCH", cp.n_ubatch, 32, token_budget);
         cp.n_seq_max = max_rows;
         cp.kv_unified = true;

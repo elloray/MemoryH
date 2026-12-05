@@ -38,7 +38,7 @@ pub(super) fn budgets() -> Result<(usize, usize)> {
     let cuda = cfg!(target_os = "linux");
     let rows = super::positive_setting("MEMORYH_GGML_MAX_ROWS", if cuda { 128 } else { 32 })?;
     let tokens =
-        super::positive_setting("MEMORYH_GGML_TOKEN_BUDGET", if cuda { 8192 } else { 2048 })?;
+        super::positive_setting("MEMORYH_GGML_TOKEN_BUDGET", if cuda { 8192 } else { 4096 })?;
     if rows > 256 || !(2048..=65536).contains(&tokens) {
         return Err(inference_error("invalid GGML device budget"));
     }
@@ -75,8 +75,8 @@ impl Ggml {
     }
 
     pub(super) fn default_batch_size(&self) -> usize {
-        if self.ragged && cfg!(target_os = "linux") {
-            128
+        if self.ragged {
+            if cfg!(target_os = "linux") { 128 } else { 32 }
         } else if self.worker.as_ref().unwrap().legacy_prefix.is_some() {
             8
         } else {

@@ -354,7 +354,7 @@ impl DenseEncoder {
     }
 }
 
-// The native worker accepts at most 2,048 actual tokens and 32 sequences per decode.
+// Pack actual tokens up to the configured native token and sequence limits.
 fn ragged_batches(
     order: &mut [usize],
     length: impl Fn(usize) -> usize,

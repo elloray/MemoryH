@@ -421,7 +421,7 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
     for (q, pairs, calls) in [
         ("all positive", 24, 1),
         ("sparse", 24, 1),
-        ("needle shop", 64, 2),
+        ("needle shop", 24, 1),
         ("no positives", 64, 2),
     ] {
         let p = local.retrieve_profiled(q, 20).unwrap();
@@ -430,6 +430,9 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
             (pairs, calls),
             "{q}"
         );
+        if q == "needle shop" {
+            assert_eq!(p.lookup_pairs_skipped, 40);
+        }
         assert_eq!(p.records.len(), 20);
     }
     let probe = local.retrieve_profiled("needle shop", 3).unwrap();

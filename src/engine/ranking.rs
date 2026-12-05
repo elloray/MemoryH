@@ -120,7 +120,46 @@ pub(super) fn aggregate_question(question: &str) -> bool {
         .any(|s| q.contains(s))
 }
 
+/// A strong literal match or an isolated positive can settle a single fact.
+pub(super) fn lookup_settled<'a>(
+    originals: impl Iterator<Item = (f32, &'a str)>,
+    question: &str,
+    keywords: &[String],
+    k: usize,
+    confidence: f32,
+) -> bool {
+    let (mut scored, mut positive) = (0, 0);
+    let (mut best, mut second) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut winner = "";
+    for (score, body) in originals.filter(|(s, _)| s.is_finite()) {
+        scored += 1;
+        positive += usize::from(score > 0.);
+        if score > best {
+            second = best;
+            best = score;
+            winner = body;
+        } else {
+            second = second.max(score);
+        }
+    }
+    if scored < k || best < confidence.max(2.) || keywords.is_empty() {
+        return false;
+    }
+    let margin = best - second;
+    // Require a wider margin when the planner and original use different words.
+    if positive == 1 && second.is_finite() && margin >= 4. {
+        return matched_lookup_terms(question, keywords, winner) >= keywords.len().div_ceil(2);
+    }
+    best >= 4.5
+        && (positive >= k.min(4) || margin >= 2.)
+        && lookup_covered(question, keywords, winner)
+}
+
 pub(super) fn lookup_covered(question: &str, keywords: &[String], body: &str) -> bool {
+    !keywords.is_empty() && matched_lookup_terms(question, keywords, body) == keywords.len()
+}
+
+fn matched_lookup_terms(question: &str, keywords: &[String], body: &str) -> usize {
     let body = body.to_lowercase();
     let covered = |key: &str| {
         let key = key.trim().to_lowercase();
@@ -131,12 +170,15 @@ pub(super) fn lookup_covered(question: &str, keywords: &[String], body: &str) ->
                         && !body[i + key.len()..].starts_with(|c: char| c.is_ascii_alphanumeric()))
             })
     };
-    !keywords.is_empty()
-        && keywords.iter().all(|key| covered(key))
-        && question
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| w.bytes().any(|b| b.is_ascii_digit()))
-            .all(covered)
+    if question
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.bytes().any(|b| b.is_ascii_digit()))
+        .all(covered)
+    {
+        keywords.iter().filter(|key| covered(key)).count()
+    } else {
+        0
+    }
 }
 
 pub(super) fn effective_scores(direct: &[f32], aspects: &[Vec<f32>]) -> Vec<f32> {

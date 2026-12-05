@@ -342,6 +342,45 @@ fn bounded_main_batch_scores_the_whole_admitted_source_group() {
 }
 
 #[test]
+fn lookup_margin_requires_a_scored_top_k_and_a_grounded_winner() {
+    let keywords = vec!["degree".to_owned()];
+    let settled = |scores: &[f32]| {
+        lookup_settled(
+            scores
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| (s, if i == 0 { "my degree" } else { "other" })),
+            "my degree",
+            &keywords,
+            20,
+            2.,
+        )
+    };
+    let mut scores = [-1.; 24];
+    scores[0] = 6.;
+    assert!(settled(&scores));
+    assert!(!settled(&scores[..19]));
+    scores[1] = 5.;
+    assert!(!settled(&scores));
+    scores[1] = 9.;
+    assert!(!settled(&scores));
+    scores[0] = 2.;
+    assert!(!settled(&scores));
+
+    let keywords = ["degree".to_owned(), "graduation".to_owned()];
+    let sparse = |question, second| {
+        let originals = [
+            (3., "I graduated with a degree in 2024."),
+            (second, "unrelated"),
+        ];
+        lookup_settled(originals.into_iter(), question, &keywords, 2, 2.)
+    };
+    assert!(sparse("my degree in 2024?", -3.));
+    assert!(!sparse("my degree in 2025?", -3.));
+    assert!(!sparse("my degree in 2024?", -0.5));
+}
+
+#[test]
 fn saturation_counts_distinct_originals_and_requires_each_aspect() {
     let ids = ["a", "b", "c", "d", "summary"].map(str::to_owned);
     let summary = Record {

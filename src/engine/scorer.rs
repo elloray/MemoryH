@@ -82,7 +82,10 @@ impl Rankers {
         };
         let local_gpu = matches!(&first, Reranker::Yuanbao(y) if y.local_gpu());
         let mut slots = vec![Mutex::new(Some(first))];
-        slots.resize_with(n, || Mutex::new(None));
+        // All local GPU requests share the same device and its prefix KV cache.
+        if !local_gpu {
+            slots.resize_with(n, || Mutex::new(None));
+        }
         Self {
             local_gpu,
             slots,
