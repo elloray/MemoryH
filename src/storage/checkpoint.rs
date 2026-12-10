@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use super::{Index, RecordLocation, log};
 use crate::{Error, Result, Version, retrieval::sealed};
 
-const MAGIC: &[u8; 8] = b"MHIDX003";
+const MAGIC: &[u8; 8] = b"MHIDX004";
+const MAGIC_V3: &[u8; 8] = b"MHIDX003";
 const LEGACY: &[u8; 8] = b"MHIDX002";
 const FOOTER: usize = 20;
 const CHECK_BYTES: usize = 64 * 1024;
@@ -120,14 +121,14 @@ impl WalMapping {
             segments: Default::default(),
         }
     }
-    pub(crate) fn vector(
+    pub(crate) fn vector_bytes(
         &self,
         segment: u64,
         offset: u64,
-        dim: usize,
+        byte_len: usize,
     ) -> Result<(Arc<Mmap>, usize)> {
         let invalid = || Error::Corrupt("invalid WAL vector reference".into());
-        if segment == 0 || segment > self.through_segment {
+        if segment == 0 || segment > self.through_segment || byte_len == 0 {
             return Err(invalid());
         }
         let mut segments = self.segments.borrow_mut();
@@ -140,10 +141,15 @@ impl WalMapping {
             }
         };
         let start = usize::try_from(offset).map_err(|_| invalid())?;
-        if start < 4 || start.checked_add(dim * 4).is_none_or(|end| end > map.len()) {
+        if start < 4 || start.checked_add(byte_len).is_none_or(|end| end > map.len()) {
             return Err(invalid());
         }
         Ok((map.clone(), start))
+    }
+
+    pub(crate) fn tag(&self, segment: u64, offset: u64) -> Result<u8> {
+        let (map, start) = self.vector_bytes(segment, offset, 1)?;
+        Ok(map[start])
     }
 }
 
@@ -240,8 +246,19 @@ struct Metadata {
     retrieval: sealed::Segment,
 }
 
-fn path_for(dir: &Path, id: u64) -> PathBuf {
+pub(crate) fn path_for(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id:016x}.mhi"))
+}
+
+pub(crate) fn remove_segment_checkpoints(dir: &Path, from: u64, through: u64) -> Result<()> {
+    for seg in from..=through {
+        match fs::remove_file(path_for(dir, seg)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 fn read_checkpoint(
@@ -255,7 +272,7 @@ fn read_checkpoint(
     let file = unsafe { Mmap::map(&descriptor)? };
     let invalid = || Error::Corrupt("invalid segment checkpoint".into());
     let end = file.len().checked_sub(FOOTER).ok_or_else(invalid)?;
-    let wal_backed = &file[end + 12..] == MAGIC;
+    let wal_backed = &file[end + 12..] == MAGIC || &file[end + 12..] == MAGIC_V3;
     if !wal_backed && &file[end + 12..] != LEGACY {
         return Err(invalid());
     }

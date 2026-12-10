@@ -549,6 +549,85 @@ pub(super) struct Expansion {
     pub groups: HashMap<String, Vec<String>>,
 }
 
+pub(super) struct Recomputer<'a> {
+    pub encoder: &'a super::DenseEncoder,
+    pub options: super::RecomputeOptions,
+    pub cache: Option<&'a std::sync::Mutex<lru::LruCache<String, Arc<Vec<f32>>>>>,
+}
+
+impl Recomputer<'_> {
+    fn resolve(
+        &self,
+        raw: &RetrievalIndex,
+        source: &SharedStore,
+        ids: &[&str],
+    ) -> Result<HashMap<String, Arc<Vec<f32>>>> {
+        let mut found = HashMap::with_capacity(ids.len());
+        let mut missing = Vec::new();
+        if let Some(cache) = self.cache {
+            let mut guard = cache.lock().unwrap();
+            for &id in ids {
+                if let Some(vec) = guard.get(id) {
+                    found.insert(id.to_owned(), Arc::clone(vec));
+                } else {
+                    missing.push(id.to_owned());
+                }
+            }
+        } else {
+            missing.extend(ids.iter().map(|id| (*id).to_owned()));
+        }
+        if missing.is_empty() {
+            return Ok(found);
+        }
+        let records = source.recalled_records(&missing)?;
+        let mut unique_texts: Vec<String> = Vec::with_capacity(records.len());
+        let mut by_text: HashMap<String, usize> = HashMap::with_capacity(records.len());
+        let mut positions = Vec::with_capacity(records.len());
+        for r in &records {
+            let text = raw
+                .context
+                .sessions
+                .format_envelope(&r.memory, |body| self.encoder.index_body(body))?
+                .into_owned();
+            let pos = match by_text.get(&text) {
+                Some(&i) => i,
+                None => {
+                    let i = unique_texts.len();
+                    by_text.insert(text.clone(), i);
+                    unique_texts.push(text);
+                    i
+                }
+            };
+            positions.push(pos);
+        }
+        let text_refs: Vec<&str> = unique_texts.iter().map(String::as_str).collect();
+        let _gpu = self.encoder.local_gpu().then(|| ACTIVITY.enter());
+        let embedded = self.encoder.embed(&text_refs)?;
+        let normalized: Vec<Arc<Vec<f32>>> = embedded
+            .into_iter()
+            .map(|v| {
+                Arc::new(
+                    crate::retrieval::normalize(v.into_iter())
+                        .expect("encoder produced nonzero vector"),
+                )
+            })
+            .collect();
+        if let Some(cache) = self.cache {
+            let mut guard = cache.lock().unwrap();
+            for (r, pos) in records.iter().zip(&positions) {
+                let vec = Arc::clone(&normalized[*pos]);
+                guard.put(r.memory.id.clone(), Arc::clone(&vec));
+                found.insert(r.memory.id.clone(), vec);
+            }
+        } else {
+            for (r, pos) in records.iter().zip(&positions) {
+                found.insert(r.memory.id.clone(), Arc::clone(&normalized[*pos]));
+            }
+        }
+        Ok(found)
+    }
+}
+
 pub(super) struct ReadSnapshot<'a> {
     pub distiller: Option<&'a Distiller>,
     pub raw: &'a RetrievalIndex,
@@ -559,6 +638,7 @@ pub(super) struct ReadSnapshot<'a> {
     pub heads: &'a im::HashMap<String, String>,
     pub revision: u64,
     pub context: &'a QueryContext,
+    pub recomputer: Option<Recomputer<'a>>,
 }
 
 pub(super) struct AsOf<'a> {
@@ -584,19 +664,23 @@ impl ReadSnapshot<'_> {
         intent: QueryIntent,
         stage: Stage,
     ) -> Result<(crate::retrieval::RecallPool, Expansion)> {
+        let recall_raw = || match &self.recomputer {
+            Some(recomputer) => self.raw.candidates_with_recompute(
+                queries,
+                self.library,
+                self.base,
+                recomputer.options,
+                |ids| recomputer.resolve(self.raw, self.source, ids),
+            ),
+            None => self.raw.candidates(queries, self.library, self.base),
+        };
         if self.side.entries.is_empty() {
-            return Ok((
-                self.raw.candidates(queries, self.library, self.base)?,
-                Expansion::default(),
-            ));
+            return Ok((recall_raw()?, Expansion::default()));
         }
-        let (raw, side) = rayon::join(
-            || self.raw.candidates(queries, self.library, self.base),
-            || {
-                self.side
-                    .recall(queries, self.library, intent, self.context, stage)
-            },
-        );
+        let (raw, side) = rayon::join(recall_raw, || {
+            self.side
+                .recall(queries, self.library, intent, self.context, stage)
+        });
         let side = side?;
         let mut expansion =
             self.side

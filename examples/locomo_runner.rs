@@ -2,7 +2,7 @@
 use memoryh::engine::{
     EngineModels, EvidenceMode, MemoryEngine, QueryContext, RecallOptions, session_date,
 };
-use memoryh::{Memory, Mutation, Options};
+use memoryh::{Memory, Mutation, Options, VectorStorage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::error::Error;
@@ -40,9 +40,26 @@ enum Request {
     },
 }
 
+fn store_options() -> Result<Options, Box<dyn Error>> {
+    let storage = match std::env::var("MEMORYH_VECTOR_STORAGE") {
+        Ok(value) if value.eq_ignore_ascii_case("compact_sq8") => VectorStorage::CompactSq8,
+        Ok(value) if value.eq_ignore_ascii_case("fp32") || value.is_empty() => VectorStorage::Fp32,
+        Err(std::env::VarError::NotPresent) => VectorStorage::Fp32,
+        Ok(other) => {
+            return Err(format!(
+                "invalid MEMORYH_VECTOR_STORAGE {other:?}; expected 'fp32' or 'compact_sq8'"
+            )
+            .into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Options::default().with_vector_storage(storage))
+}
+
 fn handle(
     store: &mut Option<MemoryEngine>,
     models: &EngineModels,
+    options: &Options,
     request: Request,
 ) -> Result<Value, Box<dyn Error>> {
     match request {
@@ -54,7 +71,7 @@ fn handle(
         Request::Reset { dir } => {
             // A failed reset must never serve data from the previous history.
             drop(store.take());
-            *store = Some(MemoryEngine::open(dir, Options::default(), models.clone())?);
+            *store = Some(MemoryEngine::open(dir, options.clone(), models.clone())?);
             Ok(json!({"reset": true}))
         }
         Request::Insert { turns, bulk } => {
@@ -118,6 +135,8 @@ fn handle(
                 "delivery_ms":profile.delivery_time.as_secs_f64()*1000.0,
                 "rollup_ms":profile.rollup_time.as_secs_f64()*1000.0,
                 "vector_ms":profile.vector.as_secs_f64()*1000.0,
+                "recomputed_vectors":profile.recomputed_vectors,
+                "recompute_ms":profile.recompute_time.as_secs_f64()*1000.0,
                 "rerank_ms":profile.rerank.as_secs_f64()*1000.0,
                 "yuanbao_ms":profile.model_scoring.as_secs_f64()*1000.0
             });
@@ -182,15 +201,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             .ok_or("invalid ScaNN threshold")?
             .parse()?;
     }
+    let options = store_options()?;
     let models = PathBuf::from(model_dir);
     let models = EngineModels::load(models.join("qwen"), models.join("yuanbao"), runtime, 4)?
         .with_recall_options(recall);
-    let mut store = Some(MemoryEngine::open(dir, Options::default(), models.clone())?);
+    let mut store = Some(MemoryEngine::open(dir, options.clone(), models.clone())?);
     let mut stdout = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let request = serde_json::from_str(&line?)?;
-        let response =
-            handle(&mut store, &models, request).unwrap_or_else(|e| json!({"error":e.to_string()}));
+        let response = handle(&mut store, &models, &options, request)
+            .unwrap_or_else(|e| json!({"error":e.to_string()}));
         writeln!(stdout, "{response}")?;
         stdout.flush()?;
     }

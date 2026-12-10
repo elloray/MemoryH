@@ -8,8 +8,8 @@ use super::inventory::InventoryOptions;
 use super::rerank::CrossEncoder;
 use super::scorer::{Rankers, Reranker, Scorer};
 use super::{
-    DenseEncoder, EmbeddingAdapter, FP16_MARKER, MEMORY_INSTRUCTION, RecallOptions, RerankAdapter,
-    adapters, distilled, encoder, llm, splitter, yuanbao,
+    DenseEncoder, EmbeddingAdapter, FP16_MARKER, MEMORY_INSTRUCTION, RecallOptions,
+    RecomputeOptions, RerankAdapter, adapters, distilled, encoder, llm, splitter, yuanbao,
 };
 use crate::inference::inference_error;
 use crate::retrieval::scann::ScannLibrary;
@@ -29,6 +29,7 @@ pub struct EngineModels {
     pub(super) splitter: splitter::Splitter,
     pub(super) scann_library: PathBuf,
     pub(super) recall: RecallOptions,
+    pub(super) recompute: RecomputeOptions,
     pub(super) aspect_limit: usize,
     pub(super) yuanbao: bool,
     pub(super) card_tokenizer: Option<yuanbao::CardTokenizer>,
@@ -61,6 +62,11 @@ impl EngineModels {
 
     pub fn with_recall_options(mut self, options: RecallOptions) -> Self {
         self.recall = options;
+        self
+    }
+
+    pub fn with_recompute_options(mut self, options: RecomputeOptions) -> Self {
+        self.recompute = options;
         self
     }
 
@@ -236,6 +242,7 @@ impl EngineModels {
             splitter,
             scann_library: ScannLibrary::default_path(),
             recall: RecallOptions::default(),
+            recompute: recompute_from_env()?,
             aspect_limit: positive_setting(
                 "MEMORYH_ASPECT_CANDIDATES",
                 if yuanbao { 16 } else { 40 },
@@ -297,6 +304,37 @@ pub(super) fn positive_setting(name: &str, default: usize) -> Result<usize> {
             .filter(|&n| n > 0)
             .ok_or_else(|| inference_error(format!("{name} must be a positive integer"))),
     }
+}
+
+fn recompute_from_env() -> Result<RecomputeOptions> {
+    let mut opts = RecomputeOptions::default();
+    if let Some(s) = std::env::var_os("MEMORYH_COMPACT_RECOMPUTE_BUDGET") {
+        opts.max_recompute = s
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or_else(|| {
+                inference_error("MEMORYH_COMPACT_RECOMPUTE_BUDGET must be a non-negative integer")
+            })?;
+    }
+    if let Some(s) = std::env::var_os("MEMORYH_COMPACT_RECOMPUTE_SIGMA") {
+        let s = s
+            .to_str()
+            .ok_or_else(|| inference_error("MEMORYH_COMPACT_RECOMPUTE_SIGMA must be UTF-8"))?;
+        opts.sigma_multiplier = if s.eq_ignore_ascii_case("inf") || s.eq_ignore_ascii_case("exact")
+        {
+            f64::INFINITY
+        } else {
+            s.parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .ok_or_else(|| {
+                    inference_error(
+                        "MEMORYH_COMPACT_RECOMPUTE_SIGMA must be a non-negative number or 'inf'",
+                    )
+                })?
+        };
+    }
+    Ok(opts)
 }
 
 pub(super) fn bind_model(path: &Path, store: &Store, selected: &str) -> Result<()> {

@@ -113,6 +113,10 @@ impl BlockCache {
         }))
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.blocks.clear();
+    }
+
     pub(crate) fn read(
         &mut self,
         log: &mut LogReader,

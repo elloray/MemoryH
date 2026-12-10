@@ -17,7 +17,7 @@ pub use retrieval::{
     query_variants,
 };
 pub(crate) use storage::embedding_values;
-pub use storage::{CacheStats, RevisionCursor, SharedStore, Store};
+pub use storage::{CacheStats, CompactionStats, RevisionCursor, SharedStore, Store};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -76,12 +76,35 @@ pub struct Version {
     pub id: Option<String>,
 }
 
+/// How dense vectors are persisted in WAL segments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorStorage {
+    /// Persist full FP32 vectors in WAL segments.
+    #[default]
+    Fp32,
+    /// Strip raw FP32 vectors on write and persist compact SQ8 codes with
+    /// residual bounds (~4× smaller vector footprint). Uncertain boundary
+    /// candidates can be selectively recomputed on demand when an encoder
+    /// is attached.
+    CompactSq8,
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// RAM budget for caching. Zero sends all record reads to disk.
     pub cache_bytes: usize,
     /// Target disk segment length. Oversized batches occupy one whole segment.
     pub segment_bytes: u64,
+    /// Persistence format for dense vectors written into WAL segments.
+    pub vector_storage: VectorStorage,
+}
+
+impl Options {
+    pub fn with_vector_storage(mut self, vector_storage: VectorStorage) -> Self {
+        self.vector_storage = vector_storage;
+        self
+    }
 }
 
 impl Default for Options {
@@ -89,6 +112,7 @@ impl Default for Options {
         Self {
             cache_bytes: 16 * 1024 * 1024,
             segment_bytes: 64 * 1024 * 1024,
+            vector_storage: VectorStorage::Fp32,
         }
     }
 }

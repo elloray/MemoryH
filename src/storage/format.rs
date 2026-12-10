@@ -1,10 +1,12 @@
 use std::ops::Range;
 
-use crate::{Error, Mutation, Result};
+use crate::{Error, Mutation, Result, VectorStorage};
 
 pub(crate) const SEGMENT_HEADER: &[u8; 8] = b"MEMH\x01\0\0\0";
 pub(crate) const FRAME_HEADER_SIZE: usize = 12;
 pub(crate) const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Compact SQ8 header: [step: f32, norm: f32, residual: f32] in little-endian.
+pub(crate) const SQ8_HEADER_BYTES: usize = 12;
 
 pub(crate) fn frame_header(payload: &[u8]) -> [u8; FRAME_HEADER_SIZE] {
     let len = payload.len() as u32;
@@ -47,16 +49,105 @@ impl<'a> Operation<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum StoredEmbedding<'a> {
+    None,
+    /// Raw little-endian f32 coordinates (length = dim * 4).
+    Fp32(&'a [u8]),
+    /// Compact SQ8 payload: 12-byte [step, norm, residual] f32 header + dim i8 codes.
+    Sq8 { dim: usize, bytes: &'a [u8] },
+}
+
+impl<'a> StoredEmbedding<'a> {
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub(crate) fn is_mappable(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Fp32(bytes) => bytes.len() >= 128,
+            Self::Sq8 { .. } => true,
+        }
+    }
+}
+
 pub(crate) struct Entry<'a> {
     pub(crate) indexed: bool,
     pub(crate) operation: Operation<'a>,
     pub(crate) span: Range<usize>,
-    pub(crate) embedding: &'a [u8],
+    pub(crate) embedding: StoredEmbedding<'a>,
 }
 
+/// Normalize a nonzero finite FP32 vector and quantize it into symmetric SQ8
+/// codes with a mathematically guaranteed upper-bound residual norm.
+pub(crate) fn quantize_sq8(vector: &[f32]) -> Result<([f32; 3], Vec<i8>)> {
+    if vector.is_empty() {
+        return Err(Error::Conflict("embedding must be nonempty".into()));
+    }
+    let mut sum_sq = 0.0f64;
+    for &x in vector {
+        if !x.is_finite() {
+            return Err(Error::Conflict("embedding must be finite".into()));
+        }
+        sum_sq += f64::from(x) * f64::from(x);
+    }
+    let inv_norm = sum_sq.sqrt();
+    if inv_norm == 0.0 || !inv_norm.is_finite() {
+        return Err(Error::Conflict(
+            "embedding must be nonzero and match the store dimension".into(),
+        ));
+    }
+    let mut normalized = Vec::with_capacity(vector.len());
+    let mut max_abs = 0.0f32;
+    for &x in vector {
+        let v = (f64::from(x) / inv_norm) as f32;
+        max_abs = max_abs.max(v.abs());
+        normalized.push(v);
+    }
+    let step = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+    let step_f64 = f64::from(step);
+    let mut codes = Vec::with_capacity(vector.len());
+    let (mut norm_sq, mut res_sq) = (0.0f64, 0.0f64);
+    for v in normalized {
+        let vf = f64::from(v);
+        let code = (vf / step_f64).round().clamp(-127.0, 127.0) as i8;
+        codes.push(code);
+        norm_sq += vf * vf;
+        let diff = vf - step_f64 * f64::from(code);
+        res_sq += diff * diff;
+    }
+    let norm = norm_sq.sqrt() as f32;
+    let residual = (res_sq.sqrt() as f32).next_up();
+    Ok(([step, norm, residual], codes))
+}
+
+pub(crate) fn decode_sq8(bytes: &[u8]) -> ([f32; 3], &[i8]) {
+    debug_assert!(bytes.len() > SQ8_HEADER_BYTES);
+    let step = f32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let norm = f32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let residual = f32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let codes: &[i8] = bytemuck::cast_slice(&bytes[SQ8_HEADER_BYTES..]);
+    ([step, norm, residual], codes)
+}
+
+pub(crate) fn dequantize_sq8(bytes: &[u8]) -> Vec<f32> {
+    let ([step, _, _], codes) = decode_sq8(bytes);
+    codes.iter().map(|&c| step * f32::from(c)).collect()
+}
+
+#[cfg(test)]
 pub(crate) fn encode_batch(
     mutations: &[Mutation],
     embeddings: Option<&[Option<&[f32]>]>,
+) -> Result<Vec<u8>> {
+    encode_batch_with_storage(mutations, embeddings, VectorStorage::Fp32)
+}
+
+pub(crate) fn encode_batch_with_storage(
+    mutations: &[Mutation],
+    embeddings: Option<&[Option<&[f32]>]>,
+    storage: VectorStorage,
 ) -> Result<Vec<u8>> {
     if let Some(embeddings) = embeddings {
         if embeddings.len() != mutations.len() {
@@ -80,11 +171,13 @@ pub(crate) fn encode_batch(
                     Mutation::Replace { expected_id, .. } => Some(expected_id.as_str()),
                     _ => None,
                 };
-                payload.push(match (supersedes.is_some(), embedding.is_some()) {
-                    (false, false) => 1,
-                    (true, false) => 2,
-                    (false, true) => 4,
-                    (true, true) => 5,
+                payload.push(match (supersedes.is_some(), embedding.is_some(), storage) {
+                    (false, false, _) => 1,
+                    (true, false, _) => 2,
+                    (false, true, VectorStorage::Fp32) => 4,
+                    (true, true, VectorStorage::Fp32) => 5,
+                    (false, true, VectorStorage::CompactSq8) => 8,
+                    (true, true, VectorStorage::CompactSq8) => 9,
                 });
                 for value in [&memory.id, &memory.key, &memory.source, &memory.body] {
                     encode_str(&mut payload, value)?;
@@ -93,13 +186,31 @@ pub(crate) fn encode_batch(
                     encode_str(&mut payload, id)?;
                 }
                 if let Some(vector) = embedding {
-                    let remaining = MAX_BATCH_BYTES.saturating_sub(payload.len());
-                    if remaining < 4 || vector.len() > (remaining - 4) / 4 {
-                        return Err(Error::BatchTooLarge);
-                    }
-                    payload.extend_from_slice(&(vector.len() as u32).to_le_bytes());
-                    for value in vector {
-                        payload.extend_from_slice(&value.to_le_bytes());
+                    match storage {
+                        VectorStorage::Fp32 => {
+                            let remaining = MAX_BATCH_BYTES.saturating_sub(payload.len());
+                            if remaining < 4 || vector.len() > (remaining - 4) / 4 {
+                                return Err(Error::BatchTooLarge);
+                            }
+                            payload.extend_from_slice(&(vector.len() as u32).to_le_bytes());
+                            for value in vector {
+                                payload.extend_from_slice(&value.to_le_bytes());
+                            }
+                        }
+                        VectorStorage::CompactSq8 => {
+                            let ([step, norm, residual], codes) = quantize_sq8(vector)?;
+                            let needed = 4usize
+                                .saturating_add(SQ8_HEADER_BYTES)
+                                .saturating_add(codes.len());
+                            if needed > MAX_BATCH_BYTES.saturating_sub(payload.len()) {
+                                return Err(Error::BatchTooLarge);
+                            }
+                            payload.extend_from_slice(&(codes.len() as u32).to_le_bytes());
+                            payload.extend_from_slice(&step.to_le_bytes());
+                            payload.extend_from_slice(&norm.to_le_bytes());
+                            payload.extend_from_slice(&residual.to_le_bytes());
+                            payload.extend_from_slice(bytemuck::cast_slice(&codes));
+                        }
                     }
                 }
             }
@@ -116,6 +227,47 @@ pub(crate) fn encode_batch(
         }
     }
     Ok(payload)
+}
+
+/// Rewrite a WAL frame payload, stripping any raw FP32 embeddings (tags 4/5)
+/// into compact SQ8 embeddings (tags 8/9) while preserving exact revisions and operations.
+pub(crate) fn compact_payload_to_sq8(payload: &[u8]) -> Result<(Vec<u8>, usize)> {
+    let (revision, entries) = decode_batch(payload)?;
+    let mut compacted = 0usize;
+    let mut out = Vec::with_capacity(payload.len());
+    out.extend_from_slice(&revision.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for entry in entries {
+        let tag = payload[entry.span.start];
+        match entry.embedding {
+            StoredEmbedding::Fp32(raw) => {
+                let values: Vec<f32> = crate::storage::embedding_values(raw).collect();
+                let ([step, norm, residual], codes) = quantize_sq8(&values)?;
+                let new_tag = match tag {
+                    4 => 8,
+                    5 => 9,
+                    _ => return Err(Error::Corrupt("unexpected FP32 tag".into())),
+                };
+                out.push(new_tag);
+                out.extend_from_slice(&payload[entry.span.start + 1..entry.span.end]);
+                out.extend_from_slice(&(codes.len() as u32).to_le_bytes());
+                out.extend_from_slice(&step.to_le_bytes());
+                out.extend_from_slice(&norm.to_le_bytes());
+                out.extend_from_slice(&residual.to_le_bytes());
+                out.extend_from_slice(bytemuck::cast_slice(&codes));
+                compacted += 1;
+            }
+            StoredEmbedding::Sq8 { dim, bytes } => {
+                out.extend_from_slice(&payload[entry.span]);
+                out.extend_from_slice(&(dim as u32).to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+            StoredEmbedding::None => {
+                out.extend_from_slice(&payload[entry.span]);
+            }
+        }
+    }
+    Ok((out, compacted))
 }
 
 fn encode_str(payload: &mut Vec<u8>, text: &str) -> Result<()> {
@@ -141,15 +293,29 @@ pub(crate) fn decode_batch(payload: &[u8]) -> Result<(u64, Vec<Entry<'_>>)> {
         let start = decoder.offset;
         let operation = decoder.operation()?;
         let span = start..decoder.offset;
-        let embedding = if matches!(payload[start], 4 | 5) {
-            let count = decoder.u32()? as usize;
-            let len = count
-                .checked_mul(4)
-                .filter(|len| *len > 0)
-                .ok_or_else(|| Error::Corrupt("invalid embedding length".into()))?;
-            decoder.take(len)?
-        } else {
-            &[]
+        let embedding = match payload[start] {
+            4 | 5 => {
+                let count = decoder.u32()? as usize;
+                let len = count
+                    .checked_mul(4)
+                    .filter(|len| *len > 0)
+                    .ok_or_else(|| Error::Corrupt("invalid embedding length".into()))?;
+                StoredEmbedding::Fp32(decoder.take(len)?)
+            }
+            8 | 9 => {
+                let dim = decoder.u32()? as usize;
+                if dim == 0 {
+                    return Err(Error::Corrupt("invalid compact embedding length".into()));
+                }
+                let len = dim
+                    .checked_add(SQ8_HEADER_BYTES)
+                    .ok_or_else(|| Error::Corrupt("invalid compact embedding length".into()))?;
+                StoredEmbedding::Sq8 {
+                    dim,
+                    bytes: decoder.take(len)?,
+                }
+            }
+            _ => StoredEmbedding::None,
         };
         entries.push(Entry {
             indexed: !matches!(payload[start], 6 | 7),
@@ -197,12 +363,12 @@ impl<'a> Decoder<'a> {
     fn operation(&mut self) -> Result<Operation<'a>> {
         let tag = self.take(1)?[0];
         match tag {
-            1 | 2 | 4 | 5 | 6 | 7 => Ok(Operation::Write {
+            1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 => Ok(Operation::Write {
                 id: self.string()?,
                 key: self.string()?,
                 source: self.string()?,
                 body: self.string()?,
-                supersedes: if matches!(tag, 2 | 5 | 7) {
+                supersedes: if matches!(tag, 2 | 5 | 7 | 9) {
                     Some(self.string()?)
                 } else {
                     None

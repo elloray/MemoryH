@@ -366,6 +366,7 @@ fn native_followup_recalls_target_summary_and_scores_only_the_new_records() {
         revision: cursor.revision(),
         context: &context,
         distiller: None,
+        recomputer: None,
     };
     let question = "Which district did the colleague who introduced me to Alice move to?";
     let follow = models

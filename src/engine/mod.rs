@@ -18,7 +18,7 @@ mod tests;
 mod yuanbao;
 
 pub use crate::retrieval::scann::RecallOptions;
-pub use crate::retrieval::{RecallHit, VariantRecall};
+pub use crate::retrieval::{RecallHit, RecomputeOptions, VariantRecall};
 pub use adapters::{
     EmbeddingAdapter, FP16_MARKER, HttpEmbeddingAdapter, HttpRerankAdapter, RerankAdapter,
     RerankBatch, RerankDialect,
@@ -118,6 +118,10 @@ pub struct SearchProfile {
     pub rollup_time: Duration,
     /// Wall time for vector search across all variants, included in recall.
     pub vector: Duration,
+    /// Number of compact-SQ8 documents whose exact embeddings were resolved during search.
+    pub recomputed_vectors: usize,
+    /// Wall time spent selectively recomputing exact embeddings during vector recall.
+    pub recompute_time: Duration,
     pub rerank: Duration,
     /// Time spent scoring whole-question and subquestion/document pairs with the cross-encoder.
     pub model_scoring: Duration,
@@ -178,6 +182,7 @@ impl Drop for WritingSessions<'_> {
 #[derive(Clone)]
 pub struct MemoryEngine {
     token_cache: Arc<yuanbao::TokenCache>,
+    recompute_cache: Option<Arc<Mutex<lru::LruCache<String, Arc<Vec<f32>>>>>>,
     store: SharedStore,
     scann: Arc<VectorIndex>,
     models: EngineModels,
@@ -205,14 +210,38 @@ impl MemoryEngine {
             }
             _ => return Err(inference_error("MEMORYH_DERIVED_VIEWS must be 0 or 1")),
         };
+        let recompute_cache = std::num::NonZeroUsize::new(models.recompute.cache_capacity)
+            .map(|cap| Arc::new(Mutex::new(lru::LruCache::new(cap))));
         Ok(Self {
             store,
             distilled,
             scann,
             writers: Arc::default(),
             token_cache: Arc::default(),
+            recompute_cache,
             models,
         })
+    }
+
+    /// Strip raw FP32 vectors from cold sealed WAL segments into compact SQ8 format.
+    pub fn compact_sealed_vectors(
+        &self,
+        keep_recent_fp32: usize,
+    ) -> Result<crate::CompactionStats> {
+        let stats = self.store.compact_sealed_vectors(keep_recent_fp32)?;
+        if stats.compacted_segments > 0 {
+            self.scann.after_commit();
+        }
+        Ok(stats)
+    }
+
+    /// Rotate the active segment and strip raw FP32 vectors from all sealed segments.
+    pub fn compact_vectors(&self) -> Result<crate::CompactionStats> {
+        let stats = self.store.compact_vectors()?;
+        if stats.compacted_segments > 0 {
+            self.scann.after_commit();
+        }
+        Ok(stats)
     }
 
     pub fn apply(&self, mutations: &[Mutation]) -> Result<u64> {
@@ -337,6 +366,11 @@ impl MemoryEngine {
             heads: &heads,
             revision: revision.revision(),
             context,
+            recomputer: Some(distilled::Recomputer {
+                encoder: &self.models.encoder,
+                options: self.models.recompute,
+                cache: self.recompute_cache.as_deref(),
+            }),
         };
         let encode_whole = || {
             let now = Instant::now();
@@ -821,6 +855,8 @@ impl MemoryEngine {
                         encode += next.encode;
                         recall += next.recall;
                         pool.vector_time += next.vector;
+                        pool.recomputed_vectors += next.recomputed_vectors;
+                        pool.recompute_time += next.recompute_time;
                         pool.lanes.extend(next.lanes);
                         pool.ids
                             .extend(next.records.iter().map(|r| r.memory.id.clone()));
@@ -1028,6 +1064,8 @@ impl MemoryEngine {
             encode,
             recall,
             vector: pool.vector_time,
+            recomputed_vectors: pool.recomputed_vectors,
+            recompute_time: pool.recompute_time,
             rerank: start
                 .elapsed()
                 .saturating_sub(bridge_read + follow_up_time + hop_retrieval + delivery_time),

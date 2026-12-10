@@ -125,6 +125,7 @@ pub(crate) fn ingest_encoded(
         return store.apply(&[]);
     }
     const WINDOW: usize = 128;
+    let vector_storage = store.vector_storage();
     std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::sync_channel(0);
         let writer = scope.spawn(move || {
@@ -138,7 +139,11 @@ pub(crate) fn ingest_encoded(
                             .map(|p| p.map(|i| encoded.values[i].as_slice()))
                             .collect();
                         Ok((
-                            crate::storage::format::encode_batch(batch, Some(&rows))?,
+                            crate::storage::format::encode_batch_with_storage(
+                                batch,
+                                Some(&rows),
+                                vector_storage,
+                            )?,
                             encoded.prepared,
                         ))
                     });

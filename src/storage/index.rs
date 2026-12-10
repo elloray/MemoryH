@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::checkpoint;
-use super::format::{Entry, Operation, decode_batch};
+use super::format::{Entry, Operation, StoredEmbedding, decode_batch, decode_sq8, dequantize_sq8};
 use super::log::Location;
-use crate::retrieval::{self, RetrievalIndex, normalize};
+use crate::retrieval::{self, RetrievalIndex, WalVectorSource, normalize};
 use crate::{Error, Memory, Mutation, Result, Version};
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -91,21 +91,44 @@ impl Index {
                     "key {key:?} expected {expected:?}, current version {head:?}"
                 )));
             }
-            if !entry.embedding.is_empty() {
-                let size = entry.embedding.len() / 4;
-                let mut nonzero = false;
-                for value in embedding_values(entry.embedding) {
-                    if !value.is_finite() {
-                        return Err(Error::Conflict("embedding must be finite".into()));
+            match entry.embedding {
+                StoredEmbedding::None => {}
+                StoredEmbedding::Fp32(raw) => {
+                    let size = raw.len() / 4;
+                    let mut nonzero = false;
+                    for value in embedding_values(raw) {
+                        if !value.is_finite() {
+                            return Err(Error::Conflict("embedding must be finite".into()));
+                        }
+                        nonzero |= value != 0.0;
                     }
-                    nonzero |= value != 0.0;
+                    if !nonzero || dimension.is_some_and(|previous| previous != size) {
+                        return Err(Error::Conflict(
+                            "embedding must be nonzero and match the store dimension".into(),
+                        ));
+                    }
+                    dimension = Some(size);
                 }
-                if !nonzero || dimension.is_some_and(|previous| previous != size) {
-                    return Err(Error::Conflict(
-                        "embedding must be nonzero and match the store dimension".into(),
-                    ));
+                StoredEmbedding::Sq8 { dim, bytes } => {
+                    let ([step, norm, residual], codes) = decode_sq8(bytes);
+                    let valid_scales = step.is_finite()
+                        && step > 0.0
+                        && norm.is_finite()
+                        && norm > 0.0
+                        && residual.is_finite()
+                        && residual >= 0.0;
+                    let nonzero = codes.iter().any(|&c| c != 0);
+                    if !valid_scales
+                        || !nonzero
+                        || codes.len() != dim
+                        || dimension.is_some_and(|previous| previous != dim)
+                    {
+                        return Err(Error::Conflict(
+                            "embedding must be nonzero and match the store dimension".into(),
+                        ));
+                    }
+                    dimension = Some(dim);
                 }
-                dimension = Some(size);
             }
             heads.insert(key, next);
         }
@@ -135,13 +158,38 @@ impl Index {
                         Arc::make_mut(&mut self.retrieval).remove(old);
                     }
                     if entry.indexed {
-                        Arc::make_mut(&mut self.retrieval).insert_prepared(
+                        let (embedding, original) = match entry.embedding {
+                            StoredEmbedding::None => (None, None),
+                            StoredEmbedding::Fp32(raw) => (
+                                normalize(embedding_values(raw)),
+                                map.filter(|_| raw.len() >= 128).map(|(m, base)| {
+                                    WalVectorSource::Fp32(m.clone(), base + entry.span.end + 4)
+                                }),
+                            ),
+                            StoredEmbedding::Sq8 { bytes, .. } => {
+                                let original = map.map(|(m, base)| {
+                                    WalVectorSource::Sq8(m.clone(), base + entry.span.end + 4)
+                                });
+                                let values = if original.is_some() {
+                                    // Placeholder length-only slice is avoided; pass dim via Sq8 source.
+                                    None
+                                } else {
+                                    Some(dequantize_sq8(bytes))
+                                };
+                                (values, original)
+                            }
+                        };
+                        let compact_dim = match entry.embedding {
+                            StoredEmbedding::Sq8 { dim, .. } => Some(dim),
+                            _ => None,
+                        };
+                        Arc::make_mut(&mut self.retrieval).insert_prepared_compact(
                             id,
                             key,
                             body,
-                            normalize(embedding_values(entry.embedding)),
-                            map.filter(|_| entry.embedding.len() >= 128)
-                                .map(|(m, base)| (m.clone(), base + entry.span.end + 4)),
+                            embedding,
+                            compact_dim,
+                            original,
                             text.unwrap_or_else(|| retrieval::PreparedText::new(key, body)),
                         );
                     }

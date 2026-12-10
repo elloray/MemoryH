@@ -192,6 +192,31 @@ impl SessionAnchors {
     }
 
     #[cfg(feature = "engine")]
+    pub(crate) fn format_envelope<'a>(
+        &self,
+        m: &'a crate::Memory,
+        index_body: impl FnOnce(&'a str) -> crate::Result<std::borrow::Cow<'a, str>>,
+    ) -> crate::Result<std::borrow::Cow<'a, str>> {
+        let body = index_body(&m.body)?;
+        if turn(&m.key).is_none() {
+            return Ok(body);
+        }
+        let names = self.context(&m.key);
+        let date = crate::engine::session_date(&m.source);
+        let mut header = Vec::new();
+        if let Some(date) = date {
+            header.push(format!("Date: {date}"));
+        }
+        if !names.is_empty() {
+            header.push(format!("Session context: {}", names.join(", ")));
+        }
+        if header.is_empty() {
+            return Ok(body);
+        }
+        Ok(format!("[{}]\n{body}", header.join(" | ")).into())
+    }
+
+    #[cfg(feature = "engine")]
     pub(crate) fn envelope<'a>(
         &mut self,
         m: &'a crate::Mutation,

@@ -11,15 +11,16 @@ use std::sync::{Arc, Mutex};
 
 pub use cache::CacheStats;
 use cache::{BLOCK_SIZE, BlockCache, Cache};
-use format::{Operation, decode_batch, decode_operation, encode_batch};
+use format::{Operation, decode_batch, decode_operation, encode_batch_with_storage};
 pub use group::SharedStore;
 pub(crate) use index::{Index, RecordLocation, embedding_values, owned_mutations, visible_version};
 pub use journal::RevisionCursor;
+pub use log::CompactionStats;
 use log::{Log, LogReader};
 
 use crate::{
     Error, Memory, Mutation, Options, Query, Record, Result, SearchMethod, SearchOptions,
-    SearchResult, Version, retrieval,
+    SearchResult, VectorStorage, Version, retrieval,
 };
 
 /// The exclusive handle to a MemoryH directory. The handle releases its file
@@ -29,6 +30,7 @@ pub struct Store {
     pub(crate) index: Index,
     pub(super) reader: Arc<Mutex<RecordReader>>,
     pub(super) recovery_required: bool,
+    pub(super) vector_storage: VectorStorage,
 }
 
 pub(super) struct RecordReader {
@@ -74,7 +76,38 @@ impl Store {
             log,
             index,
             recovery_required: false,
+            vector_storage: options.vector_storage,
         })
+    }
+
+    pub fn vector_storage(&self) -> VectorStorage {
+        self.vector_storage
+    }
+
+    /// Strip raw FP32 vectors from cold sealed WAL segments into compact SQ8
+    /// format, keeping the most recent `keep_recent_fp32` sealed segments (and
+    /// the active tail) untouched.
+    pub fn compact_sealed_vectors(&mut self, keep_recent_fp32: usize) -> Result<CompactionStats> {
+        self.ensure_available()?;
+        let stats = self
+            .log
+            .compact_sealed_segments(keep_recent_fp32, &mut self.index)?;
+        if stats.compacted_segments > 0 {
+            let mut reader = self.reader.lock().unwrap();
+            reader.log.clear_handles();
+            if let Some(blocks) = &mut reader.blocks {
+                blocks.clear();
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Rotate the active segment if non-empty and strip raw FP32 vectors from
+    /// all sealed segments into compact SQ8 format.
+    pub fn compact_vectors(&mut self) -> Result<CompactionStats> {
+        self.ensure_available()?;
+        self.log.rotate_for_compaction(&mut self.index)?;
+        self.compact_sealed_vectors(0)
     }
 
     pub fn revision(&self) -> u64 {
@@ -103,7 +136,7 @@ impl Store {
         embeddings: Option<&[Option<&[f32]>]>,
     ) -> Result<u64> {
         self.ensure_available()?;
-        let mut payload = encode_batch(mutations, embeddings)?;
+        let mut payload = encode_batch_with_storage(mutations, embeddings, self.vector_storage)?;
         if mutations.is_empty() {
             return Ok(self.revision());
         }
@@ -146,7 +179,7 @@ impl Store {
         };
         let map = entries
             .iter()
-            .any(|e| e.embedding.len() >= 128)
+            .any(|e| e.embedding.is_mappable())
             .then(|| self.log.vector_frame(location, payload.len()))
             .flatten();
         self.index.install(
@@ -170,7 +203,7 @@ impl Store {
         if ops.is_empty() {
             return self.apply(ops);
         }
-        let mut bytes = encode_batch(ops, embeddings)?;
+        let mut bytes = encode_batch_with_storage(ops, embeddings, self.vector_storage)?;
         let (_, entries) = decode_batch(&bytes)?;
         let offsets: Vec<_> = entries.into_iter().map(|e| e.span.start).collect();
         for offset in offsets {

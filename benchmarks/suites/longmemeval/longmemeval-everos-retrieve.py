@@ -49,6 +49,7 @@ DEFAULT_SETTINGS = {
     "MEMORYH_ASPECT_CANDIDATES": "16",
     "MEMORYH_ENCODER_INSTANCES": "2",
     "MEMORYH_INVENTORY_BUDGET_SECS": "30",
+    "MEMORYH_VECTOR_STORAGE": "compact_sq8",
 }
 
 DEVICE_SETTINGS = (
@@ -102,7 +103,7 @@ def new_run_settings():
         ranker = Path(settings.get("MEMORYH_YUANBAO_MPS_DIR", ROOT / "target/yuanbao-mps"))
         if not any((ranker / name).is_file() for name in (GGML_LIBRARY, "memoryh-ggml")):
             settings["MEMORYH_YUANBAO_BATCH_SIZE"] = "16"
-    for key in (*DEVICE_SETTINGS, "MEMORYH_MAIN_CANDIDATES", "MEMORYH_ASPECT_CANDIDATES", "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS", "MEMORYH_MAX_HOPS", "MEMORYH_DELIVERY_TOKENS"):
+    for key in (*DEVICE_SETTINGS, "MEMORYH_MAIN_CANDIDATES", "MEMORYH_ASPECT_CANDIDATES", "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS", "MEMORYH_MAX_HOPS", "MEMORYH_DELIVERY_TOKENS", "MEMORYH_VECTOR_STORAGE", "MEMORYH_COMPACT_RECOMPUTE_BUDGET", "MEMORYH_COMPACT_RECOMPUTE_SIGMA"):
         if key in os.environ:
             settings[key] = os.environ[key]
     return settings
@@ -157,7 +158,8 @@ def start_worker(binary, initial_store, address, settings, log, *, recall_limits
     )
     for key in (*DEVICE_SETTINGS, "MEMORYH_ENCODER_GGML_DIR", "MEMORYH_RERANKER_GGML_DIR",
                 "MEMORYH_ENCODER_MPS_DIR", "MEMORYH_MAIN_CANDIDATES",
-                "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS", "MEMORYH_MAX_HOPS", "MEMORYH_DELIVERY_TOKENS"):
+                "MEMORYH_DIRECT_THRESHOLD", "MEMORYH_DERIVED_VIEWS", "MEMORYH_MAX_HOPS", "MEMORYH_DELIVERY_TOKENS",
+                "MEMORYH_VECTOR_STORAGE", "MEMORYH_COMPACT_RECOMPUTE_BUDGET", "MEMORYH_COMPACT_RECOMPUTE_SIGMA"):
         if key not in settings:
             env.pop(key, None)
     env["MEMORYH_YUANBAO_MPS_DIR"] = settings.get("MEMORYH_YUANBAO_MPS_DIR", str(ROOT / "target/yuanbao-mps"))
@@ -167,6 +169,14 @@ def start_worker(binary, initial_store, address, settings, log, *, recall_limits
             ort_library(), *map(str, recall_limits),
         ],
         text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env,
+    )
+
+
+def store_disk_bytes(store):
+    return sum(
+        p.stat().st_size
+        for p in store.iterdir()
+        if p.is_file() and p.suffix in (".mhl", ".mhi")
     )
 
 
@@ -187,6 +197,7 @@ def build_index(proc, directory, number, turns, batch_size):
     return {
         "index_started_at": started_at, "index_finished_at": time.time(),
         "index_s": time.perf_counter() - timer,
+        "store_bytes": store_disk_bytes(directory),
     }
 
 
@@ -207,6 +218,7 @@ def snapshot_namespace(manifest, encoder_assets):
         }
     contract = {
         "writer_revision": manifest["history_writer_revision"],
+        "vector_storage": manifest.get("native_settings", {}).get("MEMORYH_VECTOR_STORAGE", "fp32"),
         "data": manifest["data_sha256"],
         "insert_batch": manifest["insert_batch"],
         "index_sources": {p: manifest["build_inputs_sha256"].get(p) for p in sources},
@@ -251,7 +263,8 @@ def open_snapshot(proc, directory, number, turns, batch_size, cache, qid):
         raise RuntimeError("native worker failed to open the snapshot copy")
     return {"index_started_at": started, "index_finished_at": time.time(),
             "index_s": time.perf_counter() - timer, "snapshot_hit": hit,
-            "snapshot_id": f"{cache.name}/{name}"}
+            "snapshot_id": f"{cache.name}/{name}",
+            "store_bytes": store_disk_bytes(directory)}
 
 
 def search_and_checkpoint(unit, proc, turns, index_timing):
@@ -496,7 +509,7 @@ def main(prepare_only):
         root = os.environ.get("MEMORYH_EVEROS_SNAPSHOTS", str(ROOT / "target/longmemeval-history-snapshots"))
         if root:
             # Bump when changing how the runner writes turns or encodes documents.
-            manifest["history_writer_revision"] = 1
+            manifest["history_writer_revision"] = 2
             namespace = snapshot_namespace(manifest, assets)
             manifest["history_snapshots"] = str(Path(root).expanduser().resolve() / namespace)
     frozen_manifest = prior or manifest

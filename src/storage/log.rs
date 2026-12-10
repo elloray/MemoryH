@@ -9,8 +9,20 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use super::Index;
-use super::format::{FRAME_HEADER_SIZE, SEGMENT_HEADER, frame_header, frame_info};
+use super::checkpoint;
+use super::format::{
+    FRAME_HEADER_SIZE, SEGMENT_HEADER, compact_payload_to_sq8, frame_header, frame_info,
+};
 use crate::{Error, Result};
+
+/// Summary of stripping raw FP32 vectors into compact SQ8 format across WAL segments.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CompactionStats {
+    pub compacted_segments: usize,
+    pub compacted_vectors: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+}
 
 #[derive(
     Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
@@ -193,6 +205,121 @@ impl Log {
         Ok(())
     }
 
+    pub(crate) fn rotate_for_compaction(&mut self, state: &mut Index) -> Result<()> {
+        if self.length <= SEGMENT_HEADER.len() as u64 {
+            return Ok(());
+        }
+        self.sync_pending()?;
+        let next_segment = self
+            .segment
+            .checked_add(1)
+            .ok_or(Error::SequenceExhausted)?;
+        self.active = create_segment(&self.directory, next_segment)?;
+        state.seal(&self.directory, self.segment);
+        self.segment = next_segment;
+        self.length = SEGMENT_HEADER.len() as u64;
+        Ok(())
+    }
+
+    pub(crate) fn compact_sealed_segments(
+        &mut self,
+        keep_recent_fp32: usize,
+        state: &mut Index,
+    ) -> Result<CompactionStats> {
+        self.sync_pending()?;
+        let sealed = self.segment.saturating_sub(1);
+        let cutoff = sealed.saturating_sub(keep_recent_fp32 as u64);
+        if cutoff == 0 {
+            return Ok(CompactionStats::default());
+        }
+        let mut stats = CompactionStats::default();
+        let mut first_changed: Option<u64> = None;
+        let tmp_path = self.directory.join(".memoryh-pending-compact");
+        for seg in 1..=cutoff {
+            let path = segment_path(&self.directory, seg);
+            let before = fs::metadata(&path)?.len();
+            let file = File::open(&path)?;
+            let mut frames = Vec::new();
+            let mut seg_vectors = 0usize;
+            replay_segment(file, seg, false, &mut |_, payload| {
+                let (rewritten, count) = compact_payload_to_sq8(payload)?;
+                seg_vectors += count;
+                frames.push(rewritten);
+                Ok(())
+            })?;
+            if seg_vectors == 0 {
+                continue;
+            }
+            match fs::remove_file(&tmp_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            let mut out = private_file_options()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            out.write_all(SEGMENT_HEADER)?;
+            for payload in &frames {
+                out.write_all(&frame_header(payload))?;
+                out.write_all(payload)?;
+            }
+            out.sync_all()?;
+            let after = out.metadata()?.len();
+            drop(out);
+            fs::rename(&tmp_path, &path)?;
+            sync_directory(&self.directory)?;
+            first_changed.get_or_insert(seg);
+            stats.compacted_segments += 1;
+            stats.compacted_vectors += seg_vectors;
+            stats.bytes_before += before;
+            stats.bytes_after += after;
+        }
+        if let Some(first) = first_changed {
+            checkpoint::remove_segment_checkpoints(&self.directory, first, sealed)?;
+            sync_directory(&self.directory)?;
+            self.reload_index(state)?;
+        }
+        Ok(stats)
+    }
+
+    fn reload_index(&mut self, state: &mut Index) -> Result<()> {
+        let mut fresh = Index {
+            delta: cfg!(all(unix, target_endian = "little")).then(checkpoint::Delta::default),
+            ..Default::default()
+        };
+        let segments = list_segments(&self.directory)?;
+        for (index, segment) in segments.iter().copied().enumerate() {
+            let last = index + 1 == segments.len();
+            if !last && fresh.resume_segment(&self.directory, segment) {
+                continue;
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(last)
+                .open(segment_path(&self.directory, segment))?;
+            let mapping = unsafe { memmap2::Mmap::map(&file) }
+                .ok()
+                .map(std::sync::Arc::new);
+            let (file, length) = replay_segment(file, segment, last, &mut |location, payload| {
+                fresh
+                    .replay(location, payload, mapping.as_ref())
+                    .map_err(|err| {
+                        at_batch(err, segment, location.offset - FRAME_HEADER_SIZE as u64)
+                    })
+            })?;
+            if last {
+                self.active = file;
+                self.segment = segment;
+                self.length = length;
+            } else {
+                fresh.seal(&self.directory, segment);
+            }
+        }
+        *state = fresh;
+        Ok(())
+    }
+
     pub(crate) fn reader(&self) -> LogReader {
         LogReader {
             directory: self.directory.clone(),
@@ -252,6 +379,10 @@ impl LogReader {
         }
         data.truncate(read);
         Ok(data)
+    }
+
+    pub(crate) fn clear_handles(&mut self) {
+        self.segments.clear();
     }
 
     pub(crate) fn set_uncached_reads(&mut self, enabled: bool) -> io::Result<()> {

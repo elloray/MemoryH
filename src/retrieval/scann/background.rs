@@ -74,26 +74,53 @@ impl ScannBase {
         })
     }
 
+    #[cfg(test)]
     pub(in crate::retrieval) fn search_batch(
         &self,
         snapshot: &RetrievalIndex,
         queries: &[&[f32]],
         opts: RecallOptions,
     ) -> Result<Vec<Vec<RecallHit>>> {
+        Ok(self
+            .search_batch_with_recompute(
+                snapshot,
+                queries,
+                opts,
+                crate::retrieval::RecomputeOptions {
+                    max_recompute: 0,
+                    ..Default::default()
+                },
+                |_| Ok(std::collections::HashMap::new()),
+            )?
+            .0)
+    }
+
+    pub(in crate::retrieval) fn search_batch_with_recompute(
+        &self,
+        snapshot: &RetrievalIndex,
+        queries: &[&[f32]],
+        opts: RecallOptions,
+        recompute_opts: crate::retrieval::RecomputeOptions,
+        recompute: impl FnMut(&[&str]) -> Result<std::collections::HashMap<String, Arc<Vec<f32>>>>,
+    ) -> Result<(Vec<Vec<RecallHit>>, crate::retrieval::rows::RecomputeStats)> {
         snapshot.vectors.verify()?;
         let exact = snapshot.vector_ids.len() <= opts.exact_threshold as usize;
         if exact || self.main.is_none() || self.generation > snapshot.vector_generation {
-            return Ok(snapshot
-                .vectors
-                .scores_batch(queries, opts.vector_limit, exact, |g| {
-                    snapshot.vector_name(g)
-                }));
+            return snapshot.vectors.scores_batch_with_recompute(
+                queries,
+                opts.vector_limit,
+                exact,
+                recompute_opts,
+                |g| snapshot.vector_name(g),
+                recompute,
+            );
         }
         use rayon::prelude::*;
-        queries
+        let hits = queries
             .par_iter()
             .map(|query| self.partitioned(snapshot, query, opts))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((hits, crate::retrieval::rows::RecomputeStats::default()))
     }
 
     fn partitioned(

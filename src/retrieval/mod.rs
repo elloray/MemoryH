@@ -13,6 +13,9 @@ mod tree;
 
 use fusion::{fuse, merge_variants, ranked, top_scores};
 #[cfg(feature = "engine")]
+pub use rows::RecomputeOptions;
+pub(crate) use rows::WalVectorSource;
+#[cfg(feature = "engine")]
 use scann::{ScannBase, ScannLibrary};
 use std::collections::{HashMap, HashSet};
 pub use text::query_variants;
@@ -128,6 +131,8 @@ pub(crate) struct RecallPool {
     pub ids: Vec<String>,
     pub lanes: Vec<VariantRecall>,
     pub vector_time: std::time::Duration,
+    pub recomputed_vectors: usize,
+    pub recompute_time: std::time::Duration,
 }
 
 #[derive(Clone)]
@@ -160,20 +165,29 @@ struct Document {
 impl RetrievalIndex {
     #[cfg(test)]
     pub(crate) fn insert(&mut self, id: &str, key: &str, body: &str, embedding: Option<Vec<f32>>) {
-        self.insert_prepared(id, key, body, embedding, None, PreparedText::new(key, body))
+        self.insert_prepared_compact(
+            id,
+            key,
+            body,
+            embedding,
+            None,
+            None,
+            PreparedText::new(key, body),
+        )
     }
 
     pub(crate) fn verify_vector_tail(&self) -> Result<()> {
         self.vectors.verify_tail()
     }
 
-    pub(crate) fn insert_prepared(
+    pub(crate) fn insert_prepared_compact(
         &mut self,
         id: &str,
         key: &str,
         body: &str,
         embedding: Option<Vec<f32>>,
-        original: Option<(Arc<memmap2::Mmap>, usize)>,
+        compact_dim: Option<usize>,
+        original: Option<WalVectorSource>,
         prepared: PreparedText,
     ) {
         let PreparedText {
@@ -225,12 +239,17 @@ impl RetrievalIndex {
             term_ids.push(term_id);
         }
         self.total_terms += len;
-        let vector = embedding.map(|values| {
-            self.dimension = Some(values.len());
+        let dim = embedding.as_ref().map(Vec::len).or(compact_dim);
+        let vector = dim.map(|dim| {
+            self.dimension = Some(dim);
             self.vector_generation += 1;
             self.vector_ids.insert(self.vector_generation, number);
-            self.vectors
-                .insert(self.vector_generation, &values, original);
+            self.vectors.insert_with_source(
+                self.vector_generation,
+                dim,
+                embedding.as_deref(),
+                original,
+            );
             self.vector_generation
         });
         let context = (number, anchors.clone());
@@ -450,6 +469,29 @@ impl RetrievalIndex {
         lib: &ScannLibrary,
         base: &ScannBase,
     ) -> Result<RecallPool> {
+        self.candidates_with_recompute(
+            queries,
+            lib,
+            base,
+            RecomputeOptions {
+                max_recompute: 0,
+                ..Default::default()
+            },
+            |_| Ok(HashMap::new()),
+        )
+    }
+
+    /// Dual-channel recall with optional selective on-demand exact embedding
+    /// recomputation for compact-SQ8 boundary and top-anchor candidates.
+    #[cfg(feature = "engine")]
+    pub(crate) fn candidates_with_recompute(
+        &self,
+        queries: &[Query<'_>],
+        lib: &ScannLibrary,
+        base: &ScannBase,
+        recompute_opts: RecomputeOptions,
+        mut recompute: impl FnMut(&[&str]) -> Result<HashMap<String, Arc<Vec<f32>>>> + Send,
+    ) -> Result<RecallPool> {
         use std::collections::BTreeSet;
         use std::time::Instant;
         let vectors = queries
@@ -484,11 +526,17 @@ impl RetrievalIndex {
             },
             || {
                 let now = Instant::now();
-                let hits = base.search_batch(self, &vectors, lib.options)?;
-                Ok::<_, Error>((hits, now.elapsed()))
+                let (hits, stats) = base.search_batch_with_recompute(
+                    self,
+                    &vectors,
+                    lib.options,
+                    recompute_opts,
+                    &mut recompute,
+                )?;
+                Ok::<_, Error>((hits, stats, now.elapsed()))
             },
         );
-        let (semantic, vector_time) = semantic?;
+        let (semantic, stats, vector_time) = semantic?;
         let mut ids = BTreeSet::new();
         let mut lanes = Vec::with_capacity(queries.len());
         for (vector, keyword) in semantic.into_iter().zip(keywords?) {
@@ -505,6 +553,8 @@ impl RetrievalIndex {
             ids: ids.into_iter().collect(),
             lanes,
             vector_time,
+            recomputed_vectors: stats.recomputed,
+            recompute_time: stats.elapsed,
         })
     }
 

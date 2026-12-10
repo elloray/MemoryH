@@ -1,13 +1,20 @@
 //! Only SQ8 codes stay resident. Upper bounds include the quantization residual
-//! of both operands, so any row that could tie the exact top K is rescored.
-use super::{Neighbor, WalBlock};
-use std::collections::BinaryHeap;
+//! of both operands, so any row that could tie the exact top K is rescored
+//! (from WAL FP32 when present, or via selective on-demand recomputation when
+//! vectors are persisted in compact SQ8 form).
+use super::{Neighbor, RecomputeOptions, WalBlock, WalRow};
+use crate::storage::format;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
 
-struct Scale {
-    step: f64,
-    norm: f64,
-    residual: f64,
+#[derive(Clone, Copy)]
+pub(super) struct Scale {
+    pub(super) step: f64,
+    pub(super) norm: f64,
+    pub(super) residual: f64,
 }
+
 fn encode(row: &[f32], codes: &mut Vec<i8>) -> Scale {
     let max = row.iter().fold(0.0f32, |m, x| m.max(x.abs()));
     let step = if max > 0. { f64::from(max) / 127. } else { 1. };
@@ -25,10 +32,12 @@ fn encode(row: &[f32], codes: &mut Vec<i8>) -> Scale {
         residual: residual.sqrt(),
     }
 }
+
 pub(super) struct Query {
-    codes: Vec<i8>,
-    scale: Scale,
+    pub(super) codes: Vec<i8>,
+    pub(super) scale: Scale,
 }
+
 impl Query {
     pub(super) fn new(row: &[f32]) -> Self {
         let mut codes = Vec::with_capacity(row.len());
@@ -36,8 +45,9 @@ impl Query {
         Self { codes, scale }
     }
 }
+
 // A 16K-dimensional row fits a signed 32-bit accumulator even at |code|=127.
-fn code_dot(a: &[i8], b: &[i8]) -> i32 {
+pub(super) fn code_dot(a: &[i8], b: &[i8]) -> i32 {
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("dotprod") {
         return unsafe { neon_dot(a, b) };
@@ -46,6 +56,29 @@ fn code_dot(a: &[i8], b: &[i8]) -> i32 {
         .zip(b)
         .map(|(&x, &y)| i32::from(x) * i32::from(y))
         .sum()
+}
+
+/// Asymmetric FP32-query × SQ8-doc dot product (zero query quantization error).
+#[inline]
+pub(super) fn asymmetric_dot(query: &[f32], codes: &[i8], step: f64) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut qc = query.chunks_exact(4);
+    let mut cc = codes.chunks_exact(4);
+    for (q, c) in qc.by_ref().zip(cc.by_ref()) {
+        s0 += q[0] * f32::from(c[0]);
+        s1 += q[1] * f32::from(c[1]);
+        s2 += q[2] * f32::from(c[2]);
+        s3 += q[3] * f32::from(c[3]);
+    }
+    let mut tail = 0.0f32;
+    for (&q, &c) in qc.remainder().iter().zip(cc.remainder()) {
+        tail += q * f32::from(c);
+    }
+    let sum = f64::from((s0 + s1) + (s2 + s3) + tail);
+    (sum * step) as f32
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -70,18 +103,89 @@ unsafe fn neon_dot(a: &[i8], b: &[i8]) -> i32 {
             .sum::<i32>()
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Floor(pub(super) f64);
+
+impl Ord for Floor {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Smallest lower bound sits at the top of the max-heap.
+        other.0.total_cmp(&self.0)
+    }
+}
+impl PartialOrd for Floor {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Floor {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Floor {}
+
+#[derive(Clone, Copy)]
+pub(super) struct Candidate<'a> {
+    pub(super) id: &'a str,
+    pub(super) score: f32,
+    pub(super) band: f64,
+    pub(super) exact: bool,
+}
+
+impl Candidate<'_> {
+    pub(super) fn cmp_rank(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.id.cmp(other.id))
+    }
+}
+
+pub(super) fn push_floor(heap: &mut BinaryHeap<Floor>, k: usize, lower: f64) {
+    if heap.len() < k {
+        heap.push(Floor(lower));
+    } else if lower > heap.peek().unwrap().0 {
+        *heap.peek_mut().unwrap() = Floor(lower);
+    }
+}
+
+pub(super) fn safe_cutoff(heap: &BinaryHeap<Floor>, k: usize) -> f64 {
+    if heap.len() == k {
+        heap.peek().unwrap().0
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
 pub(super) struct Codes {
     rows: Vec<i8>,
     scales: Vec<Scale>,
 }
+
 impl Codes {
     pub(super) fn new(w: &WalBlock) -> Self {
         let mut rows = Vec::with_capacity(w.dim * w.rows.len());
-        let scales = (0..w.rows.len())
-            .map(|i| encode(&w.row(i), &mut rows))
-            .collect();
+        let mut scales = Vec::with_capacity(w.rows.len());
+        for i in 0..w.rows.len() {
+            match &w.rows[i] {
+                Some(WalRow::Sq8 { map, offset }) => {
+                    let ([step, norm, residual], codes) =
+                        format::decode_sq8(&map[*offset..*offset + format::SQ8_HEADER_BYTES + w.dim]);
+                    rows.extend_from_slice(codes);
+                    scales.push(Scale {
+                        step: f64::from(step),
+                        norm: f64::from(norm),
+                        residual: f64::from(residual),
+                    });
+                }
+                Some(WalRow::Fp32 { .. }) | None => {
+                    scales.push(encode(&w.row(i), &mut rows));
+                }
+            }
+        }
         Self { rows, scales }
     }
+
     pub(super) fn search<'a>(
         &self,
         w: &WalBlock,
@@ -114,11 +218,186 @@ impl Codes {
             }
         }
     }
+
+    /// Level-1 scan over a block that may contain compact SQ8 rows (without FP32 on disk).
+    /// Uses fast NEON `sdot` pruning followed by zero-query-error asymmetric FP32×SQ8 scoring.
+    pub(super) fn search_compact<'a>(
+        &self,
+        w: &WalBlock,
+        id_at: impl Fn(usize) -> Option<&'a str>,
+        approx: &[Query],
+        exact: &[&[f32]],
+        k: usize,
+        opts: RecomputeOptions,
+        floors: &mut [BinaryHeap<Floor>],
+        candidates: &mut [Vec<Candidate<'a>>],
+    ) {
+        let inv_sqrt_dim = 1.0 / (w.dim as f64).sqrt();
+        let eps_factor = 2.0 * (w.dim as f64) * f64::from(f32::EPSILON);
+        let prune_limit = k.saturating_mul(8).max(256);
+        for (((q, original), floor), pool) in approx
+            .iter()
+            .zip(exact)
+            .zip(floors.iter_mut())
+            .zip(candidates.iter_mut())
+        {
+            let mut cutoff = safe_cutoff(floor, k);
+            for (i, (row, s)) in self.rows.chunks_exact(w.dim).zip(&self.scales).enumerate() {
+                let dot = code_dot(row, &q.codes);
+                let est_sym = f64::from(dot) * s.step * q.scale.step;
+                let err_sym = s.residual * q.scale.norm
+                    + (s.norm + s.residual) * q.scale.residual
+                    + eps_factor * s.norm * q.scale.norm;
+                if est_sym + err_sym < cutoff {
+                    continue;
+                }
+                let Some(id) = id_at(i) else {
+                    continue;
+                };
+                let (score, band, is_exact) = match &w.rows[i] {
+                    Some(WalRow::Fp32 { .. }) => {
+                        (crate::retrieval::dot(original, &w.row(i)), 0.0, true)
+                    }
+                    Some(WalRow::Sq8 { .. }) => {
+                        let score = asymmetric_dot(original, row, s.step);
+                        let worst = s.residual * q.scale.norm + eps_factor * s.norm * q.scale.norm;
+                        let band = if opts.sigma_multiplier.is_finite() {
+                            let sigma = s.residual * q.scale.norm * inv_sqrt_dim;
+                            (opts.sigma_multiplier * sigma + eps_factor * s.norm * q.scale.norm)
+                                .min(worst)
+                        } else {
+                            worst
+                        };
+                        (score, band, false)
+                    }
+                    None => continue,
+                };
+                if f64::from(score) + band < cutoff {
+                    continue;
+                }
+                pool.push(Candidate {
+                    id,
+                    score,
+                    band,
+                    exact: is_exact,
+                });
+                push_floor(floor, k, f64::from(score) - band);
+                cutoff = safe_cutoff(floor, k);
+                if pool.len() > prune_limit && floor.len() == k {
+                    pool.retain(|c| f64::from(c.score) + c.band >= cutoff);
+                }
+            }
+        }
+    }
+}
+
+/// Identify deduplicated compact-SQ8 document IDs across all query variants whose
+/// top-anchor ordering or top-K membership is uncertain within `band`, prioritized
+/// by top-anchor near-ties first and cutoff closeness second.
+pub(super) fn select_uncertain_ids<'a>(
+    candidates: &[Vec<Candidate<'a>>],
+    k: usize,
+    opts: RecomputeOptions,
+) -> Vec<&'a str> {
+    if opts.max_recompute == 0 || k == 0 {
+        return Vec::new();
+    }
+    // Priority: (tier, gap_abs). Smaller is higher priority.
+    // tier 0 = top-anchor adjacent near-tie, tier 1 = rank-k cutoff straddler.
+    let mut priority: HashMap<&'a str, (u8, f64)> = HashMap::new();
+    let mut record = |id: &'a str, tier: u8, gap: f64| {
+        priority
+            .entry(id)
+            .and_modify(|cur| {
+                if (tier, gap).partial_cmp(cur) == Some(Ordering::Less) {
+                    *cur = (tier, gap);
+                }
+            })
+            .or_insert((tier, gap));
+    };
+    for pool in candidates {
+        if pool.is_empty() {
+            continue;
+        }
+        let anchor_pairs = opts
+            .anchor_rank_limit
+            .min(k)
+            .min(pool.len().saturating_sub(1));
+        for idx in 0..anchor_pairs {
+            let a = &pool[idx];
+            let b = &pool[idx + 1];
+            if f64::from(a.score) - a.band <= f64::from(b.score) + b.band {
+                let gap = (f64::from(a.score) - f64::from(b.score)).max(0.0);
+                if !a.exact {
+                    record(a.id, 0, gap);
+                }
+                if !b.exact {
+                    record(b.id, 0, gap);
+                }
+            }
+        }
+        if pool.len() > k {
+            let tau = f64::from(pool[k - 1].score);
+            let max_outside_upper = pool[k..]
+                .iter()
+                .map(|c| f64::from(c.score) + c.band)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let min_inside_lower = pool[..k]
+                .iter()
+                .map(|c| f64::from(c.score) - c.band)
+                .fold(f64::INFINITY, f64::min);
+            for c in &pool[..k] {
+                if !c.exact && f64::from(c.score) - c.band <= max_outside_upper {
+                    record(c.id, 1, (f64::from(c.score) - tau).abs());
+                }
+            }
+            for c in &pool[k..] {
+                if !c.exact && f64::from(c.score) + c.band >= min_inside_lower {
+                    record(c.id, 1, (f64::from(c.score) - tau).abs());
+                }
+            }
+        }
+    }
+    let mut ranked: Vec<_> = priority.into_iter().collect();
+    ranked.sort_unstable_by(|(id_a, (ta, ga)), (id_b, (tb, gb))| {
+        ta.cmp(tb)
+            .then_with(|| ga.total_cmp(gb))
+            .then_with(|| id_a.cmp(id_b))
+    });
+    ranked
+        .into_iter()
+        .take(opts.max_recompute)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+pub(super) fn apply_recomputed(
+    candidates: &mut [Vec<Candidate<'_>>],
+    queries: &[&[f32]],
+    exact_vectors: &HashMap<String, Arc<Vec<f32>>>,
+) {
+    if exact_vectors.is_empty() {
+        return;
+    }
+    for (pool, query) in candidates.iter_mut().zip(queries) {
+        let mut changed = false;
+        for c in pool.iter_mut() {
+            if let Some(vec) = exact_vectors.get(c.id) {
+                c.score = crate::retrieval::dot(query, vec);
+                c.band = 0.0;
+                c.exact = true;
+                changed = true;
+            }
+        }
+        if changed {
+            pool.sort_unstable_by(Candidate::cmp_rank);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{Memory, Mutation, Options, Store};
+    use crate::{Memory, Mutation, Options, Store, VectorStorage};
     #[test]
     #[ignore = "uses an existing benchmark_checkpoint_open fixture in a fresh process"]
     fn benchmark_wal_vector_search() {
@@ -189,6 +468,7 @@ mod tests {
         eprintln!("mode={mode} dim={dim} hot_vector_bytes={bytes} prepare={build:?}");
         std::hint::black_box(vectors);
     }
+
     #[test]
     fn wal_codes_refine_to_the_same_ids_and_scores_before_and_after_sealing() {
         let dir = tempfile::tempdir().unwrap();
@@ -265,5 +545,315 @@ mod tests {
         check(&store);
         drop(store);
         check(&Store::open(dir.path(), opt).unwrap());
+    }
+
+    #[test]
+    fn compact_sq8_with_exact_recompute_matches_fp32_and_shrinks_disk() {
+        let fp32_dir = tempfile::tempdir().unwrap();
+        let compact_dir = tempfile::tempdir().unwrap();
+        let dim = 1024;
+        let mut state = 20261210u32;
+        let mut raw_vectors: Vec<Vec<f32>> = (0..320)
+            .map(|_| {
+                (0..dim)
+                    .map(|_| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (state as i32) as f32 / i32::MAX as f32
+                    })
+                    .collect()
+            })
+            .collect();
+        // Inject near-ties to exercise selective recomputation.
+        let base = raw_vectors[7].clone();
+        for (idx, eps) in [(42, 0.0004f32), (99, 0.0008), (150, -0.0003)] {
+            raw_vectors[idx] = base
+                .iter()
+                .enumerate()
+                .map(|(j, &v)| if j == 0 { v + eps } else { v })
+                .collect();
+        }
+        let ids: Vec<_> = (0..raw_vectors.len()).map(|i| format!("d{i:04}")).collect();
+        let normalized: std::collections::HashMap<String, std::sync::Arc<Vec<f32>>> = ids
+            .iter()
+            .zip(&raw_vectors)
+            .map(|(id, v)| {
+                (
+                    id.clone(),
+                    std::sync::Arc::new(crate::retrieval::normalize(v.iter().copied()).unwrap()),
+                )
+            })
+            .collect();
+
+        let fp32_opt = Options {
+            segment_bytes: 200_000,
+            vector_storage: VectorStorage::Fp32,
+            ..Default::default()
+        };
+        let compact_opt = Options {
+            segment_bytes: 200_000,
+            vector_storage: VectorStorage::CompactSq8,
+            ..Default::default()
+        };
+        let mut fp32_store = Store::open(fp32_dir.path(), fp32_opt.clone()).unwrap();
+        let mut compact_store = Store::open(compact_dir.path(), compact_opt.clone()).unwrap();
+        for first in (0..ids.len()).step_by(64) {
+            let last = (first + 64).min(ids.len());
+            let ops: Vec<_> = ids[first..last]
+                .iter()
+                .map(|id| {
+                    Mutation::Put(Memory {
+                        id: id.clone(),
+                        key: id.clone(),
+                        body: format!("memory body text for {id}"),
+                        source: "2026-06-01".into(),
+                    })
+                })
+                .collect();
+            let refs: Vec<_> = raw_vectors[first..last]
+                .iter()
+                .map(|v| Some(v.as_slice()))
+                .collect();
+            fp32_store.apply_with_embeddings(&ops, &refs).unwrap();
+            compact_store.apply_with_embeddings(&ops, &refs).unwrap();
+        }
+
+        let dir_bytes = |dir: &std::path::Path| -> u64 {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext == "mhl" || ext == "mhi")
+                })
+                .map(|e| e.metadata().unwrap().len())
+                .sum()
+        };
+        let fp32_bytes = dir_bytes(fp32_dir.path());
+        let compact_bytes = dir_bytes(compact_dir.path());
+        assert!(
+            compact_bytes * 3 < fp32_bytes,
+            "expected >66% storage reduction, got compact={compact_bytes} vs fp32={fp32_bytes}"
+        );
+
+        // Verify both before and after reopen (exercising MHIDX004 checkpoint load).
+        drop(compact_store);
+        let compact_store = Store::open(compact_dir.path(), compact_opt).unwrap();
+
+        let queries: Vec<_> = [7usize, 12, 55, 200]
+            .into_iter()
+            .map(|i| normalized[&ids[i]].as_slice())
+            .collect();
+        let fp32_hits = fp32_store.index.retrieval.vectors.scores_batch(
+            &queries,
+            16,
+            true,
+            |g| fp32_store.index.retrieval.vector_name(g),
+        );
+        let exact_opts = super::super::RecomputeOptions {
+            max_recompute: usize::MAX,
+            sigma_multiplier: f64::INFINITY,
+            anchor_rank_limit: 16,
+            cache_capacity: 512,
+        };
+        let (compact_hits, stats) = compact_store
+            .index
+            .retrieval
+            .vectors
+            .scores_batch_with_recompute(
+                &queries,
+                16,
+                true,
+                exact_opts,
+                |g| compact_store.index.retrieval.vector_name(g),
+                |need| {
+                    Ok(need
+                        .iter()
+                        .map(|id| ((*id).to_owned(), normalized[*id].clone()))
+                        .collect())
+                },
+            )
+            .unwrap();
+        assert!(stats.recomputed > 0);
+        for (expected, actual) in fp32_hits.iter().zip(&compact_hits) {
+            let exp_ids: Vec<_> = expected.iter().map(|h| h.id.as_str()).collect();
+            let act_ids: Vec<_> = actual.iter().map(|h| h.id.as_str()).collect();
+            assert_eq!(act_ids, exp_ids);
+        }
+
+        // Also verify in-place cold segment compaction of the FP32 store shrinks it to match.
+        let compacted = fp32_store.compact_vectors().unwrap();
+        assert_eq!(compacted.compacted_vectors, ids.len());
+        assert!(compacted.bytes_after * 3 < compacted.bytes_before);
+        drop(fp32_store);
+        let reopened = Store::open(fp32_dir.path(), fp32_opt).unwrap();
+        let (post_compact_hits, _) = reopened
+            .index
+            .retrieval
+            .vectors
+            .scores_batch_with_recompute(
+                &queries,
+                16,
+                true,
+                exact_opts,
+                |g| reopened.index.retrieval.vector_name(g),
+                |need| {
+                    Ok(need
+                        .iter()
+                        .map(|id| ((*id).to_owned(), normalized[*id].clone()))
+                        .collect())
+                },
+            )
+            .unwrap();
+        for (expected, actual) in fp32_hits.iter().zip(&post_compact_hits) {
+            let exp_ids: Vec<_> = expected.iter().map(|h| h.id.as_str()).collect();
+            let act_ids: Vec<_> = actual.iter().map(|h| h.id.as_str()).collect();
+            assert_eq!(act_ids, exp_ids);
+        }
+    }
+
+    #[test]
+    fn compact_sealed_vectors_keeps_recent_hot_fp32_and_preserves_mvcc_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 256;
+        let opt = Options {
+            segment_bytes: 40_000,
+            vector_storage: VectorStorage::Fp32,
+            ..Default::default()
+        };
+        let mut store = Store::open(dir.path(), opt.clone()).unwrap();
+        let mut state = 777u32;
+        let mut next_vec = || -> Vec<f32> {
+            (0..dim)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (state as i32) as f32 / i32::MAX as f32
+                })
+                .collect()
+        };
+        let mut all_vecs = std::collections::HashMap::new();
+        for i in 0..180 {
+            let id = format!("m{i:03}");
+            let v = next_vec();
+            all_vecs.insert(
+                id.clone(),
+                std::sync::Arc::new(crate::retrieval::normalize(v.iter().copied()).unwrap()),
+            );
+            store
+                .apply_with_embeddings(
+                    &[Mutation::Put(Memory {
+                        id: id.clone(),
+                        key: id,
+                        body: format!("body {i}"),
+                        source: "2026-06-01".into(),
+                    })],
+                    &[Some(v.as_slice())],
+                )
+                .unwrap();
+        }
+        // Perform an MVCC Replace and Retract before compacting cold segments.
+        let replacement_v = next_vec();
+        all_vecs.insert(
+            "m005-v2".into(),
+            std::sync::Arc::new(crate::retrieval::normalize(replacement_v.iter().copied()).unwrap()),
+        );
+        store
+            .apply_with_embeddings(
+                &[
+                    Mutation::Replace {
+                        expected_id: "m005".into(),
+                        memory: Memory {
+                            id: "m005-v2".into(),
+                            key: "m005".into(),
+                            body: "updated body 5".into(),
+                            source: "2026-06-02".into(),
+                        },
+                    },
+                    Mutation::Retract {
+                        key: "m006".into(),
+                        expected_id: "m006".into(),
+                    },
+                ],
+                &[Some(replacement_v.as_slice()), None],
+            )
+            .unwrap();
+
+        let query = all_vecs["m005-v2"].clone();
+        let baseline = store.index.retrieval.vectors.scores_batch(
+            &[query.as_slice()],
+            12,
+            true,
+            |g| store.index.retrieval.vector_name(g),
+        );
+
+        // Keep the newest sealed segment in FP32 and compact all older sealed segments.
+        let stats = store.compact_sealed_vectors(1).unwrap();
+        assert!(stats.compacted_segments >= 2);
+        assert!(stats.compacted_vectors > 0);
+        assert!(stats.bytes_after * 2 < stats.bytes_before);
+
+        // Compacting again with the same retention is a no-op.
+        let second = store.compact_sealed_vectors(1).unwrap();
+        assert_eq!(second.compacted_segments, 0);
+
+        // MVCC audit & live visibility remain intact before and after reopen.
+        let verify = |s: &mut Store| {
+            assert_eq!(s.get("m005").unwrap().unwrap().memory.id, "m005-v2");
+            assert_eq!(s.get_by_id("m005").unwrap().unwrap().memory.body, "body 5");
+            assert!(s.get("m006").unwrap().is_none());
+            assert_eq!(s.history("m005").unwrap().len(), 2);
+            let exact_opts = super::super::RecomputeOptions {
+                max_recompute: usize::MAX,
+                sigma_multiplier: f64::INFINITY,
+                anchor_rank_limit: 12,
+                cache_capacity: 64,
+            };
+            let (hits, _) = s
+                .index
+                .retrieval
+                .vectors
+                .scores_batch_with_recompute(
+                    &[query.as_slice()],
+                    12,
+                    true,
+                    exact_opts,
+                    |g| s.index.retrieval.vector_name(g),
+                    |need| {
+                        Ok(need
+                            .iter()
+                            .map(|id| ((*id).to_owned(), all_vecs[*id].clone()))
+                            .collect())
+                    },
+                )
+                .unwrap();
+            let got: Vec<_> = hits[0].iter().map(|h| h.id.as_str()).collect();
+            let exp: Vec<_> = baseline[0].iter().map(|h| h.id.as_str()).collect();
+            assert_eq!(got, exp);
+        };
+        verify(&mut store);
+        drop(store);
+        let mut reopened = Store::open(dir.path(), opt).unwrap();
+        verify(&mut reopened);
+
+        // Corrupting a compact SQ8 WAL byte must trigger checksum verification failure.
+        let path = dir.path().join("0000000000000001.mhl");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let len = file.metadata().unwrap().len();
+        file.seek(SeekFrom::Start(len - 8)).unwrap();
+        let mut byte = [0u8; 1];
+        file.read_exact(&mut byte).unwrap();
+        file.seek(SeekFrom::Start(len - 8)).unwrap();
+        file.write_all(&[byte[0] ^ 0x55]).unwrap();
+        drop(file);
+        assert!(matches!(
+            reopened.index.retrieval.vectors.verify(),
+            Err(crate::Error::Corrupt(_))
+        ));
     }
 }

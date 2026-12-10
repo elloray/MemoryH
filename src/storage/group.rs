@@ -3,9 +3,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
-use super::format::encode_batch;
-use super::{RecordLocation, RecordReader, Store};
-use crate::{Error, Mutation, Query, Record, Result, SearchMethod, SearchOptions};
+use super::format::encode_batch_with_storage;
+use super::{CompactionStats, RecordLocation, RecordReader, Store};
+use crate::{Error, Mutation, Query, Record, Result, SearchMethod, SearchOptions, VectorStorage};
 
 const MAX_REQUESTS: usize = 64;
 const TARGET_GROUP_BYTES: usize = 1024 * 1024;
@@ -22,6 +22,7 @@ struct Shared {
     queue: Mutex<Queue>,
     committed: RwLock<Option<Committed>>,
     reader: Arc<Mutex<RecordReader>>,
+    vector_storage: VectorStorage,
 }
 
 struct Committed {
@@ -71,14 +72,40 @@ enum Reply {
 
 impl SharedStore {
     pub(crate) fn new(store: Store) -> Self {
+        let vector_storage = store.vector_storage;
         Self {
             inner: Arc::new(Shared {
                 committed: RwLock::new(Committed::from_store(&store)),
                 reader: store.reader.clone(),
                 store: Mutex::new(store),
                 queue: Mutex::default(),
+                vector_storage,
             }),
         }
+    }
+
+    pub fn vector_storage(&self) -> VectorStorage {
+        self.inner.vector_storage
+    }
+
+    pub fn compact_sealed_vectors(&self, keep_recent_fp32: usize) -> Result<CompactionStats> {
+        let mut store = self.inner.store.lock().unwrap();
+        self.publish_pending(&mut store)?;
+        let stats = store.compact_sealed_vectors(keep_recent_fp32)?;
+        if stats.compacted_segments > 0 {
+            *self.inner.committed.write().unwrap() = Committed::from_store(&store);
+        }
+        Ok(stats)
+    }
+
+    pub fn compact_vectors(&self) -> Result<CompactionStats> {
+        let mut store = self.inner.store.lock().unwrap();
+        self.publish_pending(&mut store)?;
+        let stats = store.compact_vectors()?;
+        if stats.compacted_segments > 0 {
+            *self.inner.committed.write().unwrap() = Committed::from_store(&store);
+        }
+        Ok(stats)
     }
 
     pub fn apply(&self, mutations: &[Mutation]) -> Result<u64> {
@@ -104,7 +131,7 @@ impl SharedStore {
         prepared: Vec<Option<crate::retrieval::PreparedText>>,
     ) -> Result<u64> {
         // The commit leader assigns the revision in FIFO order.
-        let payload = encode_batch(mutations, embeddings)?;
+        let payload = encode_batch_with_storage(mutations, embeddings, self.inner.vector_storage)?;
         if mutations.is_empty() {
             return self.read(|store| Ok(store.revision()));
         }
@@ -368,6 +395,7 @@ fn commit_group(store: &mut Store, group: Vec<Request>, publish: impl FnOnce(&St
 
 #[cfg(test)]
 mod tests {
+    use super::super::format::encode_batch;
     use super::*;
     use crate::{Memory, Options};
     use tempfile::tempdir;
@@ -509,6 +537,7 @@ mod tests {
             Options {
                 cache_bytes: 1024,
                 segment_bytes: 20,
+                ..Options::default()
             },
         )
         .unwrap()
