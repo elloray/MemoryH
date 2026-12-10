@@ -247,7 +247,13 @@ pub(super) struct HopSearch<'a> {
     pub intent: QueryIntent,
 }
 impl HopSearch<'_> {
-    pub fn run(&self, asked: &str, follow: FollowUp, original: &[Record]) -> Result<Increment> {
+    pub fn run(
+        &self,
+        asked: &str,
+        follow: FollowUp,
+        original: &[Record],
+        memo: &mut scorer::ScoreMemo,
+    ) -> Result<Increment> {
         let mut out = Increment {
             queries: follow
                 .queries
@@ -309,7 +315,7 @@ impl HopSearch<'_> {
                 continue;
             }
             for member in group {
-                if seen.insert(member) {
+                if seen.insert(member.as_str()) {
                     selected.push(member.clone());
                 }
             }
@@ -317,7 +323,7 @@ impl HopSearch<'_> {
         let mut raw_ids = Vec::new();
         for (rank, i) in fusion_order(&ids, &lanes).into_iter().enumerate() {
             let id = &ids[i];
-            if seen.insert(id) {
+            if seen.insert(id.as_str()) {
                 raw_ids.push(id.clone());
             }
             if rank < 8 {
@@ -325,7 +331,7 @@ impl HopSearch<'_> {
                     if let Some(neighbor) = self.read.heads.get(&key)
                         && seen.insert(neighbor)
                     {
-                        raw_ids.push(neighbor.clone());
+                        raw_ids.push(neighbor.to_owned());
                     }
                 }
             }
@@ -351,22 +357,30 @@ impl HopSearch<'_> {
         out.vector = vector_time;
         out.lanes = lanes;
         out.recall = start.elapsed();
-        let decorate = |r: &Record| {
+        let mut keys = Vec::with_capacity(out.records.len());
+        let mut docs = Vec::with_capacity(out.records.len());
+        for r in &out.records {
             if out.groups.contains_key(&r.memory.id) {
-                return evidence::summary_document(r);
+                keys.push(None);
+                docs.push(evidence::summary_document(r));
+                continue;
             }
-            let text = self.read.context.document(r);
-            if evidence::acknowledgement(&r.memory.body) {
-                return text;
-            }
-            let names = self.read.raw.context.sessions.context(&r.memory.key);
-            if names.is_empty() {
-                text
+            let mut text = self.read.context.document(r);
+            let names = if evidence::acknowledgement(&r.memory.body) {
+                Vec::new()
             } else {
-                format!("[Session context: {}]\n{text}", names.join(", "))
+                self.read
+                    .raw
+                    .context
+                    .sessions
+                    .context(&r.memory.index_key())
+            };
+            if !names.is_empty() {
+                text = format!("[Session context: {}]\n{text}", names.join(", "));
             }
-        };
-        let docs: Vec<_> = out.records.iter().map(decorate).collect();
+            keys.push(yuanbao::DocKey::for_hop(self.read.context, r, names));
+            docs.push(text);
+        }
         let mut new = Vec::new();
         let mut destinations = Vec::new();
         for (i, record) in out.records.iter().enumerate() {
@@ -391,9 +405,10 @@ impl HopSearch<'_> {
         let mut scores = self.store.models.reranker.score_timed(
             &pairs,
             |i| docs[i].as_str(),
-            None,
+            Some((&self.store.token_cache, &keys)),
             &follow.keywords,
             &mut out.scoring,
+            memo,
         )?;
         let aspect_scores = scores.split_off(new.len());
         out.direct = scores;

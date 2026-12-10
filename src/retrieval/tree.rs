@@ -18,9 +18,12 @@ pub(super) struct Leaf {
 }
 
 impl Tree {
-    pub(super) fn build(index: &RetrievalIndex, layout: &TreeLayout) -> Self {
-        let documents = &index.documents;
-        let vectors: BTreeMap<_, _> = index.vector_entries().collect();
+    pub(super) fn build(
+        index: &RetrievalIndex,
+        layout: &TreeLayout,
+        filter: &super::MemoryFilter,
+    ) -> Self {
+        let vectors: BTreeMap<_, _> = index.vector_entries(filter).collect();
         let groups: Vec<_> = match layout {
             TreeLayout::Semantic => {
                 let ids = vectors.keys().copied().collect();
@@ -46,8 +49,13 @@ impl Tree {
                                 .keys()
                                 .copied()
                                 .filter(|id| {
-                                    documents[*id].key.split('.').next()
-                                        == Some(leaf.key_prefix.as_str())
+                                    let doc = index.document(id).expect("live vector");
+                                    let prefix = index
+                                        .logical_prefixes
+                                        .get(&doc.number)
+                                        .map(AsRef::as_ref)
+                                        .or_else(|| doc.key.split('.').next());
+                                    prefix == Some(leaf.key_prefix.as_str())
                                 })
                                 .collect();
                             (leaf.label.clone(), ids)

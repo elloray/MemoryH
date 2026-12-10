@@ -20,12 +20,16 @@ pub(crate) struct ScannBase {
 impl ScannBase {
     pub(crate) fn build(lib: &Arc<ScannLibrary>, snapshot: &RetrievalIndex) -> Result<Self> {
         let main = match snapshot.dimension {
-            Some(dim) if snapshot.vector_ids.len() > lib.options.exact_threshold as usize => {
+            Some(dim)
+                if snapshot.vector_ids.len() > lib.options.exact_threshold as usize
+                    && lib.native().is_some() =>
+            {
                 snapshot.vectors.verify()?;
                 let (ids, rows) = snapshot.vectors.pack(snapshot.vector_ids.len(), dim, |g| {
                     snapshot.vector_ids.get(&g)
-                });
-                ScannVectors::build_packed(lib, ids, rows, dim)?.map(Arc::new)
+                })?;
+                ScannVectors::build_packed(lib, ids, bytemuck::cast_slice(&rows), dim)?
+                    .map(Arc::new)
             }
             _ => None,
         };
@@ -74,6 +78,15 @@ impl ScannBase {
         })
     }
 
+    pub(in crate::retrieval) fn partitioned_for(
+        &self,
+        snapshot: &RetrievalIndex,
+        opts: RecallOptions,
+    ) -> bool {
+        self.main.is_some()
+            && self.generation <= snapshot.vector_generation
+            && snapshot.vector_ids.len() > opts.exact_threshold as usize
+    }
     pub(in crate::retrieval) fn search_batch(
         &self,
         snapshot: &RetrievalIndex,
@@ -81,11 +94,10 @@ impl ScannBase {
         opts: RecallOptions,
     ) -> Result<Vec<Vec<RecallHit>>> {
         snapshot.vectors.verify()?;
-        let exact = snapshot.vector_ids.len() <= opts.exact_threshold as usize;
-        if exact || self.main.is_none() || self.generation > snapshot.vector_generation {
+        if !self.partitioned_for(snapshot, opts) {
             return Ok(snapshot
                 .vectors
-                .scores_batch(queries, opts.vector_limit, exact, |g| {
+                .scores_batch(queries, opts.vector_limit, true, |g| {
                     snapshot.vector_name(g)
                 }));
         }
@@ -147,6 +159,70 @@ impl ScannBase {
     }
 }
 
+// A cache is valid only for this exact WAL prefix and native recall configuration.
+// The native manifest and this stamp are published in that order. On any mismatch
+// search keeps using the pinned SQ8 rows during the background rebuild.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+struct Stamp {
+    cursor: crate::RevisionCursor,
+    options: RecallOptions,
+    generation: u64,
+    count: usize,
+    dim: u32,
+}
+impl Stamp {
+    fn read(path: &std::path::Path) -> Option<(Self, super::DocNumbers)> {
+        let bytes = std::fs::read(path.join("memoryh.stamp")).ok()?;
+        let (payload, crc) = bytes.split_at_checked(bytes.len().checked_sub(4)?)?;
+        if crc32fast::hash(payload) != u32::from_le_bytes(crc.try_into().ok()?) {
+            return None;
+        }
+        bincode::deserialize(payload).ok()
+    }
+
+    fn accepts(&self, desired: &Self, directory: &std::path::Path) -> bool {
+        if self.options != desired.options
+            || self.dim != desired.dim
+            || self.generation > desired.generation
+        {
+            return false;
+        }
+        if self.cursor == desired.cursor {
+            return self.generation == desired.generation && self.count == desired.count;
+        }
+        if desired.generation - self.generation >= (self.count / 8).max(512) as u64 {
+            return false;
+        }
+        let mut cursor = self.cursor;
+        cursor
+            .frames(directory, desired.cursor.position, |_, _| Ok(()))
+            .is_ok()
+            && cursor == desired.cursor
+    }
+    fn save(&self, path: &std::path::Path, base: &ScannVectors) -> crate::Result<()> {
+        use std::io::Write;
+        if base.lib.save.is_none() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(path)?;
+        let stamp = path.join("memoryh.stamp");
+        if stamp.try_exists()? {
+            std::fs::remove_file(&stamp)?;
+            std::fs::File::open(path)?.sync_all()?;
+        }
+        if base.save(path)? {
+            let mut tmp = tempfile::NamedTempFile::new_in(path)?;
+            let bytes = bincode::serialize(&(self, &base.ids)).map_err(super::scann_error)?;
+            tmp.write_all(&bytes)?;
+            tmp.write_all(&crc32fast::hash(&bytes).to_le_bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(stamp).map_err(|e| e.error)?;
+            std::fs::File::open(path)?.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct VectorIndex {
     pub(crate) library: Arc<ScannLibrary>,
     base: Arc<RwLock<Arc<ScannBase>>>,
@@ -161,6 +237,15 @@ impl VectorIndex {
         // Train the partitioned base outside the directory-open critical path.
         let needs_build = snapshot.vector_ids.len() > library.options.exact_threshold as usize;
         let base = Arc::new(RwLock::new(Arc::new(ScannBase::default())));
+        if !library.path.is_file() {
+            return Ok(Self {
+                library,
+                base,
+                signal: None,
+                worker: None,
+            });
+        }
+        let cache_dir = store.directory()?.join(".memoryh-scann-v1");
         let published = Arc::clone(&base);
         let lib = Arc::clone(&library);
         let (tx, rx) = mpsc::sync_channel(1);
@@ -171,7 +256,7 @@ impl VectorIndex {
                 if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
                     break;
                 }
-                if let Err(error) = Self::publish(&store, &lib, &published) {
+                if let Err(error) = Self::publish(&store, &lib, &published, &cache_dir) {
                     eprintln!("MemoryH vector rebuild failed: {error}. Continuing with the previous base and exact delta.");
                 }
             }
@@ -191,8 +276,9 @@ impl VectorIndex {
         store: &SharedStore,
         library: &Arc<ScannLibrary>,
         published: &RwLock<Arc<ScannBase>>,
+        path: &std::path::Path,
     ) -> Result<()> {
-        let snapshot = store.retrieval_snapshot()?;
+        let (snapshot, _, cursor) = store.retrieval_with_heads()?;
         let current = Arc::clone(&published.read().unwrap());
         if snapshot.vector_ids.len() <= library.options.exact_threshold as usize
             && current.main.is_none()
@@ -200,7 +286,39 @@ impl VectorIndex {
             return Ok(());
         }
         if snapshot.vector_generation != current.generation {
+            let stamp = Stamp {
+                cursor,
+                options: library.options,
+                generation: snapshot.vector_generation,
+                count: snapshot.vector_ids.len(),
+                dim: snapshot.dimension.unwrap_or(0) as u32,
+            };
+            let mut current = current;
+            if current.main.is_none()
+                && stamp.count > library.options.exact_threshold as usize
+                && let Some((saved, ids)) = Stamp::read(path)
+                && ids.len() == saved.count
+                && saved.accepts(&stamp, &store.directory()?)
+                && let Some(main) = ScannVectors::restore(library, path, ids, saved.dim)
+            {
+                current = Arc::new(ScannBase {
+                    generation: saved.generation,
+                    main_through: saved.generation,
+                    main: Some(Arc::new(main)),
+                    tail: None,
+                });
+                *published.write().unwrap() = current.clone();
+                if saved.generation == stamp.generation {
+                    return Ok(());
+                }
+            }
             let next = current.updated(library, &snapshot)?;
+            if next.main_through == stamp.generation
+                && let Some(base) = &next.main
+                && let Err(e) = stamp.save(path, base)
+            {
+                eprintln!("MemoryH ScaNN cache write failed: {e}");
+            }
             *published.write().unwrap() = Arc::new(next);
         }
         Ok(())
@@ -208,7 +326,9 @@ impl VectorIndex {
 
     pub(crate) fn after_commit(&self) {
         // Full means an update is already queued. Search remains correct with an old base.
-        let _ = self.signal.as_ref().unwrap().try_send(());
+        if let Some(signal) = &self.signal {
+            let _ = signal.try_send(());
+        }
     }
 
     pub(crate) fn current(&self) -> Arc<ScannBase> {
@@ -233,6 +353,7 @@ mod tests {
 
     fn memory(id: &str, key: &str) -> Memory {
         Memory {
+            meta: None,
             id: id.into(),
             key: key.into(),
             source: String::new(),
@@ -348,6 +469,14 @@ mod tests {
                 .map(|h| h.id.clone())
                 .collect::<Vec<_>>()
         };
+        let cache_dir = dir.path().join(".memoryh-scann-v1");
+        let (stamp, doc_ids) = Stamp::read(&cache_dir).expect("native base saved");
+        let restored = ScannVectors::restore(&lib, &cache_dir, doc_ids, stamp.dim)
+            .expect("native base restored");
+        assert_eq!(
+            restored.search(&axis, 3).unwrap(),
+            initial.main.as_ref().unwrap().search(&axis, 3).unwrap()
+        );
         let replace = Mutation::Replace {
             expected_id: "a".into(),
             memory: memory("a2", "a"),
@@ -405,8 +534,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let publication = rebuilt.current();
-            if publication.main.is_some() {
-                assert_eq!(publication.generation, reopened.vector_generation);
+            if publication.generation == reopened.vector_generation {
+                assert!(publication.main.is_some());
+                assert_eq!(
+                    publication.main_through, initial.main_through,
+                    "cached partition and exact WAL delta should survive reopen"
+                );
                 assert_eq!(ids(&publication, &reopened), ["f", "c", "d"]);
                 break;
             }

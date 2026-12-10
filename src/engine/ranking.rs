@@ -21,17 +21,21 @@ pub(super) fn scored_inventory_hit(
             .copied()
             .filter(|&i| direct[i] > 0.)
             .any(|i| {
-                side.atoms.get(&records[i].memory.id).is_some_and(|rows| {
-                    rows.iter().any(|a| {
-                        a.fact(
-                            &records[i],
-                            context,
-                            filters,
-                            splitter::atoms::TopicSupport::Tags,
-                        )
-                        .is_some()
+                side.atoms
+                    .get(&records[i].memory.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|rows| {
+                        rows.iter().any(|a| {
+                            a.fact(
+                                &records[i],
+                                context,
+                                filters,
+                                splitter::atoms::TopicSupport::Tags,
+                            )
+                            .is_some()
+                        })
                     })
-                })
             })
 }
 

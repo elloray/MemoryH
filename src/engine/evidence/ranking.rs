@@ -10,9 +10,10 @@ pub(in crate::engine) fn diversify(
     relevance: &[f32],
     k: usize,
 ) {
-    let sessions: Vec<_> = records
+    let keys: Vec<_> = records.iter().map(|r| r.memory.index_key()).collect();
+    let sessions: Vec<_> = keys
         .iter()
-        .map(|r| turn(&r.memory.key).map(|(prefix, _, _)| prefix))
+        .map(|key| turn(key).map(|(prefix, _, _)| prefix))
         .collect();
     if sessions.iter().all(Option::is_none) {
         return;
@@ -213,7 +214,7 @@ pub(in crate::engine) fn pack_anchors(
     } else {
         order.as_slice()
     };
-    let mut counts = HashMap::<&str, usize>::new();
+    let mut counts = HashMap::<String, usize>::new();
     let mut neighbors = HashSet::new();
     let mut covered = HashSet::new();
     let mut third = Vec::new();
@@ -237,23 +238,24 @@ pub(in crate::engine) fn pack_anchors(
         let labels = facts.get(&m.id);
         let independent = protected.contains(&i)
             || labels.is_some_and(|fs| fs.iter().any(|f| !covered.contains(f)));
-        if let Some((s, _, _)) = turn(&m.key) {
-            let count = counts.entry(s).or_default();
+        let key = m.index_key();
+        if let Some((s, _, _)) = turn(&key) {
+            let count = counts.entry(s.to_owned()).or_default();
             if !independent {
                 if *count >= 3 {
                     continue;
                 }
-                if neighbors.contains(&m.key) {
-                    adjacent.push((i, s));
+                if neighbors.contains(key.as_ref()) {
+                    adjacent.push((i, s.to_owned()));
                     continue;
                 }
                 if *count == 2 {
-                    third.push((i, s));
+                    third.push((i, s.to_owned()));
                     continue;
                 }
             }
             *count += 1;
-            neighbors.extend(offset_keys(&m.key, DELIVERY_OFFSETS));
+            neighbors.extend(offset_keys(&key, DELIVERY_OFFSETS));
         }
         selected.push(i);
         covered.extend(labels.into_iter().flatten());
@@ -264,7 +266,7 @@ pub(in crate::engine) fn pack_anchors(
         if selected.len() == slots {
             break;
         }
-        let count = counts.get_mut(s).unwrap();
+        let count = counts.get_mut(&s).unwrap();
         if *count < 3 {
             *count += 1;
             selected.push(i);
@@ -279,16 +281,16 @@ pub(in crate::engine) fn pack_anchors(
         let mut assistant_only: HashSet<_> =
             head.iter().map(|&i| session_key(&records[i])).collect();
         for &i in head {
-            if role_body(&records[i].memory.body).0 != Some("assistant") {
-                assistant_only.remove(session_key(&records[i]));
+            if record_role(&records[i]) != Some("assistant") {
+                assistant_only.remove(&session_key(&records[i]));
             }
         }
         let premises: Vec<_> = candidates[slots..candidates.len().min(2 * slots)]
             .iter()
             .copied()
             .filter(|&i| {
-                role_body(&records[i].memory.body).0 == Some("user")
-                    && assistant_only.remove(session_key(&records[i]))
+                record_role(&records[i]) == Some("user")
+                    && assistant_only.remove(&session_key(&records[i]))
             })
             .take((slots / 8).min(2))
             .collect();
@@ -296,7 +298,7 @@ pub(in crate::engine) fn pack_anchors(
             .rev()
             .filter(|&rank| {
                 let r = &records[head[rank]];
-                role_body(&r.memory.body).0 == Some("assistant")
+                record_role(r) == Some("assistant")
                     && head[..rank]
                         .iter()
                         .any(|&i| session_key(&records[i]) == session_key(r))
@@ -379,7 +381,7 @@ pub(in crate::engine) fn retain_channel_winners(
 pub(in crate::engine) fn lookup_bridges(
     order: &mut Vec<usize>,
     records: &[Record],
-    heads: &im::HashMap<String, String>,
+    heads: &crate::storage::Heads,
     direct: &[f32],
     aspects: &[Vec<f32>],
     k: usize,
@@ -389,8 +391,8 @@ pub(in crate::engine) fn lookup_bridges(
     let Some(&anchor) = selected.first().filter(|&&i| direct[i] > 0.) else {
         return Vec::new();
     };
-    let neighbors: Vec<_> = offset_keys(&records[anchor].memory.key, &[-2, -1, 1])
-        .filter_map(|key| heads.get(&key).map(String::as_str))
+    let neighbors: Vec<_> = offset_keys(&records[anchor].memory.index_key(), &[-2, -1, 1])
+        .filter_map(|key| heads.get(&key))
         .collect();
     let missing: Vec<_> = neighbors
         .iter()

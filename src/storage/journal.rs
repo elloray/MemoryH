@@ -6,7 +6,6 @@ use super::{
 };
 use crate::{Error, Mutation, Result};
 use std::{
-    fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
@@ -62,7 +61,7 @@ impl RevisionCursor {
         while self.position < end {
             let mut segment = self.position.segment;
             let mut offset = self.position.offset;
-            let mut file = File::open(log::segment_path(dir, segment))?;
+            let mut file = log::read_segment(dir, segment)?;
             let mut magic = [0; SEGMENT_HEADER.len()];
             file.read_exact(&mut magic)?;
             if &magic != SEGMENT_HEADER {
@@ -131,6 +130,7 @@ mod tests {
         for n in 1..=4 {
             let id = format!("v{n}");
             db.apply(&[Mutation::Put(Memory {
+                meta: None,
                 id: id.clone(),
                 key: id,
                 body: "payload".repeat(8),

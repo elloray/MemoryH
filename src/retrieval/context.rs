@@ -8,26 +8,37 @@ const MAX_DISTANCE: u64 = 16;
 const WINDOW: usize = 8;
 const LIMIT: usize = 12;
 
-pub(crate) fn turn(key: &str) -> Option<(&str, u64, usize)> {
+pub(crate) struct ParsedTurn<'a> {
+    pub session: &'a str,
+    pub prefix: &'a str,
+    pub number: u64,
+    pub width: usize,
+}
+
+pub(crate) fn parse_turn(key: &str) -> Option<ParsedTurn<'_>> {
     if key.starts_with("__derived__/") {
         return None;
     }
     [":", "_c"].into_iter().find_map(|separator| {
-        let (session, number) = key.rsplit_once(separator)?;
-        if session.is_empty() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        let (session, digits) = key.rsplit_once(separator)?;
+        if session.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let width = if number.starts_with('0') {
-            number.len()
-        } else {
-            0
-        };
-        Some((
-            &key[..session.len() + separator.len()],
-            number.parse().ok()?,
-            width,
-        ))
+        Some(ParsedTurn {
+            session,
+            prefix: &key[..session.len() + separator.len()],
+            number: digits.parse().ok()?,
+            width: if digits.starts_with('0') {
+                digits.len()
+            } else {
+                0
+            },
+        })
     })
+}
+
+pub(crate) fn turn(key: &str) -> Option<(&str, u64, usize)> {
+    parse_turn(key).map(|t| (t.prefix, t.number, t.width))
 }
 
 pub(crate) fn entities(text: &str) -> Vec<String> {
@@ -166,28 +177,32 @@ fn is_surname(c: char) -> bool {
     "赵钱孙李周吴郑王冯陈张刘林许朱徐何黄郭罗梁宋谢唐杨马".contains(c)
 }
 
-#[derive(Clone)]
-struct Turn {
-    number: u64,
-    names: Vec<String>,
-}
-type Session = im::OrdMap<(u64, String), Arc<Turn>>;
+// Document number breaks ties for WALs written before coordinates were unified.
+type Session = im::OrdMap<(u64, u64), Arc<Vec<String>>>;
 
 #[derive(Clone, Default)]
 pub(crate) struct SessionAnchors(im::HashMap<String, Session>);
 
 impl SessionAnchors {
-    #[cfg(feature = "engine")]
-    pub(crate) fn keys_in_window(
+    pub(super) fn anchors(&self, key: &str, doc: u64) -> &[String] {
+        let Some((session, n, _)) = turn(key) else {
+            return &[];
+        };
+        self.0
+            .get(session)
+            .and_then(|rows| rows.get(&(n, doc)))
+            .map_or(&[], |names| names.as_slice())
+    }
+
+    pub(crate) fn docs_in_window(
         &self,
         session: &str,
         start: u64,
         end: u64,
-    ) -> impl Iterator<Item = (u64, &str)> {
+    ) -> impl DoubleEndedIterator<Item = (u64, u64)> + '_ {
         self.0.get(session).into_iter().flat_map(move |rows| {
-            rows.range((start, String::new())..)
-                .take_while(move |((n, _), _)| *n <= end)
-                .map(|((n, key), _)| (*n, key.as_str()))
+            rows.range((start, 0)..=(end, u64::MAX))
+                .map(|(&pos, _)| pos)
         })
     }
 
@@ -196,23 +211,26 @@ impl SessionAnchors {
         &mut self,
         m: &'a crate::Mutation,
         anchors: &[String],
-        index_body: impl FnOnce(&'a str) -> crate::Result<std::borrow::Cow<'a, str>>,
+        index_body: impl for<'b> FnOnce(&'b str) -> crate::Result<std::borrow::Cow<'b, str>>,
     ) -> crate::Result<Option<std::borrow::Cow<'a, str>>> {
         use crate::Mutation;
         let m = match m {
             Mutation::Put(m) | Mutation::Replace { memory: m, .. } => m,
-            Mutation::Retract { key, .. } => {
-                self.set(key, None);
-                return Ok(None);
-            }
+            Mutation::Retract { .. } => return Ok(None),
         };
-        let body = index_body(&m.body)?;
-        if turn(&m.key).is_none() {
+        let body = if let Some(role) = m.meta.as_ref().and_then(|meta| meta.role.as_deref()) {
+            let decorated = format!("{role}: {}", crate::engine::role_body(&m.body).1);
+            std::borrow::Cow::Owned(index_body(&decorated)?.into_owned())
+        } else {
+            index_body(&m.body)?
+        };
+        let key = m.index_key();
+        if turn(&key).is_none() {
             return Ok(Some(body));
         }
-        let names = self.context(&m.key);
-        let date = crate::engine::session_date(&m.source);
-        self.set(&m.key, Some((0, anchors.to_vec())));
+        let names = self.context(&key);
+        let date = m.session_day();
+        self.set(&key, u64::MAX, Some(anchors.to_vec()));
         let mut header = Vec::new();
         if let Some(date) = date {
             header.push(format!("Date: {date}"));
@@ -236,15 +254,15 @@ impl SessionAnchors {
             .map_or_else(Vec::new, |rows| preceding(rows, n))
     }
 
-    pub(crate) fn set(&mut self, key: &str, entry: Option<(u64, Vec<String>)>) {
+    pub(crate) fn set(&mut self, key: &str, doc: u64, entry: Option<Vec<String>>) {
         let Some((session, n, _)) = turn(key) else {
             return;
         };
         let rows = self.0.entry(session.to_owned()).or_default();
-        let pos = (n, key.to_owned());
+        let pos = (n, doc);
         match entry {
-            Some((number, names)) => {
-                rows.insert(pos, Arc::new(Turn { number, names }));
+            Some(names) => {
+                rows.insert(pos, Arc::new(names));
             }
             None => {
                 rows.remove(&pos);
@@ -260,12 +278,12 @@ impl SessionAnchors {
             .get(session)
             .into_iter()
             .flat_map(|rows| {
-                rows.range((n, String::new())..)
+                rows.range((n, 0)..)
                     .take_while(move |((seq, _), _)| seq.saturating_sub(n) <= MAX_DISTANCE)
-                    .map(|((seq, _), row)| {
+                    .map(|((seq, doc), _)| {
                         let text = normalized_text(&preceding(rows, *seq).join(" ")).into_owned();
                         (
-                            row.number,
+                            *doc,
                             tokenize(&text).into_iter().map(str::to_owned).collect(),
                         )
                     })
@@ -277,12 +295,12 @@ impl SessionAnchors {
 fn preceding(rows: &Session, n: u64) -> Vec<String> {
     let mut result = Vec::new();
     for (_, row) in rows
-        .range((n.saturating_sub(MAX_DISTANCE), String::new())..(n, String::new()))
+        .range((n.saturating_sub(MAX_DISTANCE), 0)..(n, 0))
         .rev()
-        .filter(|(_, row)| !row.names.is_empty())
+        .filter(|(_, row)| !row.is_empty())
         .take(WINDOW)
     {
-        for name in &row.names {
+        for name in row.iter() {
             if !result.contains(name) {
                 result.push(name.clone());
             }
@@ -305,7 +323,8 @@ impl ContextIndex {
     pub(crate) fn set(
         &mut self,
         key: &str,
-        entry: Option<(u64, Vec<String>)>,
+        doc: u64,
+        entry: Option<Vec<String>>,
         weight: impl Fn(u64, &str) -> Option<usize>,
     ) {
         let Some((session, n, _)) = turn(key) else {
@@ -314,20 +333,20 @@ impl ContextIndex {
         // Only a short forward range can change when an anchor is corrected,
         // withdrawn, or inserted out of chronological order.
         if let Some(rows) = self.sessions.0.get(session) {
-            for (_, row) in rows
-                .range((n, String::new())..)
+            for ((_, number), _) in rows
+                .range((n, 0)..)
                 .take_while(|((seq, _), _)| seq.saturating_sub(n) <= MAX_DISTANCE)
             {
-                for term in self.inherited.remove(&row.number).unwrap_or_default() {
+                for term in self.inherited.remove(number).unwrap_or_default() {
                     let list = self.postings.get_mut(&term).expect("inherited posting");
-                    list.remove(&row.number);
+                    list.remove(number);
                     if list.is_empty() {
                         self.postings.remove(&term);
                     }
                 }
             }
         }
-        self.sessions.set(key, entry);
+        self.sessions.set(key, doc, entry);
         for (doc, terms) in self.sessions.affected(session, n) {
             for term in terms {
                 if let Some(len) = weight(doc, &term) {

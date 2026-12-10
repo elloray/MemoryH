@@ -22,6 +22,7 @@ pub(super) use inventory::{
     InventoryChunk, InventoryFact, InventoryQuery, chunks, evidence_sentences, single_sentence,
 };
 use inventory::{MATCH_INSTRUCTION, occurrence_day};
+pub(super) use plan::Plan;
 pub use plan::QueryIntent;
 #[cfg(test)]
 use plan::{INSTRUCTION, parse, same_dated_action};
@@ -44,6 +45,7 @@ pub(super) const CHUNK_BYTES: usize = 896;
 pub(super) struct Splitter {
     pub(super) router: ModelRouter,
     chunk_timeout: Duration,
+    pub(super) plan_timeout: Duration,
 }
 
 impl Splitter {
@@ -60,6 +62,7 @@ impl Splitter {
     pub(super) fn with_router(router: ModelRouter) -> Self {
         Self {
             router,
+            plan_timeout: Duration::from_secs(8),
             chunk_timeout: Duration::from_secs(12),
         }
     }
@@ -80,7 +83,7 @@ impl Splitter {
         let adapter = self.router.adapter(role);
         let _query = (role != LlmRole::Distill
             && adapter.resource_kind() == ResourceKind::LocalGpu)
-            .then(|| super::distilled::ACTIVITY.enter());
+            .then(|| self.router.activity.enter());
         let start = Instant::now();
         let timeout = match deadline {
             Some((end, cap)) => end

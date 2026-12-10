@@ -153,6 +153,9 @@ impl Snapshot {
         for name in &s.meta.entities {
             update_bucket(&mut self.by_entity, topic(name), id, insert);
         }
+        for name in &s.meta.topics {
+            update_bucket(&mut self.by_topic, topic(name), id, insert);
+        }
         if s.meta.kind != DistilledKind::Preference
             && !(s.meta.kind == DistilledKind::Relation
                 && s.meta.valid_window.is_none()
@@ -162,9 +165,6 @@ impl Snapshot {
             return;
         }
         update_bucket(&mut self.by_domain, s.meta.domain, id, insert);
-        for name in &s.meta.topics {
-            update_bucket(&mut self.by_topic, topic(name), id, insert);
-        }
     }
 }
 
@@ -326,6 +326,7 @@ fn cluster<'a>(mut atoms: Vec<Atom<'a>>) -> Vec<Line<'a>> {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Bucket {
+    Topic(String),
     Entity(String),
     Events(FacetDomain),
     Preference(FacetDomain),
@@ -334,6 +335,7 @@ enum Bucket {
 impl Bucket {
     fn title(&self) -> String {
         match self {
+            Self::Topic(name) => format!("Topic: {name}"),
             Self::Entity(name) => format!("Entity: {name}"),
             Self::Events(d) => format!("Event Timeline: {}", d.label()),
             Self::Preference(d) => format!("Preference Timeline: {}", d.label()),
@@ -341,6 +343,7 @@ impl Bucket {
     }
     fn key(&self) -> String {
         match self {
+            Self::Topic(name) => format!("topic/{}", name.replace('%', "%25").replace('/', "%2F")),
             Self::Entity(name) => {
                 format!("entity/{}", name.replace('%', "%25").replace('/', "%2F"))
             }
@@ -604,7 +607,7 @@ impl Snapshot {
                 seeds.entry(Bucket::Events(domain)).or_default();
             }
         }
-        if !self.by_entity.is_empty() {
+        if !self.by_entity.is_empty() || !self.by_topic.is_empty() {
             // Names in the index are at most 64 characters. Probe bounded substrings of
             // the question so lowercase names and unsegmented Chinese work without a corpus scan.
             for (start, first) in asked.char_indices() {
@@ -622,6 +625,13 @@ impl Snapshot {
                         continue;
                     }
                     let name = &asked[start..end];
+                    if self
+                        .by_topic
+                        .get(name)
+                        .is_some_and(|members| members.len() >= 2)
+                    {
+                        seeds.entry(Bucket::Topic(name.to_owned())).or_default();
+                    }
                     if self.by_entity.contains_key(name) {
                         seeds.entry(Bucket::Entity(name.to_owned())).or_default();
                     }
@@ -640,6 +650,15 @@ impl Snapshot {
                 }
             }
             let domain = s.meta.domain;
+            if domain == FacetDomain::Other && global {
+                for name in &s.meta.topics {
+                    let name = topic(name);
+                    if self.by_topic.get(&name).is_some_and(|ids| ids.len() >= 2) {
+                        seeds.entry(Bucket::Topic(name)).or_default().push(s);
+                    }
+                }
+                continue;
+            }
             if self
                 .by_domain
                 .get(&domain)
@@ -674,6 +693,7 @@ impl Snapshot {
         let mut seen_pages = HashSet::new();
         for (bucket, seeds) in buckets {
             let pool = match &bucket {
+                Bucket::Topic(n) => &self.by_topic[n],
                 Bucket::Entity(n) => &self.by_entity[n],
                 Bucket::Events(d) => &self.by_event_domain[d],
                 Bucket::Preference(d) => &self.by_domain[d],
@@ -698,7 +718,8 @@ impl Snapshot {
             let mut atoms = Vec::new();
             for id in ids {
                 let s = &self.entries[id];
-                if s.meta.through_revision > view.revision
+                if !view.context.visible(&s.record)
+                    || s.meta.through_revision > view.revision
                     || !s.meta.valid_on(as_of.as_deref())
                     || view.raw.contains_id(id)
                 {
@@ -723,8 +744,9 @@ impl Snapshot {
                 } else {
                     std::borrow::Cow::Borrowed(&[][..])
                 };
-                for (key, _) in &s.meta.source_ids {
-                    sessions.insert(turn(key).map_or(key.as_str(), |(prefix, _, _)| prefix));
+                for (host_key, id) in &s.meta.source_ids {
+                    let key = view.raw.document_key(id).unwrap_or(host_key);
+                    sessions.insert(turn(key).map_or(key, |(prefix, _, _)| prefix));
                 }
                 let date = s
                     .meta
@@ -770,6 +792,10 @@ impl Snapshot {
                 }
                 meta["kind"] = json!("rollup");
                 match &bucket {
+                    Bucket::Topic(name) => {
+                        meta["card_type"] = json!("topic");
+                        meta["topic"] = json!(name);
+                    }
                     Bucket::Entity(name) => {
                         meta["card_type"] = json!("entity");
                         meta["entity"] = json!(name);
@@ -812,6 +838,15 @@ impl Snapshot {
                         revision: view.revision,
                         supersedes: None,
                         memory: crate::Memory {
+                            meta: (view.context.filter.namespace.is_some()
+                                || !view.context.filter.tags.is_empty())
+                            .then(|| {
+                                Box::new(crate::MemoryMeta {
+                                    namespace: view.context.filter.namespace.clone(),
+                                    tags: view.context.filter.tags.clone(),
+                                    ..Default::default()
+                                })
+                            }),
                             key: id.clone(),
                             id: id.clone(),
                             source: meta.to_string(),
@@ -868,6 +903,7 @@ mod tests {
             .iter()
             .map(|id| Record {
                 memory: crate::Memory {
+                    meta: None,
                     id: id.clone(),
                     key: id.clone(),
                     body: id.clone(),
@@ -971,6 +1007,7 @@ mod tests {
                     revision: 1,
                     supersedes: None,
                     memory: crate::Memory {
+                        meta: None,
                         id: format!("s{i}"),
                         key: format!("s{i}"),
                         source: String::new(),

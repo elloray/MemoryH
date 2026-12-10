@@ -4,11 +4,13 @@ mod delivery;
 mod distilled;
 mod encoder;
 mod evidence;
+pub(crate) use evidence::role_body;
 mod ggml;
 mod hop;
 mod inventory;
 pub mod llm;
 mod models;
+mod probe;
 mod ranking;
 mod rerank;
 mod scorer;
@@ -21,7 +23,7 @@ pub use crate::retrieval::scann::RecallOptions;
 pub use crate::retrieval::{RecallHit, VariantRecall};
 pub use adapters::{
     EmbeddingAdapter, FP16_MARKER, HttpEmbeddingAdapter, HttpRerankAdapter, RerankAdapter,
-    RerankBatch, RerankDialect,
+    RerankBatch, RerankDialect, ScoreCalibration,
 };
 pub use delivery::DeliveryBlock;
 pub use distilled::{DistilledKind, DistilledMeta, FacetDomain};
@@ -40,12 +42,10 @@ pub(in crate::engine) use inventory::InventoryOptions;
 pub(in crate::engine) use inventory::InventorySelection;
 use inventory::{CachedInventory, select_inventory};
 use models::{MODEL_MARKER, MPS_MARKER, Q8_MARKER, bind_model, positive_setting};
-#[cfg(test)]
-use ranking::lookup_covered;
 use ranking::{
     add_aspect_pairs, aggregate_question, aspect_candidates, effective_scores,
-    enough_positive_originals, fusion_order, fusion_scores, gated_order, lookup_settled,
-    prioritize_expansion, scored_inventory_hit,
+    enough_positive_originals, fusion_order, fusion_scores, gated_order, lookup_covered,
+    lookup_settled, prioritize_expansion, scored_inventory_hit,
 };
 use scorer::ScoreStats;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -88,7 +88,7 @@ pub struct SearchProfile {
     pub extra_window_pairs: usize,
     pub direct_pairs: usize,
     pub gate_time: Duration,
-    /// Model submissions in the first retrieval pass, including an adaptive tail if used.
+    /// Logical scoring waves in the first pass, including the speculative probe and any adaptive tail.
     pub first_pass_rerank_calls: usize,
     /// Remaining whole-question candidates skipped after a strong grounded lookup hit.
     pub lookup_pairs_skipped: usize,
@@ -111,6 +111,9 @@ pub struct SearchProfile {
     pub inventory_time: Duration,
     /// Reason the inventory stage could not verify some or all selected originals.
     pub inventory_fallback: Option<String>,
+    pub planner_fallback: Option<String>,
+    pub probe_pairs: usize,
+    pub probe_accepted: bool,
     pub split: Duration,
     pub encode: Duration,
     pub recall: Duration,
@@ -133,25 +136,38 @@ struct SessionWriters {
 
 struct WritingSessions<'a> {
     writers: &'a SessionWriters,
-    prefixes: BTreeSet<&'a str>,
+    prefixes: BTreeSet<String>,
 }
 
 impl SessionWriters {
-    fn acquire<'a>(&'a self, mutations: &'a [Mutation]) -> WritingSessions<'a> {
-        let prefixes: BTreeSet<_> = mutations
-            .iter()
-            .filter_map(|m| {
-                let key = match m {
-                    Mutation::Put(m) | Mutation::Replace { memory: m, .. } => &m.key,
-                    Mutation::Retract { key, .. } => key,
-                };
-                crate::retrieval::context::turn(key).map(|(prefix, _, _)| prefix)
-            })
-            .collect();
+    fn acquire(
+        &self,
+        mutations: &[Mutation],
+        index: &crate::RetrievalIndex,
+    ) -> WritingSessions<'_> {
+        let mut prefixes = BTreeSet::new();
+        let mut add = |key: &str| {
+            if let Some((prefix, _, _)) = crate::retrieval::context::turn(key) {
+                prefixes.insert(prefix.to_owned());
+            }
+        };
+        for m in mutations {
+            if let Mutation::Put(m) | Mutation::Replace { memory: m, .. } = m {
+                add(&m.index_key());
+            }
+            if let Mutation::Replace { expected_id, .. } | Mutation::Retract { expected_id, .. } = m
+                && let Some(key) = index.document_key(expected_id)
+            {
+                add(key);
+            }
+            if let Mutation::Retract { key, .. } = m {
+                add(key);
+            }
+        }
         let mut active = self
             .released
             .wait_while(self.active.lock().unwrap(), |set| {
-                prefixes.iter().any(|prefix| set.contains(*prefix))
+                prefixes.iter().any(|prefix| set.contains(prefix))
             })
             .unwrap();
         active.extend(prefixes.iter().map(|prefix| prefix.to_string()));
@@ -169,7 +185,7 @@ impl Drop for WritingSessions<'_> {
         }
         let mut active = self.writers.active.lock().unwrap();
         for prefix in &self.prefixes {
-            active.remove(*prefix);
+            active.remove(prefix);
         }
         self.writers.released.notify_all();
     }
@@ -190,7 +206,12 @@ impl MemoryEngine {
         let path = path.as_ref();
         let scann = ScannLibrary::load(&models.scann_library, models.recall)?;
         let store = Store::open(path, options)?;
-        bind_model(path, &store, models.encoder.marker())?;
+        bind_model(
+            path,
+            &store,
+            models.encoder.marker(),
+            models.encoder.dimension(),
+        )?;
         let store = store.into_shared();
         let scann = Arc::new(VectorIndex::open(store.clone(), scann)?);
         let distilled = match std::env::var("MEMORYH_DERIVED_VIEWS").as_deref() {
@@ -218,9 +239,13 @@ impl MemoryEngine {
     pub fn apply(&self, mutations: &[Mutation]) -> Result<u64> {
         let _foreground = self.models.foreground();
         distilled::validate_originals(mutations)?;
-        let _sessions = self.writers.acquire(mutations);
-        let mut sessions = self.store.retrieval_snapshot()?.context.sessions.clone();
-        let batch = self.encode_turns(&mut sessions, mutations)?;
+        let _sessions = self
+            .writers
+            .acquire(mutations, self.store.retrieval_snapshot()?.as_ref());
+        let snapshot = self.store.retrieval_snapshot()?;
+        let mut sessions = snapshot.context.sessions.clone();
+        let mut written = HashMap::new();
+        let batch = self.encode_turns(&snapshot, &mut sessions, &mut written, mutations)?;
         let revision = batch.commit(&self.store, mutations, mutations.len().max(1))?;
         if !mutations.is_empty() {
             self.after_commit(mutations.len() > 1);
@@ -233,14 +258,26 @@ impl MemoryEngine {
     pub fn ingest(&self, mutations: &[Mutation]) -> Result<u64> {
         let _foreground = self.models.foreground();
         distilled::validate_originals(mutations)?;
-        let _sessions = self.writers.acquire(mutations);
-        let mut sessions = self.store.retrieval_snapshot()?.context.sessions.clone();
+        let _sessions = self
+            .writers
+            .acquire(mutations, self.store.retrieval_snapshot()?.as_ref());
+        let snapshot = self.store.retrieval_snapshot()?;
+        let mut sessions = snapshot.context.sessions.clone();
+        let mut written = HashMap::new();
         crate::inference::ingest_encoded(
             &self.store,
             mutations,
-            |batch| self.encode_turns(&mut sessions, batch),
+            |batch| self.encode_turns(&snapshot, &mut sessions, &mut written, batch),
             || self.after_commit(true),
         )
+    }
+
+    pub fn get_at(&self, key: &str, revision: u64) -> Result<Option<Record>> {
+        self.store.get_at(key, revision)
+    }
+
+    pub fn history(&self, key: &str) -> Result<Vec<crate::Version>> {
+        self.store.history(key)
     }
 
     fn after_commit(&self, bulk: bool) {
@@ -252,14 +289,42 @@ impl MemoryEngine {
 
     fn encode_turns(
         &self,
+        snapshot: &crate::RetrievalIndex,
         sessions: &mut SessionAnchors,
+        written: &mut HashMap<String, String>,
         batch: &[Mutation],
     ) -> Result<EncodedBatch> {
-        let prepared = crate::retrieval::PreparedText::batch(batch);
+        let mut prepared = crate::retrieval::PreparedText::batch(batch);
+        for (mutation, text) in batch.iter().zip(&mut prepared) {
+            if let Mutation::Put(m) | Mutation::Replace { memory: m, .. } = mutation
+                && let Some(meta) = &m.meta
+                && let Some(text) = text
+            {
+                text.add_entities(&meta.entities);
+            }
+        }
         let inputs = batch
             .iter()
             .zip(&prepared)
             .map(|(m, text)| {
+                if let Mutation::Replace { expected_id, .. }
+                | Mutation::Retract { expected_id, .. } = m
+                {
+                    let old = written.remove(expected_id);
+                    if let Some(key) = old
+                        .as_deref()
+                        .or_else(|| snapshot.document_key(expected_id))
+                    {
+                        let doc = snapshot.document_number(expected_id).unwrap_or(u64::MAX);
+                        sessions.set(key, doc, None);
+                    }
+                }
+                if let Mutation::Put(memory) | Mutation::Replace { memory, .. } = m {
+                    let view = memory.index_key();
+                    if crate::retrieval::context::turn(&view).is_some() {
+                        written.insert(memory.id.clone(), view.into_owned());
+                    }
+                }
                 sessions.envelope(
                     m,
                     text.as_ref().map_or(&[], |t| t.anchors.as_slice()),
@@ -325,7 +390,7 @@ impl MemoryEngine {
             .as_ref()
             .map(|d| d.snapshot())
             .unwrap_or_default();
-        let (snapshot, heads, revision) = self.store.retrieval_with_heads()?;
+        let (snapshot, heads, source_heads, revision) = self.store.retrieval_directories()?;
         let base = self.scann.current();
         let read = distilled::ReadSnapshot {
             distiller: self.distilled.as_deref(),
@@ -335,6 +400,7 @@ impl MemoryEngine {
             library: &self.scann.library,
             base: &base,
             heads: &heads,
+            source_heads: &source_heads,
             revision: revision.revision(),
             context,
         };
@@ -345,19 +411,67 @@ impl MemoryEngine {
                 .embed_queries(&[question.to_owned()])
                 .map(|v| (v, now.elapsed()))
         };
-        let ((plan, split), (mut vectors, mut encode)) =
-            std::thread::scope(|scope| -> Result<_> {
-                let task = scope.spawn(|| {
-                    let now = Instant::now();
-                    self.models
-                        .splitter
-                        .plan(question, context.question_date)
-                        .map(|plan| (plan, now.elapsed()))
-                });
-                let direct = encode_whole();
-                Ok((task.join().expect("splitter panicked")?, direct?))
-            })?;
         let mut scoring = ScoreStats::default();
+        let mut memo = scorer::ScoreMemo::default();
+        let asked_k = k.unwrap_or(TOP_K);
+        let ((planned, split), encoded, probe) = std::thread::scope(|scope| {
+            let task = scope.spawn(|| {
+                let now = Instant::now();
+                let plan = self.models.splitter.plan(question, context.question_date);
+                (plan, now.elapsed())
+            });
+            let encoded = encode_whole();
+            let probe = if self.models.yuanbao
+                && mode == EvidenceMode::OriginalsOnly
+                && asked_k <= probe::SIZE
+                && self.models.main_budget.initial >= probe::SIZE
+                && !aggregate_question(question)
+                && !task.is_finished()
+                && let Ok((vectors, _)) = &encoded
+            {
+                probe::Probe::run(self, &read, question, &vectors[0], &mut scoring, &mut memo)
+                    .map(Some)
+            } else {
+                Ok(None)
+            };
+            (task.join().expect("splitter panicked"), encoded, probe)
+        });
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(error) => {
+                return probe::planner_fallback(
+                    self,
+                    &read,
+                    question,
+                    asked_k,
+                    probe::WholeQuestionWork {
+                        vector: encoded
+                            .as_ref()
+                            .ok()
+                            .and_then(|(v, _)| v.first())
+                            .map(Vec::as_slice),
+                        probe: probe.ok().flatten(),
+                        scoring,
+                        memo,
+                    },
+                    SearchProfile {
+                        evidence_mode: mode,
+                        split,
+                        encode: encoded.as_ref().map_or(Duration::ZERO, |(_, t)| *t),
+                        planner_fallback: Some(error.to_string()),
+                        distilled_through_revision: side.through_revision,
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let (mut vectors, mut encode) = encoded?;
+        // A failed speculative attempt can still succeed on the authoritative plan.
+        let probe = probe.ok().flatten();
+        let probe_recall = probe.as_ref().map_or(Duration::ZERO, |p| p.recall);
+        let probe_pairs = scoring.pairs;
+        let probe = probe.filter(|p| p.covers(question, &plan, asked_k, self.models.confidence));
+        let probe_accepted = probe.is_some();
         let mut direct_pairs = 0;
         let inventory_view = plan.inventory_recall_view();
         let mut variants = plan.variants;
@@ -389,15 +503,27 @@ impl MemoryEngine {
             .join(" ");
         let queries: Vec<_> = variants
             .iter()
-            .zip(&vectors)
             .enumerate()
-            .map(|(i, (v, embedding))| Query {
+            .map(|(i, v)| Query {
                 text: if i == 0 { &lexical } else { v },
-                embedding: Some(embedding),
+                embedding: vectors.get(i).map(Vec::as_slice),
             })
             .collect();
-        let (mut pool, mut expansion) =
-            read.recall(&queries, plan.intent, distilled::Stage::First)?;
+        let mut probe_scores = None;
+        let mut lookup_pairs_skipped = 0;
+        let (mut pool, mut expansion) = if let Some(p) = probe {
+            let (pool, scores) = p.into_scores();
+            direct_pairs = scores.len();
+            lookup_pairs_skipped = pool
+                .ids
+                .len()
+                .min(self.models.main_budget.ceiling)
+                .saturating_sub(direct_pairs);
+            probe_scores = Some(scores);
+            (pool, distilled::Expansion::default())
+        } else {
+            read.recall(&queries, plan.intent, distilled::Stage::First)?
+        };
         let asked = context.query(question);
         let rollup_start = Instant::now();
         let mut rollups = if let Some(tokens) = &self.models.card_tokenizer {
@@ -429,7 +555,7 @@ impl MemoryEngine {
         let rollup_time = rollup_start.elapsed();
         let original_count = pool.ids.len();
         let anchor_count = k.clamp(4, 12);
-        for lane in &pool.lanes {
+        for lane in pool.lanes.iter().filter(|_| !probe_accepted) {
             for hit in lane
                 .vector
                 .iter()
@@ -438,7 +564,7 @@ impl MemoryEngine {
             {
                 for key in evidence::neighbor_keys(snapshot.key_of(&hit.id)) {
                     if let Some(id) = heads.get(&key) {
-                        pool.ids.push(id.clone());
+                        pool.ids.push(id.to_owned());
                     }
                 }
             }
@@ -451,7 +577,11 @@ impl MemoryEngine {
         pool.ids.dedup();
         let mut records = read.records(&pool.ids, &expansion)?;
         pool.ids = records.iter().map(|r| r.memory.id.clone()).collect();
-        if context.question_date.is_some() {
+        if context.question_date.is_some()
+            || context.as_of_ms.is_some()
+            || !context.filter.tags.is_empty()
+            || context.filter.namespace.is_some()
+        {
             let live: std::collections::HashSet<_> = pool.ids.iter().map(String::as_str).collect();
             for lane in &mut pool.lanes {
                 lane.vector.retain(|h| live.contains(h.id.as_str()));
@@ -484,10 +614,10 @@ impl MemoryEngine {
             })
             .collect();
         let lookup_heads = (plan.intent == QueryIntent::Lookup).then_some(&heads);
-        let mut recall = start.elapsed();
+        let mut recall = start.elapsed() + probe_recall;
         let candidate_count = records.len();
         let start = Instant::now();
-        let turns = records.iter().map(|r| (r.memory.key.as_str(), r)).collect();
+        let turns = evidence::turn_map(&records);
         // Independently phrased questions need an attributable winner: a turn cannot
         // claim its neighbour's answer. Neighbours still enter recall as separate originals.
         let independent =
@@ -567,7 +697,17 @@ impl MemoryEngine {
             *probe = first;
         }
         let gate_time = gate_start.elapsed();
-        let mut direct = vec![f32::NEG_INFINITY; candidate_count];
+        let mut direct: Vec<_> = pool
+            .ids
+            .iter()
+            .map(|id| {
+                probe_scores
+                    .as_ref()
+                    .and_then(|scores| scores.get(id))
+                    .copied()
+                    .unwrap_or(f32::NEG_INFINITY)
+            })
+            .collect();
         let ranker = &self.models.reranker;
         let yuanbao = self.models.yuanbao;
         let document_keys = yuanbao.then(|| {
@@ -577,9 +717,8 @@ impl MemoryEngine {
                 .map(|(r, neighbors)| yuanbao::DocKey::for_record(context, r, neighbors))
                 .collect::<Vec<_>>()
         });
-        let mut first_pass_rerank_calls = 0;
+        let mut first_pass_rerank_calls = usize::from(probe_pairs != 0);
         let mut aspect_scores = Vec::new();
-        let mut lookup_pairs_skipped = 0;
         let admitted = &coarse[..coarse.len().min(limit)];
         let (first, tail) = if let Some(ref head) = probe {
             (
@@ -600,6 +739,9 @@ impl MemoryEngine {
         };
         let extra = &coarse[admitted.len()..coarse.len().min(ceiling)];
         for (stage, wave) in [first, tail.as_slice(), extra].into_iter().enumerate() {
+            if probe_accepted {
+                break;
+            }
             if wave.is_empty() {
                 continue;
             }
@@ -642,6 +784,7 @@ impl MemoryEngine {
                     .map(|keys| (self.token_cache.as_ref(), keys)),
                 &plan.keywords,
                 &mut scoring,
+                &mut memo,
             )?;
             direct_pairs += wave.len();
             if stage == 0 {
@@ -741,7 +884,8 @@ impl MemoryEngine {
         let mut hop2_error = None;
         let mut chain = Vec::new();
         let mut follow_up_hops = 0;
-        if self.models.max_hops > 1
+        if !probe_accepted
+            && self.models.max_hops > 1
             && yuanbao
             && let Some(&anchor) = order.first()
             && hop::needed(
@@ -803,7 +947,7 @@ impl MemoryEngine {
                     read: &read,
                     intent: plan.intent,
                 }
-                .run(&asked, follow, &records);
+                .run(&asked, follow, &records, &mut memo);
                 match result {
                     Ok(next) => {
                         follow_up_hops += 1;
@@ -965,6 +1109,7 @@ impl MemoryEngine {
         let delivery_blocks = delivery::Delivery {
             core_anchors,
             heads: &heads,
+            source_heads: &source_heads,
             context,
             sources: &groups,
             budget: self.models.delivery_tokens,
@@ -984,7 +1129,7 @@ impl MemoryEngine {
             .collect();
         // Move the selected originals without cloning potentially long session bodies.
         let mut records: Vec<_> = records.into_iter().map(Some).collect();
-        let records = order
+        let records: Vec<Record> = order
             .into_iter()
             .take(k)
             .map(|i| records[i].take().unwrap())
@@ -1024,6 +1169,9 @@ impl MemoryEngine {
             inventory_budget_exhausted: inventory.budget_exhausted,
             inventory_time,
             inventory_fallback: inventory.fallback,
+            planner_fallback: None,
+            probe_pairs,
+            probe_accepted,
             split,
             encode,
             recall,

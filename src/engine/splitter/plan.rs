@@ -114,7 +114,15 @@ impl Splitter {
         } else {
             query
         };
-        let output = self.complete(LlmRole::Plan, INSTRUCTION, input, schema, 512, None)?;
+        let timeout = self.plan_timeout;
+        let output = self.complete(
+            LlmRole::Plan,
+            INSTRUCTION,
+            input,
+            schema,
+            512,
+            Some((Instant::now() + timeout, timeout)),
+        )?;
         let mut plan = parse(query, output.get("plan").unwrap_or(&output))?;
         if let Some(day) = date
             && !plan.bridge_needed

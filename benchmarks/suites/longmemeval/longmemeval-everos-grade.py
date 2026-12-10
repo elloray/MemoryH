@@ -89,14 +89,19 @@ def call(model, messages, **extra):
                 body.get("system_fingerprint"),
             )
         except HTTPError as e:
-            details = json.loads(e.read())["error"]
+            try:
+                body = json.loads(e.read())
+            except ValueError:
+                body = None
+            details = body.get("error") if isinstance(body, dict) else None
+            code = details.get("code") if isinstance(details, dict) else None
             if (
                 e.code not in (408, 409, 429, 500, 502, 503, 504)
-                or details.get("code") == "insufficient_quota"
+                or code == "insufficient_quota"
                 or attempt == 4
             ):
                 raise RuntimeError(
-                    f"OpenAI {model}: HTTP {e.code}, {details.get('code')}"
+                    f"OpenAI {model}: HTTP {e.code}, {code}"
                 ) from None
             retry = e.headers.get("Retry-After", "")
             time.sleep(

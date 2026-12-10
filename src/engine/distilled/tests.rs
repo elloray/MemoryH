@@ -5,6 +5,7 @@ use serde_json::json;
 
 fn memory(key: &str, id: &str, date: &str, body: &str) -> Memory {
     Memory {
+        meta: None,
         key: key.into(),
         id: id.into(),
         source: date.into(),
@@ -291,7 +292,7 @@ fn native_followup_recalls_target_summary_and_scores_only_the_new_records() {
         keyword_limit: 1,
         ..Default::default()
     });
-    let _foreground = ACTIVITY.enter();
+    let _foreground = models.splitter.router.activity.enter();
     let dir = tempfile::tempdir().unwrap();
     let store = MemoryEngine::open(dir.path(), Options::default(), models.clone()).unwrap();
     let anchor = memory(
@@ -365,6 +366,7 @@ fn native_followup_recalls_target_summary_and_scores_only_the_new_records() {
         heads: &heads,
         revision: cursor.revision(),
         context: &context,
+        source_heads: &heads,
         distiller: None,
     };
     let question = "Which district did the colleague who introduced me to Alice move to?";
@@ -383,7 +385,12 @@ fn native_followup_recalls_target_summary_and_scores_only_the_new_records() {
         read: &read,
         intent: QueryIntent::Lookup,
     }
-    .run(&context.query(question), follow, &[prior])
+    .run(
+        &context.query(question),
+        follow,
+        &[prior],
+        &mut Default::default(),
+    )
     .unwrap();
     let ids: HashSet<_> = next.records.iter().map(|r| r.memory.id.as_str()).collect();
     assert_eq!(ids, HashSet::from(["summary", "name", "district"]));
@@ -679,7 +686,7 @@ fn native_rollup_survives_retraction_and_excludes_future_sessions_before_redisti
         );
         std::thread::sleep(Duration::from_millis(200));
     }
-    let _guard = ACTIVITY.enter();
+    let _guard = store.models.splitter.router.activity.enter();
     let cutoff = QueryContext {
         question_date: session_date("2025-06-01"),
         ..Default::default()

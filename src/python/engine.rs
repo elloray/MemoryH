@@ -1,4 +1,4 @@
-use super::{Write, mutations, python_error};
+use super::{Write, annotated, python_error};
 use crate::engine::{
     EmbeddingAdapter, EngineModels, EvidenceMode, FP16_MARKER, MemoryEngine, QueryContext,
     RerankAdapter,
@@ -17,14 +17,22 @@ use std::path::PathBuf;
 struct PythonAdapter {
     resource: ResourceKind,
     callback: Py<PyAny>,
+    marker: String,
+    dimension: usize,
+    yuanbao: bool,
+    probability: bool,
+    concurrency: usize,
 }
 
 impl EmbeddingAdapter for PythonAdapter {
     fn resource_kind(&self) -> ResourceKind {
         self.resource
     }
-    fn marker(&self) -> &'static str {
-        FP16_MARKER
+    fn marker(&self) -> &str {
+        &self.marker
+    }
+    fn dimension(&self) -> usize {
+        self.dimension
     }
     fn embed(&self, texts: &[&str], timeout: std::time::Duration) -> crate::Result<Vec<Vec<f32>>> {
         Python::try_attach(|py| -> PyResult<_> {
@@ -42,7 +50,17 @@ impl RerankAdapter for PythonAdapter {
         self.resource
     }
     fn is_yuanbao(&self) -> bool {
-        true
+        self.yuanbao
+    }
+    fn concurrency(&self) -> usize {
+        self.concurrency
+    }
+    fn calibration(&self) -> Option<crate::engine::ScoreCalibration> {
+        Some(if self.probability {
+            crate::engine::ScoreCalibration::Probability
+        } else {
+            crate::engine::ScoreCalibration::LogOdds
+        })
     }
     fn score(
         &self,
@@ -69,11 +87,10 @@ impl LlmAdapter for PythonAdapter {
     fn complete(&self, req: StructuredRequest<'_>) -> Result<Value, CompletionError> {
         let request = json!({"role":req.role.as_str(),"instruction":req.instruction,"input":req.input,
             "schema":req.schema.native(),"grammar":req.schema.grammar(),"max_tokens":req.max_tokens,"timeout_s":req.timeout.as_secs_f64()});
-        let output = Python::try_attach(|py| -> PyResult<String> {
-            let json = py.import("json")?;
-            let args = json.call_method1("loads", (request.to_string(),))?;
+        Python::try_attach(|py| -> PyResult<Value> {
+            let args = pythonize::pythonize(py, &request)?;
             let reply = self.callback.call1(py, (args,))?;
-            json.call_method1("dumps", (reply,))?.extract()
+            Ok(pythonize::depythonize(reply.bind(py))?)
         })
         .ok_or_else(|| CompletionError::failed("Python interpreter unavailable"))?
         .map_err(|err| {
@@ -84,8 +101,7 @@ impl LlmAdapter for PythonAdapter {
                     CompletionError::failed(err)
                 }
             })
-        })?;
-        serde_json::from_str(&output).map_err(CompletionError::failed)
+        })
     }
 }
 
@@ -103,7 +119,7 @@ impl PyMemoryEngine {
 #[pymethods]
 impl PyMemoryEngine {
     #[new]
-    #[pyo3(signature=(path,encoder,reranker,runtime,threads=4,*,callbacks=None))]
+    #[pyo3(signature=(path,encoder,reranker,runtime,threads=4,*,callbacks=None,cache_bytes=None,segment_bytes=None,embedding_space=None,embedding_dimension=1024,rerank_family="yuanbao",rerank_concurrency=1))]
     fn new(
         py: Python<'_>,
         path: PathBuf,
@@ -112,7 +128,38 @@ impl PyMemoryEngine {
         runtime: PathBuf,
         threads: usize,
         callbacks: Option<&Bound<'_, PyDict>>,
+        cache_bytes: Option<usize>,
+        segment_bytes: Option<u64>,
+        embedding_space: Option<String>,
+        embedding_dimension: usize,
+        rerank_family: &str,
+        rerank_concurrency: usize,
     ) -> PyResult<Self> {
+        let mut options = Options::default();
+        if let Some(size) = cache_bytes {
+            options.cache_bytes = size;
+        }
+        if let Some(size) = segment_bytes {
+            options.segment_bytes = size;
+        }
+        if embedding_dimension == 0 || (embedding_dimension != 1024 && embedding_space.is_none()) {
+            return Err(PyValueError::new_err(
+                "set a positive dimension and an embedding_space for a custom space",
+            ));
+        }
+        let (yuanbao, probability) = match rerank_family {
+            "yuanbao" => (true, false),
+            "log_odds" => (false, false),
+            "probability" => (false, true),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "expected yuanbao, log_odds or probability",
+                ));
+            }
+        };
+        if !(1..=64).contains(&rerank_concurrency) {
+            return Err(PyValueError::new_err("rerank_concurrency must be 1..64"));
+        }
         let (mut embedding, mut rerank) = (None, None);
         let mut overrides = Vec::new();
         let mut default = None;
@@ -127,7 +174,15 @@ impl PyMemoryEngine {
             if !callback.bind(py).is_callable() {
                 return Err(PyValueError::new_err("expected a callable adapter"));
             }
-            let adapter = PythonAdapter { resource, callback };
+            let adapter = PythonAdapter {
+                resource,
+                callback,
+                marker: embedding_space.as_deref().unwrap_or(FP16_MARKER).into(),
+                dimension: embedding_dimension,
+                yuanbao,
+                probability,
+                concurrency: rerank_concurrency,
+            };
             match name.as_str() {
                 "embedding" => {
                     embedding =
@@ -155,31 +210,80 @@ impl PyMemoryEngine {
             for (role, adapter) in overrides {
                 router = router.with_role(role, adapter);
             }
-            MemoryEngine::open(path, Options::default(), models.with_llm_router(router))
+            MemoryEngine::open(path, options, models.with_llm_router(router))
                 .map(|store| Self(Some(store)))
         })
         .map_err(python_error)
     }
-    fn apply(&self, py: Python<'_>, records: Vec<Write>) -> PyResult<u64> {
+    #[pyo3(signature=(records,*,metadata=None))]
+    fn apply(
+        &self,
+        py: Python<'_>,
+        records: Vec<Write>,
+        metadata: Option<&Bound<'_, pyo3::types::PyList>>,
+    ) -> PyResult<u64> {
+        let ops = annotated(records, metadata)?;
         let store = self.store()?;
-        py.detach(|| store.apply(&mutations(records)))
-            .map_err(python_error)
+        py.detach(|| store.apply(&ops)).map_err(python_error)
     }
+    #[pyo3(signature=(records,*,metadata=None))]
+    fn ingest(
+        &self,
+        py: Python<'_>,
+        records: Vec<Write>,
+        metadata: Option<&Bound<'_, pyo3::types::PyList>>,
+    ) -> PyResult<u64> {
+        let ops = annotated(records, metadata)?;
+        let store = self.store()?;
+        py.detach(|| store.ingest(&ops)).map_err(python_error)
+    }
+
+    fn get_at(&self, py: Python<'_>, key: &str, revision: u64) -> PyResult<Option<Py<PyDict>>> {
+        let store = self.store()?;
+        py.detach(|| store.get_at(key, revision))
+            .map_err(python_error)?
+            .map(|r| {
+                let d = PyDict::new(py);
+                d.set_item("id", r.memory.id)?;
+                d.set_item("key", r.memory.key)?;
+                d.set_item("source", r.memory.source)?;
+                d.set_item("metadata", pythonize::pythonize(py, &r.memory.meta)?)?;
+                d.set_item("body", r.memory.body)?;
+                d.set_item("revision", r.revision)?;
+                d.set_item("supersedes", r.supersedes)?;
+                Ok(d.unbind())
+            })
+            .transpose()
+    }
+
+    fn history(&self, py: Python<'_>, key: &str) -> PyResult<Vec<(u64, Option<String>)>> {
+        let store = self.store()?;
+        py.detach(|| {
+            store
+                .history(key)
+                .map(|h| h.into_iter().map(|v| (v.revision, v.id)).collect())
+        })
+        .map_err(python_error)
+    }
+
     fn retract(&self, py: Python<'_>, key: String, expected_id: String) -> PyResult<u64> {
         let store = self.store()?;
         py.detach(|| store.apply(&[Mutation::Retract { key, expected_id }]))
             .map_err(python_error)
     }
-    #[pyo3(signature=(question,k=None,*,question_date=None))]
+    #[pyo3(signature=(question,k=None,*,question_date=None, namespace=None, tags=None, as_of_ms=None))]
     fn search(
         &self,
         py: Python<'_>,
         question: &str,
         k: Option<usize>,
         question_date: Option<&str>,
+        namespace: Option<String>,
+        tags: Option<Vec<String>>,
+        as_of_ms: Option<i64>,
     ) -> PyResult<Vec<(String, String, String)>> {
         let store = self.store()?;
-        let context = dated_context(question_date)?;
+        let context = dated_context(question_date, namespace, tags, as_of_ms)?;
         py.detach(|| {
             store
                 .retrieve_profiled_with_context(question, k, &context)
@@ -194,7 +298,7 @@ impl PyMemoryEngine {
         .map_err(python_error)
     }
     /// Budgeted reader evidence with immutable source and anchor IDs.
-    #[pyo3(signature=(question,k=None,*,question_date=None,hybrid=false))]
+    #[pyo3(signature=(question,k=None,*,question_date=None,hybrid=false, namespace=None,tags=None,as_of_ms=None))]
     fn search_blocks(
         &self,
         py: Python<'_>,
@@ -202,9 +306,12 @@ impl PyMemoryEngine {
         k: Option<usize>,
         question_date: Option<&str>,
         hybrid: bool,
+        namespace: Option<String>,
+        tags: Option<Vec<String>>,
+        as_of_ms: Option<i64>,
     ) -> PyResult<Vec<Py<PyDict>>> {
         let store = self.store()?;
-        let context = dated_context(question_date)?;
+        let context = dated_context(question_date, namespace, tags, as_of_ms)?;
         let mode = if hybrid {
             EvidenceMode::Hybrid
         } else {
@@ -236,12 +343,22 @@ impl PyMemoryEngine {
     }
 }
 
-fn dated_context(date: Option<&str>) -> PyResult<QueryContext> {
+fn dated_context(
+    date: Option<&str>,
+    namespace: Option<String>,
+    tags: Option<Vec<String>>,
+    as_of_ms: Option<i64>,
+) -> PyResult<QueryContext> {
     let question_date = date
         .map(|s| session_date(s).ok_or_else(|| PyValueError::new_err("invalid question_date")))
         .transpose()?;
     Ok(QueryContext {
         question_date,
+        filter: crate::MemoryFilter {
+            namespace,
+            tags: tags.unwrap_or_default(),
+        },
+        as_of_ms,
         ..Default::default()
     })
 }

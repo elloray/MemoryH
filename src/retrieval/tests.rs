@@ -8,6 +8,7 @@ mod context_tests {
 
     fn put(id: &str, key: &str, body: &str) -> Mutation {
         Mutation::Put(Memory {
+            meta: None,
             id: id.into(),
             key: key.into(),
             body: body.into(),
@@ -162,7 +163,7 @@ mod lexical_tests {
         );
         let personal = |index: &RetrievalIndex| {
             index
-                .lexical_scores_matching("studio", 1, |n| index.user_turns.contains(&n))
+                .lexical_scores_matching("studio", 1, |n| index.user_turns.has(n))
                 .unwrap()
                 .into_iter()
                 .map(|(id, _)| id.to_owned())
@@ -212,8 +213,8 @@ mod candidate_tests {
             let native = ScannVectors::build(
                 &lib,
                 index
-                    .vector_entries()
-                    .map(|(id, v)| (index.documents[id].number, v)),
+                    .vector_entries(&Default::default())
+                    .map(|(id, v)| (index.document(id).unwrap().number, v)),
                 1024,
             )
             .unwrap()
@@ -232,7 +233,9 @@ mod candidate_tests {
                 let ids = native.search(query, 128).unwrap();
                 let native_elapsed = time.elapsed();
                 for (id, score) in &ids {
-                    let row = index.vector(&index.documents[&index.names[id]]).unwrap();
+                    let row = index
+                        .vector(index.document(&index.names[id]).unwrap())
+                        .unwrap();
                     assert!((score - f64::from(dot(&row, query))).abs() < 1e-5);
                 }
                 // FP32 implementations may exchange numerically tied neighbors.
@@ -273,8 +276,8 @@ mod candidate_tests {
             ScannVectors::build(
                 &lib,
                 index
-                    .vector_entries()
-                    .map(|(id, v)| (index.documents[id].number, v)),
+                    .vector_entries(&Default::default())
+                    .map(|(id, v)| (index.document(id).unwrap().number, v)),
                 2,
             )
             .unwrap()

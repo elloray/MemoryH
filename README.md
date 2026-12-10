@@ -97,6 +97,7 @@ fn main() -> memoryh::Result<()> {
         key: "prefs.coffee".into(),
         source: "2026-06-01 对话".into(),
         body: "美式加冰，不加奶".into(),
+        ..Memory::default()
     })])?;
     store.apply(&[Mutation::Replace {
         expected_id: "coffee-v1".into(),
@@ -105,6 +106,7 @@ fn main() -> memoryh::Result<()> {
             key: "prefs.coffee".into(),
             source: "2026-06-15 对话".into(),
             body: "最近改成热拿铁，换无糖燕麦奶".into(),
+            ..Memory::default()
         },
     }])?;
 

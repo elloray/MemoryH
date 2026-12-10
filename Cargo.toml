@@ -14,7 +14,7 @@ crate-type = ["rlib", "cdylib"]
 [features]
 engine = ["inference", "dep:rayon", "dep:ureq", "dep:serde_json", "dep:libloading", "dep:time", "dep:url", "dep:httpdate", "dep:unicode-segmentation"]
 inference = ["dep:ort", "dep:tokenizers"]
-python = ["dep:pyo3"]
+python = ["dep:pyo3", "dep:pythonize"]
 
 [dependencies]
 crc32fast = "1.5"
@@ -39,6 +39,8 @@ bytemuck = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 bincode = "1.3"
 tempfile = "3"
+pythonize = { version = "0.27", optional = true }
+elsa = "1.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

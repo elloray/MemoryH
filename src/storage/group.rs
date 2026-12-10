@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use super::format::encode_batch;
-use super::{RecordLocation, RecordReader, Store};
+use super::{Locations, RecordReader, Store};
 use crate::{Error, Mutation, Query, Record, Result, SearchMethod, SearchOptions};
 
 const MAX_REQUESTS: usize = 64;
@@ -21,17 +21,18 @@ struct Shared {
     store: Mutex<Store>,
     queue: Mutex<Queue>,
     committed: RwLock<Option<Committed>>,
-    reader: Arc<Mutex<RecordReader>>,
+    reader: Arc<RecordReader>,
 }
 
 struct Committed {
     revision: u64,
     #[cfg(feature = "engine")]
     cursor: crate::RevisionCursor,
-    heads: im::HashMap<String, String>,
+    heads: super::Heads,
     #[cfg(feature = "engine")]
+    query_heads: super::Heads,
     retrieval: Arc<crate::retrieval::RetrievalIndex>,
-    locations: im::HashMap<String, RecordLocation>,
+    locations: Locations,
 }
 
 impl Committed {
@@ -46,6 +47,12 @@ impl Committed {
             },
             heads: store.index.heads.clone(),
             #[cfg(feature = "engine")]
+            query_heads: store
+                .index
+                .query_heads
+                .as_ref()
+                .unwrap_or(&store.index.heads)
+                .clone(),
             retrieval: store.index.retrieval.clone(),
             locations: store.index.by_id.clone(),
         })
@@ -223,21 +230,23 @@ impl SharedStore {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
-        let record = {
-            let guard = self.inner.committed.read().unwrap();
-            let committed = guard.as_ref().ok_or(Error::RecoveryRequired)?;
-            committed
-                .heads
-                .get(key)
-                .map(|id| (id.clone(), committed.locations[id]))
+        let (heads, locations) = {
+            let committed = self.inner.committed.read().unwrap();
+            let snapshot = committed.as_ref().ok_or(Error::RecoveryRequired)?;
+            (snapshot.heads.clone(), snapshot.locations.clone())
         };
-        record
-            .map(|(id, at)| self.inner.reader.lock().unwrap().load(&id, at))
+        heads
+            .get(key)
+            .map(|id| {
+                self.inner
+                    .reader
+                    .load(id, locations.get(id).expect("indexed head"))
+            })
             .transpose()
     }
 
     pub fn get_by_id(&self, id: &str) -> Result<Option<Record>> {
-        let location = self
+        let locations = self
             .inner
             .committed
             .read()
@@ -245,10 +254,10 @@ impl SharedStore {
             .as_ref()
             .ok_or(Error::RecoveryRequired)?
             .locations
+            .clone();
+        locations
             .get(id)
-            .copied();
-        location
-            .map(|at| self.inner.reader.lock().unwrap().load(id, at))
+            .map(|at| self.inner.reader.load(id, at))
             .transpose()
     }
 
@@ -258,12 +267,23 @@ impl SharedStore {
         options: &SearchOptions,
         method: SearchMethod,
     ) -> Result<Vec<Record>> {
-        let ids = self.read(|store| store.retrieve_ids(queries, options, method))?;
+        self.retrieve_filtered(queries, options, method, &Default::default())
+    }
+
+    pub fn retrieve_filtered(
+        &self,
+        queries: &[Query<'_>],
+        options: &SearchOptions,
+        method: SearchMethod,
+        filter: &crate::MemoryFilter,
+    ) -> Result<Vec<Record>> {
+        let ids = self
+            .retrieval_snapshot()?
+            .retrieve_ids(queries, options, method, filter)?;
         self.recalled_records(&ids)
     }
 
-    #[cfg(feature = "engine")]
-    pub(crate) fn retrieval_snapshot(&self) -> Result<Arc<crate::RetrievalIndex>> {
+    pub(crate) fn retrieval_snapshot(&self) -> Result<Arc<crate::retrieval::RetrievalIndex>> {
         self.inner
             .committed
             .read()
@@ -277,14 +297,28 @@ impl SharedStore {
     pub(crate) fn retrieval_with_heads(
         &self,
     ) -> Result<(
-        Arc<crate::RetrievalIndex>,
-        im::HashMap<String, String>,
+        Arc<crate::retrieval::RetrievalIndex>,
+        super::Heads,
+        crate::RevisionCursor,
+    )> {
+        let (index, query, _, cursor) = self.retrieval_directories()?;
+        Ok((index, query, cursor))
+    }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn retrieval_directories(
+        &self,
+    ) -> Result<(
+        Arc<crate::retrieval::RetrievalIndex>,
+        super::Heads,
+        super::Heads,
         crate::RevisionCursor,
     )> {
         let guard = self.inner.committed.read().unwrap();
         let snapshot = guard.as_ref().ok_or(Error::RecoveryRequired)?;
         Ok((
             snapshot.retrieval.clone(),
+            snapshot.query_heads.clone(),
             snapshot.heads.clone(),
             snapshot.cursor,
         ))
@@ -311,24 +345,36 @@ impl SharedStore {
             .ok_or(Error::RecoveryRequired)?
             .locations
             .clone();
-        let mut reader = self.inner.reader.lock().unwrap();
+        let reader = &self.inner.reader;
         let mut records = vec![None; ids.len()];
         let mut misses = Vec::new();
         for (i, id) in ids.iter().enumerate() {
             let at = locations
                 .get(id)
                 .ok_or_else(|| Error::Corrupt(format!("missing recalled record {id}")))?;
-            if reader.cache.contains(id) {
-                records[i] = reader.cache.get(id);
+            if let Some(record) = reader.cache.shard(id).lock().unwrap().get(id) {
+                records[i] = Some(record);
             } else {
-                misses.push((i, *at));
+                misses.push((i, at));
             }
         }
         misses.sort_unstable_by_key(|(_, at)| at.location);
         for (i, at) in misses {
-            records[i] = Some(reader.load(&ids[i], at)?);
+            records[i] = Some(reader.load_miss(&ids[i], at)?);
         }
         Ok(records.into_iter().map(Option::unwrap).collect())
+    }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn directory(&self) -> Result<std::path::PathBuf> {
+        self.read(|store| Ok(store.log.directory().to_owned()))
+    }
+
+    pub fn get_at(&self, key: &str, revision: u64) -> Result<Option<Record>> {
+        self.read(|store| store.get_at(key, revision))
+    }
+    pub fn history(&self, key: &str) -> Result<Vec<crate::Version>> {
+        self.read(|store| Ok(store.history(key)?.to_vec()))
     }
 
     pub fn data_syncs(&self) -> Result<u64> {
@@ -374,6 +420,7 @@ mod tests {
 
     fn put(id: &str, key: &str) -> Mutation {
         Mutation::Put(Memory {
+            meta: None,
             id: id.into(),
             key: key.into(),
             source: "test".into(),
@@ -561,6 +608,7 @@ mod tests {
         let replace = Mutation::Replace {
             expected_id: "v1".into(),
             memory: Memory {
+                meta: None,
                 id: "v2".into(),
                 key: "k".into(),
                 source: "corrected".into(),

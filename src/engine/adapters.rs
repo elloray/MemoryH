@@ -23,7 +23,14 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(60);
 const BATCH: usize = 128;
 
 pub trait EmbeddingAdapter: Send + Sync {
-    fn marker(&self) -> &'static str;
+    fn marker(&self) -> &str;
+    fn dimension(&self) -> usize {
+        DIMENSION
+    }
+    /// Override when a host tokenizer must truncate remote inputs.
+    fn prepare_input<'a>(&self, text: &'a str) -> Result<&'a str> {
+        Ok(text)
+    }
     fn resource_kind(&self) -> ResourceKind;
     fn embed(&self, texts: &[&str], timeout: Duration) -> Result<Vec<Vec<f32>>>;
     fn embed_queries(&self, queries: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>> {
@@ -38,6 +45,7 @@ pub struct RerankBatch<'a, 'doc> {
     pub pairs: &'a [(&'a str, usize)],
     pub document: &'a dyn Fn(usize) -> &'doc str,
     pub(super) keywords: &'a [String],
+    pub(super) whole_documents: &'a std::cell::Cell<Vec<bool>>,
     pub(super) extra_windows: &'a std::cell::Cell<usize>,
     pub(super) cache: Option<(&'a TokenCache, &'a [Option<DocKey>])>,
 }
@@ -49,9 +57,49 @@ impl<'a, 'doc> RerankBatch<'a, 'doc> {
             .collect()
     }
 }
+/// Map provider scores onto the log-odds scale used for evidence thresholds.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum ScoreCalibration {
+    #[default]
+    LogOdds,
+    Probability,
+    /// (raw - midpoint) / scale; scale must be finite and positive.
+    Linear {
+        midpoint: f32,
+        scale: f32,
+    },
+}
+
+impl ScoreCalibration {
+    pub(super) fn apply(self, raw: f32) -> Result<f32> {
+        let score = match self {
+            Self::LogOdds => raw,
+            Self::Probability if (0.0..=1.0).contains(&raw) => {
+                let p = raw.clamp(1e-6, 1. - 1e-6);
+                p.ln() - (-p).ln_1p()
+            }
+            Self::Linear { midpoint, scale } if scale.is_finite() && scale > 0. => {
+                (raw - midpoint) / scale
+            }
+            _ => return Err(inference_error("invalid rerank calibration or probability")),
+        };
+        if !score.is_finite() {
+            return Err(inference_error("non-finite calibrated score"));
+        }
+        Ok(score)
+    }
+}
+
 pub trait RerankAdapter: Send + Sync {
     fn resource_kind(&self) -> ResourceKind;
     fn is_yuanbao(&self) -> bool;
+    /// Opt in to confidence-based gating for other model families.
+    fn calibration(&self) -> Option<ScoreCalibration> {
+        self.is_yuanbao().then_some(ScoreCalibration::LogOdds)
+    }
+    fn concurrency(&self) -> usize {
+        1
+    }
     /// Scores in submission order. Yuanbao adapters return yes minus no logits.
     fn score(
         &self,
@@ -66,18 +114,21 @@ pub trait RerankAdapter: Send + Sync {
         batch: RerankBatch<'_, '_>,
         timeout: Duration,
     ) -> Result<Vec<f32>> {
+        batch.whole_documents.set(vec![true; batch.pairs.len()]);
         self.score(instruction, &batch.texts(), timeout)
     }
 }
 
-pub(super) fn vectors(rows: Vec<Vec<f32>>, count: usize) -> Result<Vec<Vec<f32>>> {
+pub(super) fn vectors(rows: Vec<Vec<f32>>, count: usize, dim: usize) -> Result<Vec<Vec<f32>>> {
     if rows.len() != count {
         return Err(inference_error("embedding row count mismatch"));
     }
     rows.into_iter()
         .map(|mut r| {
-            if r.len() != DIMENSION {
-                return Err(inference_error("expected 1024 embedding coordinates"));
+            if r.len() != dim || dim == 0 {
+                return Err(inference_error(
+                    "embedding dimension does not match adapter",
+                ));
             }
             let norm = r.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
             if norm == 0. || !norm.is_finite() {
@@ -177,15 +228,31 @@ fn ordered<T>(rows: impl IntoIterator<Item = (usize, T)>, count: usize) -> Resul
         .collect()
 }
 
-pub struct HttpEmbeddingAdapter(Endpoint);
+pub struct HttpEmbeddingAdapter(Endpoint, String, usize);
 impl HttpEmbeddingAdapter {
     pub fn new(base: &str, model: &str, api_key: Option<&str>) -> Result<Self> {
-        Ok(Self(Endpoint::new(base, model, api_key, "embeddings")?))
+        Ok(Self(
+            Endpoint::new(base, model, api_key, "embeddings")?,
+            FP16_MARKER.to_owned(),
+            DIMENSION,
+        ))
+    }
+    /// Bind an immutable model/precision identity and its output dimension to the store.
+    pub fn with_space(mut self, marker: impl Into<String>, dimension: usize) -> Result<Self> {
+        if dimension == 0 {
+            return Err(inference_error("embedding dimension must be positive"));
+        }
+        self.1 = marker.into();
+        self.2 = dimension;
+        Ok(self)
     }
 }
 impl EmbeddingAdapter for HttpEmbeddingAdapter {
-    fn marker(&self) -> &'static str {
-        FP16_MARKER
+    fn marker(&self) -> &str {
+        &self.1
+    }
+    fn dimension(&self) -> usize {
+        self.2
     }
     fn resource_kind(&self) -> ResourceKind {
         ResourceKind::RemoteApi
@@ -212,7 +279,7 @@ impl EmbeddingAdapter for HttpEmbeddingAdapter {
                 reply.data.into_iter().map(|r| (r.index, r.embedding)),
                 batch.len(),
             )?;
-            out.extend(vectors(rows, batch.len())?);
+            out.extend(vectors(rows, batch.len(), self.dimension())?);
         }
         Ok(out)
     }
@@ -227,7 +294,8 @@ pub enum RerankDialect {
 pub struct HttpRerankAdapter {
     endpoint: Endpoint,
     dialect: RerankDialect,
-    prompt: Preparer,
+    prompt: Option<Preparer>,
+    concurrency: usize,
 }
 impl HttpRerankAdapter {
     pub fn new(
@@ -246,7 +314,12 @@ impl HttpRerankAdapter {
                 if probability { "rerank" } else { "completions" },
             )?,
             dialect,
-            prompt: Preparer::load(tokenizer_dir, MEMORY_INSTRUCTION)?.0,
+            prompt: if !probability || tokenizer_dir.join("tokenizer.json").try_exists()? {
+                Some(Preparer::load(tokenizer_dir, MEMORY_INSTRUCTION)?.0)
+            } else {
+                None
+            },
+            concurrency: super::positive_setting("MEMORYH_RERANKER_INSTANCES", 2)?.min(64),
         })
     }
     fn completions(
@@ -356,11 +429,17 @@ impl HttpRerankAdapter {
     }
 }
 impl RerankAdapter for HttpRerankAdapter {
+    fn calibration(&self) -> Option<ScoreCalibration> {
+        Some(ScoreCalibration::LogOdds)
+    }
+    fn concurrency(&self) -> usize {
+        self.concurrency
+    }
     fn resource_kind(&self) -> ResourceKind {
         ResourceKind::RemoteApi
     }
     fn is_yuanbao(&self) -> bool {
-        true
+        self.prompt.is_some()
     }
     fn score(
         &self,
@@ -381,6 +460,7 @@ impl RerankAdapter for HttpRerankAdapter {
                 cache: None,
                 keywords: &[],
                 extra_windows: &std::cell::Cell::new(0),
+                whole_documents: &std::cell::Cell::default(),
             },
             timeout,
         )
@@ -392,13 +472,25 @@ impl RerankAdapter for HttpRerankAdapter {
         timeout: Duration,
     ) -> Result<Vec<f32>> {
         let start = Instant::now();
-        let prepared = self.prompt.prepare(
+        if self.dialect == RerankDialect::RerankScore && instruction != MEMORY_INSTRUCTION {
+            return Err(inference_error(
+                "the probability endpoint must be deployed with the MemoryH task instruction",
+            ));
+        }
+        let Some(prompt) = &self.prompt else {
+            batch.whole_documents.set(vec![true; batch.pairs.len()]);
+            return self.probabilities(&batch.texts(), start, timeout);
+        };
+        let prepared = prompt.prepare(
             instruction,
             batch.keywords,
             batch.pairs,
             batch.document,
             batch.cache,
         )?;
+        batch
+            .whole_documents
+            .set(prepared.whole_documents(batch.pairs.len()));
         let scores = match self.dialect {
             RerankDialect::RerankScore if instruction == MEMORY_INSTRUCTION => {
                 let rows = prepared.text_rows(&batch);
@@ -413,12 +505,7 @@ impl RerankAdapter for HttpRerankAdapter {
                     "the probability endpoint must be deployed with the MemoryH task instruction",
                 ));
             }
-            _ => self.completions(
-                self.prompt.decision_ids()?,
-                prepared.prompts(),
-                start,
-                timeout,
-            )?,
+            _ => self.completions(prompt.decision_ids()?, prepared.prompts(), start, timeout)?,
         };
         batch.extra_windows.set(prepared.extra_owners.len());
         Ok(super::yuanbao::pool(scores, &prepared.extra_owners))
@@ -458,11 +545,20 @@ fn settings(role: &str) -> Result<Option<Settings>> {
 pub(super) fn embedding_from_env() -> Result<Option<Arc<dyn EmbeddingAdapter>>> {
     settings("EMBED")?
         .map(|s| {
-            Ok(Arc::new(HttpEmbeddingAdapter::new(
-                &s.base,
-                &s.model,
-                s.key.as_deref(),
-            )?) as _)
+            let mut adapter = HttpEmbeddingAdapter::new(&s.base, &s.model, s.key.as_deref())?;
+            if let Some(marker) = std::env::var_os("MEMORYH_EMBED_SPACE") {
+                adapter = adapter.with_space(
+                    marker
+                        .into_string()
+                        .map_err(|_| inference_error("invalid embedding space"))?,
+                    super::positive_setting("MEMORYH_EMBED_DIMENSION", DIMENSION)?,
+                )?;
+            } else if std::env::var_os("MEMORYH_EMBED_DIMENSION").is_some() {
+                return Err(inference_error(
+                    "set MEMORYH_EMBED_SPACE with MEMORYH_EMBED_DIMENSION",
+                ));
+            }
+            Ok(Arc::new(adapter) as _)
         })
         .transpose()
 }

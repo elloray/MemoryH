@@ -1,8 +1,9 @@
 //! Only SQ8 codes stay resident. Upper bounds include the quantization residual
 //! of both operands, so any row that could tie the exact top K is rescored.
-use super::{Neighbor, WalBlock};
+use super::{Neighbor, Values};
 use std::collections::BinaryHeap;
 
+#[derive(Clone)]
 struct Scale {
     step: f64,
     norm: f64,
@@ -42,10 +43,59 @@ fn code_dot(a: &[i8], b: &[i8]) -> i32 {
     if std::arch::is_aarch64_feature_detected!("dotprod") {
         return unsafe { neon_dot(a, b) };
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512vnni")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            return unsafe { vnni_dot(a, b) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { avx2_dot(a, b) };
+        }
+    }
+    scalar_dot(a, b)
+}
+
+fn scalar_dot(a: &[i8], b: &[i8]) -> i32 {
     a.iter()
         .zip(b)
         .map(|(&x, &y)| i32::from(x) * i32::from(y))
         .sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_dot(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_si256();
+    let (mut x, mut y) = (a.chunks_exact(16), b.chunks_exact(16));
+    for (l, r) in x.by_ref().zip(y.by_ref()) {
+        let left = _mm256_cvtepi8_epi16(unsafe { _mm_loadu_si128(l.as_ptr().cast()) });
+        let right = _mm256_cvtepi8_epi16(unsafe { _mm_loadu_si128(r.as_ptr().cast()) });
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(left, right));
+    }
+    let lanes: [i32; 8] = unsafe { std::mem::transmute(acc) };
+    lanes.iter().sum::<i32>() + scalar_dot(x.remainder(), y.remainder())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512vnni,avx512bw")]
+unsafe fn vnni_dot(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm512_setzero_si512();
+    let bias = _mm512_set1_epi8(i8::MIN);
+    let mut correction = _mm512_setzero_si512();
+    let (mut x, mut y) = (a.chunks_exact(64), b.chunks_exact(64));
+    for (l, r) in x.by_ref().zip(y.by_ref()) {
+        let left = unsafe { _mm512_loadu_si512(l.as_ptr().cast()) };
+        let right = unsafe { _mm512_loadu_si512(r.as_ptr().cast()) };
+        // dpbusd uses unsigned bytes on the left. Subtract the bias times the right row.
+        acc = _mm512_dpbusd_epi32(acc, _mm512_xor_si512(left, bias), right);
+        correction = _mm512_dpbusd_epi32(correction, bias, right);
+    }
+    _mm512_reduce_add_epi32(_mm512_sub_epi32(acc, correction))
+        + scalar_dot(x.remainder(), y.remainder())
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -70,21 +120,33 @@ unsafe fn neon_dot(a: &[i8], b: &[i8]) -> i32 {
             .sum::<i32>()
 }
 
+#[derive(Clone)]
 pub(super) struct Codes {
     rows: Vec<i8>,
     scales: Vec<Scale>,
 }
 impl Codes {
-    pub(super) fn new(w: &WalBlock) -> Self {
-        let mut rows = Vec::with_capacity(w.dim * w.rows.len());
-        let scales = (0..w.rows.len())
-            .map(|i| encode(&w.row(i), &mut rows))
+    pub(super) fn new(values: &Values, dim: usize, count: usize) -> Self {
+        let mut rows = Vec::with_capacity(dim * count);
+        let scales = (0..count)
+            .map(|i| encode(&values.row(i, dim), &mut rows))
             .collect();
         Self { rows, scales }
     }
+
+    pub(super) fn append(&mut self, slot: usize, vector: &[f32]) {
+        self.rows.resize(slot * vector.len(), 0);
+        self.scales.resize_with(slot, || Scale {
+            step: 1.,
+            norm: 0.,
+            residual: 0.,
+        });
+        self.scales.push(encode(vector, &mut self.rows));
+    }
     pub(super) fn search<'a>(
         &self,
-        w: &WalBlock,
+        values: &Values,
+        dim: usize,
         id_at: impl Fn(usize) -> Option<&'a str>,
         approx: &[Query],
         exact: &[&[f32]],
@@ -92,19 +154,19 @@ impl Codes {
         heaps: &mut [BinaryHeap<Neighbor<'a>>],
     ) {
         for ((q, original), heap) in approx.iter().zip(exact).zip(heaps) {
-            for (i, (row, s)) in self.rows.chunks_exact(w.dim).zip(&self.scales).enumerate() {
+            for (i, (row, s)) in self.rows.chunks_exact(dim).zip(&self.scales).enumerate() {
                 let dot = code_dot(row, &q.codes);
                 let estimate = f64::from(dot) * s.step * q.scale.step;
                 let error = s.residual * q.scale.norm
                     + (s.norm + s.residual) * q.scale.residual
-                    + 2. * w.dim as f64 * f64::from(f32::EPSILON) * s.norm * q.scale.norm;
+                    + 2. * dim as f64 * f64::from(f32::EPSILON) * s.norm * q.scale.norm;
                 if heap.len() == k && estimate + error < f64::from(heap.peek().unwrap().score) {
                     continue;
                 }
                 let Some(id) = id_at(i) else {
                     continue;
                 };
-                let score = crate::retrieval::dot(original, &w.row(i));
+                let score = crate::retrieval::dot(original, &values.row(i, dim));
                 let hit = Neighbor { id, score };
                 if heap.len() < k {
                     heap.push(hit);
@@ -156,7 +218,9 @@ mod tests {
                 let Values::Wal(w) = &block.values else {
                     panic!("expected WAL-backed fixture")
                 };
-                let codes = w.quantized.get_or_init(|| super::Codes::new(w));
+                let codes = block.quantized.get_or_init(|| {
+                    Arc::new(super::Codes::new(&block.values, w.dim, w.rows.len()))
+                });
                 bytes += codes.rows.len() + codes.scales.len() * size_of::<super::Scale>();
             }
         }
@@ -217,6 +281,7 @@ mod tests {
                 .iter()
                 .map(|id| {
                     Mutation::Put(Memory {
+                        meta: None,
                         id: id.clone(),
                         key: id.clone(),
                         body: "test".into(),
@@ -258,9 +323,13 @@ mod tests {
                     assert_eq!((&hit.id, hit.score), (id, f64::from(score)));
                 }
             }
-            assert!(index.vectors.blocks.values().all(
-                |b| matches!(&b.values,super::super::Values::Wal(w) if w.quantized.get().is_some())
-            ));
+            assert!(
+                index
+                    .vectors
+                    .blocks
+                    .values()
+                    .all(|block| block.quantized.get().is_some())
+            );
         };
         check(&store);
         drop(store);

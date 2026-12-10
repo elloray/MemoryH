@@ -8,7 +8,7 @@ use std::{
     collections::BTreeSet,
     path::Path,
     sync::{
-        Arc, LazyLock, Mutex, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -45,6 +45,17 @@ fn decode<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
     serde_json::from_str(s).map_err(|e| Error::Corrupt(e.to_string()))
 }
 
+fn inventory_ids(record: &Record) -> Result<Vec<String>> {
+    if !record.memory.body.is_empty() {
+        return decode(&record.memory.body);
+    }
+    // Legacy pages predate the ID directory. Skip each JSON value without
+    // materializing nested atom strings or evidence lists.
+    let directory: std::collections::BTreeMap<String, serde::de::IgnoredAny> =
+        decode(&record.memory.source)?;
+    Ok(directory.into_keys().collect())
+}
+
 fn upsert(
     db: &mut Store,
     key: &str,
@@ -53,6 +64,7 @@ fn upsert(
     body: String,
 ) -> Result<Mutation> {
     let memory = Memory {
+        meta: None,
         key: key.into(),
         id: format!("{key}@{version}"),
         source,
@@ -88,7 +100,6 @@ impl Default for ForegroundState {
 }
 
 const IDLE_GRACE: Duration = Duration::from_millis(350);
-pub(in crate::engine) static ACTIVITY: LazyLock<Activity> = LazyLock::new(Activity::default);
 
 impl Activity {
     pub(in crate::engine) fn enter(&self) -> Foreground<'_> {
@@ -166,24 +177,26 @@ impl Window {
     fn source_ids(
         &self,
         raw: &crate::RetrievalIndex,
-        heads: &im::HashMap<String, String>,
+        heads: &crate::storage::Heads,
     ) -> Vec<String> {
         let Some(bucket) = self.core else {
-            return heads.get(&self.session).cloned().into_iter().collect();
+            return heads
+                .get(&self.session)
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
         };
         let start = bucket * STRIDE;
         let mut has_core = false;
         let ids = raw
-            .context
-            .sessions
-            .keys_in_window(
+            .session_window(
                 &self.session,
                 start.saturating_sub(OVERLAP),
                 start.saturating_add(STRIDE - 1),
             )
-            .filter_map(|(n, key)| {
+            .map(|(n, id)| {
                 has_core |= n >= start;
-                heads.get(key).cloned()
+                id.to_owned()
             })
             .collect();
         if has_core { ids } else { Vec::new() }
@@ -191,10 +204,16 @@ impl Window {
 
     fn prefix(&self) -> String {
         let core = self.core.map_or_else(|| "single".into(), |n| n.to_string());
-        format!(
-            "__derived__/summary/{core}/{}/",
-            self.session.replace('%', "%25").replace('/', "%2F")
-        )
+        let escape = |s: &str| {
+            s.replace('%', "%25")
+                .replace('/', "%2F")
+                .replace('\0', "%00")
+        };
+        let session = match self.session.strip_prefix(crate::metadata::PREFIX) {
+            Some(scoped) => format!("scoped/{}", escape(scoped)),
+            None => escape(&self.session),
+        };
+        format!("__derived__/summary/{core}/{session}/")
     }
 }
 
@@ -239,6 +258,8 @@ struct Pass {
     after: Option<Window>,
     #[serde(default)]
     inventory: bool,
+    #[serde(default)]
+    canonical_turns: bool,
 }
 impl Pass {
     fn covers(&self, window: &Window, revision: u64) -> bool {
@@ -266,11 +287,12 @@ impl State {
         dir: &Path,
         source: &SharedStore,
         marker: &str,
+        dimension: usize,
         tokenizer: Option<&crate::engine::yuanbao::CardTokenizer>,
     ) -> Result<Self> {
         let side = dir.join(".memoryh-views-v2");
         let mut db = Store::open(&side, Options::default())?;
-        bind_model(&side, &db, marker)?;
+        bind_model(&side, &db, marker, dimension)?;
         let progress = db
             .get(PROGRESS)?
             .map(|r| decode::<Pass>(&r.memory.source))
@@ -280,16 +302,16 @@ impl State {
             .get(TARGET)?
             .map(|r| decode::<Pass>(&r.memory.source))
             .transpose()?;
-        let target = resume.as_ref().map(|p| p.cursor);
         let end = source.journal_end()?;
         // Check the unfinished batch's WAL lineage as well as the published cursor.
-        for c in [Some(cursor), target].into_iter().flatten() {
+        for pass in progress.iter().chain(resume.iter()) {
+            let c = pass.cursor;
             let mut check = RevisionCursor::default();
             let valid = c == end
                 || (c.position <= end.position
                     && check.frames(dir, c.position, |_, _| Ok(())).is_ok()
                     && check == c);
-            if !valid {
+            if !valid || !pass.canonical_turns {
                 let mut stale: Vec<_> = db
                     .visible_keys(db.revision())?
                     .map(|(k, id)| Mutation::Retract {
@@ -330,10 +352,10 @@ impl State {
             for key in batch {
                 let record = db.get(key)?.unwrap();
                 if key.starts_with(INVENTORY_PREFIX) {
-                    let atoms: WindowAtoms = decode(&record.memory.source)?;
+                    let ids = inventory_ids(&record)?;
                     snapshot
                         .atoms
-                        .extend(atoms.into_iter().map(|(id, rows)| (id, Arc::new(rows))));
+                        .register(db.pin_record(&record.memory.id)?, ids);
                     continue;
                 }
                 let mut meta: DistilledMeta = decode(&record.memory.source)?;
@@ -360,9 +382,8 @@ impl State {
             if !missing.is_empty() {
                 for record in source.recalled_records(&missing.into_iter().collect::<Vec<_>>())? {
                     days.insert(
-                        record.memory.id,
-                        crate::engine::session_date(&record.memory.source)
-                            .map(|d| d.to_julian_day()),
+                        record.memory.id.clone(),
+                        record.memory.session_day().map(|d| d.to_julian_day()),
                     );
                 }
             }
@@ -390,6 +411,7 @@ impl State {
     fn replace(
         &mut self,
         batch: Vec<Extracted>,
+        source: &SharedStore,
         embeddings: &[Vec<f32>],
         end: RevisionCursor,
     ) -> Result<()> {
@@ -412,7 +434,7 @@ impl State {
             let key = prefix.replacen("__derived__/summary/", INVENTORY_PREFIX, 1);
             let previous = self.db.get(&key)?;
             if let Some(old) = &previous {
-                removed_atoms.extend(decode::<WindowAtoms>(&old.memory.source)?.into_keys());
+                removed_atoms.extend(inventory_ids(old)?);
             }
             if !atoms.is_empty() {
                 changes.push(upsert(
@@ -420,10 +442,13 @@ impl State {
                     &key,
                     version,
                     encode(&atoms)?,
-                    String::new(),
+                    encode(&atoms.keys().collect::<Vec<_>>())?,
                 )?);
                 vectors.push(None);
-                added_atoms.extend(atoms);
+                added_atoms.push((
+                    format!("{key}@{version}"),
+                    atoms.into_keys().collect::<Vec<_>>(),
+                ));
             } else if let Some(old) = previous {
                 changes.push(Mutation::Retract {
                     key,
@@ -434,7 +459,46 @@ impl State {
             let count = items.len();
             for (slot, (body, meta)) in items.into_iter().enumerate() {
                 let key = format!("{prefix}{slot}");
-                let op = upsert(&mut self.db, &key, version, encode(&meta)?, body)?;
+                let ids = meta
+                    .source_ids
+                    .iter()
+                    .map(|(_, id)| id.clone())
+                    .collect::<Vec<_>>();
+                let originals = source.recalled_records(&ids)?;
+                let mut op = upsert(&mut self.db, &key, version, encode(&meta)?, body)?;
+                if let Some(first) = originals.first() {
+                    let namespace = first.memory.namespace();
+                    if originals.iter().any(|r| r.memory.namespace() != namespace) {
+                        return Err(Error::Corrupt("distilled memory crosses namespaces".into()));
+                    }
+                    let mut tags = first
+                        .memory
+                        .meta
+                        .as_deref()
+                        .map_or_else(Vec::new, |m| m.tags.clone());
+                    tags.retain(|tag| {
+                        originals.iter().all(|r| {
+                            r.memory
+                                .meta
+                                .as_deref()
+                                .is_some_and(|m| m.tags.contains(tag))
+                        })
+                    });
+                    let timestamp_ms = originals
+                        .iter()
+                        .filter_map(|r| r.memory.meta.as_deref()?.timestamp_ms)
+                        .max();
+                    if (namespace.is_some() || !tags.is_empty() || timestamp_ms.is_some())
+                        && let Mutation::Put(m) | Mutation::Replace { memory: m, .. } = &mut op
+                    {
+                        m.meta = Some(Box::new(crate::MemoryMeta {
+                            namespace: namespace.map(str::to_owned),
+                            tags,
+                            timestamp_ms,
+                            ..Default::default()
+                        }));
+                    }
+                }
                 if let Mutation::Replace { expected_id, .. } = &op {
                     removed.push(expected_id.clone());
                 }
@@ -463,6 +527,7 @@ impl State {
             cursor: end,
             after: Some(after),
             inventory: true,
+            canonical_turns: true,
         };
         changes.push(upsert(
             &mut self.db,
@@ -476,11 +541,11 @@ impl State {
         for id in removed_atoms {
             self.snapshot.atoms.remove(&id);
         }
-        self.snapshot.atoms.extend(
-            added_atoms
-                .into_iter()
-                .map(|(id, rows)| (id, Arc::new(rows))),
-        );
+        for (page, ids) in added_atoms {
+            self.snapshot
+                .atoms
+                .register(self.db.pin_record(&page)?, ids);
+        }
         for id in removed {
             self.snapshot.remove(&id);
         }
@@ -508,18 +573,16 @@ impl State {
         let mut cursor = self.cursor;
         cursor.visit(worker.dir, end.position, |revision, ops| {
             for op in ops {
-                let key = match op {
-                    Mutation::Put(m) | Mutation::Replace { memory: m, .. } => &m.key,
-                    Mutation::Retract { key, .. } => key,
-                };
-                let (w, n) = Window::of(key);
-                for window in w.next_overlap(n).into_iter().chain(std::iter::once(w)) {
-                    if !self
-                        .resume
-                        .as_ref()
-                        .is_some_and(|pass| pass.covers(&window, revision))
-                    {
-                        dirty.insert(window);
+                let mut keys = Vec::new();
+                if let Mutation::Replace{expected_id,..} | Mutation::Retract{expected_id,..} = op
+                    && let Some(old)=worker.source.get_by_id(expected_id)? {
+                    keys.push(old.memory.index_key().into_owned());
+                }
+                if let Mutation::Put(m) | Mutation::Replace{memory:m,..}=op { keys.push(m.index_key().into_owned()); }
+                for key in keys {
+                    let (w, n) = Window::of(&key);
+                    for window in w.next_overlap(n).into_iter().chain(std::iter::once(w)) {
+                        if !self.resume.as_ref().is_some_and(|pass| pass.covers(&window, revision)) {dirty.insert(window);}
                     }
                 }
             }
@@ -551,7 +614,12 @@ impl State {
                 .collect();
             let encode = || worker.models.encoder.embed(&texts);
             let Some(vectors) = (if worker.models.encoder.local_gpu() {
-                ACTIVITY.idle(worker.stop, encode)?
+                worker
+                    .models
+                    .splitter
+                    .router
+                    .activity
+                    .idle(worker.stop, encode)?
             } else if worker.stop.load(Ordering::Acquire) {
                 None
             } else {
@@ -559,7 +627,7 @@ impl State {
             }) else {
                 return Ok(());
             };
-            self.replace(batch, &vectors, end)?;
+            self.replace(batch, worker.source, &vectors, end)?;
             *worker.published.write().unwrap() = self.snapshot.clone();
         }
         let version = self.db.revision() + 1;
@@ -571,6 +639,7 @@ impl State {
                 cursor: end,
                 after: None,
                 inventory: true,
+                canonical_turns: true,
             })?,
             String::new(),
         )?;
@@ -616,15 +685,21 @@ impl Worker<'_> {
         &self,
         windows: &[Window],
         raw: &crate::RetrievalIndex,
-        heads: &im::HashMap<String, String>,
+        heads: &crate::storage::Heads,
         end: RevisionCursor,
         previous: &Snapshot,
     ) -> Result<Option<Vec<Extracted>>> {
         // Keep durable replacement and checkpoint ownership at the original window.
-        let rows: Vec<_> = windows
+        let mut rows: Vec<_> = windows
             .iter()
             .map(|w| self.source.recalled_records(&w.source_ids(raw, heads)))
             .collect::<Result<_>>()?;
+        // Distillation prompts consume speaker-labelled copies of the source rows.
+        for r in rows.iter_mut().flatten() {
+            if let std::borrow::Cow::Owned(body) = r.memory.evidence_body() {
+                r.memory.body = body;
+            }
+        }
         type Pack<'a> = Vec<(usize, &'a [Record])>;
         let mut chunks: Vec<_> = rows
             .iter()
@@ -641,9 +716,10 @@ impl Worker<'_> {
                     let used = pack.iter().map(|(_, r)| r.len()).sum::<usize>();
                     (used + chunk.len() <= 32
                         && pack.len() < 4
-                        && pack
-                            .iter()
-                            .all(|(j, _)| windows[*j].session != windows[i].session))
+                        && pack.iter().all(|(j, _)| {
+                            windows[*j].session != windows[i].session
+                                && rows[*j][0].memory.namespace() == chunk[0].memory.namespace()
+                        }))
                     .then_some((used, index))
                 })
                 .max()
@@ -722,9 +798,9 @@ fn packed_atoms(
         // Overlap supplies context to summaries. Only the core owns atoms.
         for r in rows
             .iter()
-            .filter(|r| Window::of(&r.memory.key).0 == windows[w])
+            .filter(|r| Window::of(&r.memory.index_key()).0 == windows[w])
         {
-            if let Some(items) = previous.atoms.get(&r.memory.id) {
+            if let Some(items) = previous.atoms.get(&r.memory.id)? {
                 groups[slot].insert(r.memory.id.clone(), items.as_ref().clone());
             } else if r.revision > previous.through_revision {
                 fresh.push(r);
@@ -825,6 +901,7 @@ impl Distiller {
                                 &dir,
                                 &source,
                                 models.encoder.marker(),
+                                models.encoder.dimension(),
                                 models.card_tokenizer.as_ref(),
                             )?;
                             *state.write().unwrap() = loaded.snapshot.clone();
@@ -900,6 +977,7 @@ mod tests {
             revision,
             supersedes: None,
             memory: Memory {
+                meta: None,
                 id: format!("{key}@{revision}"),
                 key: key.into(),
                 source: String::new(),
@@ -913,9 +991,15 @@ mod tests {
             through_revision: 1,
             ..Default::default()
         };
+        let temp = tempfile::tempdir().unwrap();
+        let mut pages = Store::open(temp.path(), Options::default()).unwrap();
+        let id = b[0].memory.id.clone();
+        let mut m = b[0].memory.clone();
+        m.source = serde_json::json!({id.clone():[]}).to_string();
+        pages.apply(&[Mutation::Put(m)]).unwrap();
         previous
             .atoms
-            .insert(b[0].memory.id.clone(), Arc::new(Vec::new()));
+            .register(pages.pin_record(&id).unwrap(), [id]);
         let groups = packed_atoms(&[(1, &b), (0, &a)], &windows, &previous, |fresh| {
             let ids: Vec<_> = fresh.iter().map(|r| r.memory.id.as_str()).collect();
             assert_eq!(ids, ["B:1@2", "A:21@2"]);
@@ -934,6 +1018,7 @@ mod tests {
             let store = Store::open(path, Options::default()).unwrap().into_shared();
             store
                 .apply(&[Mutation::Put(Memory {
+                    meta: None,
                     key: "D1:0".into(),
                     id: "id0".into(),
                     source: "2024-01-01".into(),
@@ -944,7 +1029,7 @@ mod tests {
         };
         let source = raw(dir.path(), "I play the oboe.");
         let mut state =
-            State::open(dir.path(), &source, crate::engine::MODEL_MARKER, None).unwrap();
+            State::open(dir.path(), &source, crate::engine::MODEL_MARKER, 1024, None).unwrap();
         let end = source.journal_end().unwrap();
         let target = upsert(
             &mut state.db,
@@ -982,12 +1067,14 @@ mod tests {
                         items: vec![],
                     },
                 ],
+                &source,
                 &[vector],
                 end,
             )
             .unwrap();
         drop(state);
-        let reopened = State::open(dir.path(), &source, crate::engine::MODEL_MARKER, None).unwrap();
+        let reopened =
+            State::open(dir.path(), &source, crate::engine::MODEL_MARKER, 1024, None).unwrap();
         let pass = reopened.resume.as_ref().unwrap();
         assert!(pass.covers(&Window::of("D1:0").0, 1));
         assert!(pass.covers(&Window::of("D1:20").0, 1));
@@ -999,7 +1086,10 @@ mod tests {
         assert!(!pass.covers(&Window::of("D1:0").0, 2));
         assert!(!pass.covers(&Window::of("D2:0").0, 1));
         assert_eq!(reopened.cursor.revision(), 0);
-        assert_eq!(reopened.snapshot.atoms["id0"].len(), 1);
+        assert_eq!(
+            reopened.snapshot.atoms.get("id0").unwrap().unwrap().len(),
+            1
+        );
         let id = reopened
             .snapshot
             .index
@@ -1023,8 +1113,14 @@ mod tests {
             other.path().join(".memoryh-views-v2"),
         )
         .unwrap();
-        let restored =
-            State::open(other.path(), &unrelated, crate::engine::MODEL_MARKER, None).unwrap();
+        let restored = State::open(
+            other.path(),
+            &unrelated,
+            crate::engine::MODEL_MARKER,
+            1024,
+            None,
+        )
+        .unwrap();
         assert!(restored.snapshot.entries.is_empty());
         assert!(restored.snapshot.atoms.is_empty());
         assert!(
@@ -1045,6 +1141,7 @@ mod tests {
             .into_shared();
         source
             .apply(&[Mutation::Put(Memory {
+                meta: None,
                 key: "turn".into(),
                 id: "v1".into(),
                 source: String::new(),
@@ -1053,7 +1150,7 @@ mod tests {
             .unwrap();
         let end = source.journal_end().unwrap();
         let mut state =
-            State::open(dir.path(), &source, crate::engine::MODEL_MARKER, None).unwrap();
+            State::open(dir.path(), &source, crate::engine::MODEL_MARKER, 1024, None).unwrap();
         let old = upsert(
             &mut state.db,
             PROGRESS,
@@ -1064,7 +1161,8 @@ mod tests {
         .unwrap();
         state.db.apply_derived(&[old], None).unwrap();
         drop(state);
-        let state = State::open(dir.path(), &source, crate::engine::MODEL_MARKER, None).unwrap();
+        let state =
+            State::open(dir.path(), &source, crate::engine::MODEL_MARKER, 1024, None).unwrap();
         assert_eq!(state.cursor, RevisionCursor::default());
         assert_eq!(state.snapshot.through_revision, 0);
         assert!(state.resume.is_none());
@@ -1079,6 +1177,7 @@ mod tests {
         let keys = ["D1:30", "D1:020", "D1:17", "D2:20", "D1:15", "legacy"];
         let ops = keys.map(|key| {
             Mutation::Put(Memory {
+                meta: None,
                 id: format!("id-{key}"),
                 key: key.into(),
                 source: String::new(),

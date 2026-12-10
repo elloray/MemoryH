@@ -104,6 +104,7 @@ fn retrieval_tracks_committed_heads_and_rebuilds_vectors_on_reopen() {
 
 fn memory(id: &str, key: &str, body: &str) -> Memory {
     Memory {
+        meta: None,
         id: id.into(),
         key: key.into(),
         source: "test transcript".into(),
@@ -458,6 +459,7 @@ fn imports_the_chinese_fixture_and_reopens_both_read_views() {
             .iter()
             .map(|row| {
                 let record = Memory {
+                    meta: None,
                     id: row["id"].as_str().unwrap().into(),
                     key: row["key"].as_str().unwrap().into(),
                     source: row["source"].as_str().unwrap().into(),
@@ -595,4 +597,206 @@ fn replay_exports_original_mutations_in_commit_order_across_segments() {
         })
         .unwrap();
     assert_eq!(restored, [(1, first), (2, second)]);
+}
+
+#[test]
+fn legacy_and_explicit_turns_share_context_and_coordinate_validation() {
+    use memoryh::{MemoryFilter, MemoryMeta};
+    let temp = tempdir().unwrap();
+    let opts = Options {
+        segment_bytes: 32,
+        ..Default::default()
+    };
+    let mut store = Store::open(temp.path(), opts.clone()).unwrap();
+    let meta = |ns: Option<&str>, session: Option<&str>, n| MemoryMeta {
+        namespace: ns.map(str::to_owned),
+        session_id: session.map(str::to_owned),
+        turn_index: n,
+        ..Default::default()
+    };
+    store
+        .apply(&[
+            Mutation::Put(memory("a", "chat:1", "Met Marigold")),
+            Mutation::Put(memory("b", "blue-host", "we talked").with_metadata(meta(
+                None,
+                Some("chat"),
+                Some(2),
+            ))),
+            Mutation::Put(memory("c", "chat_c001", "Met Crocus").with_metadata(meta(
+                Some("ns"),
+                None,
+                None,
+            ))),
+            Mutation::Put(memory("d", "chat:002", "we talked").with_metadata(meta(
+                Some("ns"),
+                None,
+                Some(2),
+            ))),
+        ])
+        .unwrap();
+    store
+        .apply(&[Mutation::Put(memory("tail", "tail", ""))])
+        .unwrap();
+    drop(store);
+    let mut store = Store::open(temp.path(), opts).unwrap();
+    assert!(
+        store
+            .search_keywords("Marigold", 4)
+            .unwrap()
+            .contains(&"b".into())
+    );
+    let ids: Vec<_> = store
+        .retrieve_filtered(
+            &[Query {
+                text: "Crocus",
+                embedding: None,
+            }],
+            &Default::default(),
+            SearchMethod::Keywords,
+            &MemoryFilter {
+                namespace: Some("ns".into()),
+                tags: vec![],
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| r.memory.id)
+        .collect();
+    assert_eq!(ids, ["c", "d"]);
+    for (ns, n) in [(None, 1), (Some("ns"), 1), (Some("ns"), 2)] {
+        let duplicate =
+            memory("duplicate", "other", "").with_metadata(meta(ns, Some("chat"), Some(n)));
+        assert!(matches!(
+            store.apply(&[Mutation::Put(duplicate)]),
+            Err(Error::Conflict(_))
+        ));
+    }
+}
+
+#[test]
+fn scoped_turns_survive_compaction_archival_and_wal_recovery() {
+    use memoryh::{MemoryFilter, MemoryMeta, PrefixLeaf, TreeLayout};
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let options = Options {
+        segment_bytes: 64,
+        ..Default::default()
+    };
+    let annotated = |id: &str, key: &str, ns: &str, n: u64| {
+        memory(id, key, "needle").with_metadata(MemoryMeta {
+            namespace: Some(ns.into()),
+            session_id: Some("same".into()),
+            turn_index: Some(n),
+            tags: vec![if n % 2 == 0 {
+                "even".into()
+            } else {
+                "odd".into()
+            }],
+            ..Default::default()
+        })
+    };
+    let mut store = Store::open(dir, options.clone()).unwrap();
+    for i in 0..40 {
+        let ns = if i < 20 { "blue" } else { "red" };
+        let row = annotated(&format!("v{i}"), &format!("topic.k{i}"), ns, i % 20);
+        store
+            .apply_with_embeddings(&[Mutation::Put(row)], &[Some(&[1., 0.])])
+            .unwrap();
+    }
+    let conflict = Mutation::Put(annotated("duplicate", "unused", "blue", 0));
+    assert!(matches!(store.apply(&[conflict]), Err(Error::Conflict(_))));
+    assert_eq!(store.revision(), 40);
+    let moved = annotated("v40", "topic.k0", "red", 22);
+    store
+        .apply_with_embeddings(
+            &[Mutation::Replace {
+                expected_id: "v0".into(),
+                memory: moved,
+            }],
+            &[Some(&[1., 0.])],
+        )
+        .unwrap();
+    store
+        .apply(&[Mutation::Retract {
+            key: "topic.k1".into(),
+            expected_id: "v1".into(),
+        }])
+        .unwrap();
+    let replacement = annotated("v41", "topic.new", "blue", 0);
+    store
+        .apply_with_embeddings(&[Mutation::Put(replacement)], &[Some(&[1., 0.])])
+        .unwrap();
+    let verify = |store: &mut Store| {
+        let search = SearchOptions {
+            top_k: 100,
+            tree: TreeLayout::Prefixes(vec![vec![PrefixLeaf {
+                label: "notes".into(),
+                key_prefix: "topic".into(),
+            }]]),
+            ..Default::default()
+        };
+        let scope = MemoryFilter {
+            namespace: Some("blue".into()),
+            tags: vec!["even".into()],
+        };
+        for method in [
+            SearchMethod::Keywords,
+            SearchMethod::Flat,
+            SearchMethod::Tree,
+        ] {
+            let text = if method == SearchMethod::Keywords {
+                "needle"
+            } else {
+                ""
+            };
+            let hits = store
+                .retrieve_filtered(
+                    &[Query {
+                        text,
+                        embedding: Some(&[1., 0.]),
+                    }],
+                    &search,
+                    method,
+                    &scope,
+                )
+                .unwrap();
+            assert_eq!(hits.len(), 10, "{method:?}");
+            assert!(
+                hits.iter()
+                    .all(|r| r.memory.meta.as_ref().unwrap().namespace.as_deref() == Some("blue"))
+            );
+            assert!(hits.iter().any(|r| r.memory.id == "v41"));
+        }
+        assert!(store.search_keywords("needle", 1).unwrap().is_empty());
+        assert_eq!(
+            store.get_at("topic.k0", 1).unwrap().unwrap().memory.id,
+            "v0"
+        );
+        assert_eq!(
+            store
+                .get_by_id("v1")
+                .unwrap()
+                .unwrap()
+                .memory
+                .meta
+                .unwrap()
+                .turn_index,
+            Some(1)
+        );
+        assert_eq!(store.history("topic.k0").unwrap().len(), 2);
+    };
+    verify(&mut store);
+    drop(store);
+    assert!(dir.join(".memoryh-compaction-v6").is_file());
+    let mut reopened = Store::open(dir, options.clone()).unwrap();
+    verify(&mut reopened);
+    assert!(reopened.archive_retired_segments(0).unwrap() >= 2);
+    drop(reopened);
+    fs::write(dir.join(".memoryh-compaction-v6"), b"invalid manifest").unwrap();
+    let mut recovered = Store::open(dir, options).unwrap();
+    verify(&mut recovered);
+    assert!(matches!(
+        recovered.apply(&[Mutation::Put(memory("v1", "other", "audit"))]),
+        Err(Error::Conflict(_))
+    ));
 }

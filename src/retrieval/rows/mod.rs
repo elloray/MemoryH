@@ -1,8 +1,7 @@
 //! Immutable snapshots share dense row blocks. A write copies at most one touched
 //! block of floats. Retired slots are ignored, and empty blocks are released.
-use crate::storage::{RecordLocation, checkpoint, format};
+use crate::storage::{Locations, checkpoint, format};
 use std::{borrow::Cow, sync::Arc};
-#[cfg(feature = "engine")]
 mod sq8;
 
 const ROWS: usize = 128;
@@ -18,12 +17,12 @@ struct Block {
     live_rows: Vec<bool>,
     values: Values,
     live: usize,
+    quantized: std::sync::OnceLock<Arc<sq8::Codes>>,
 }
 
 #[derive(Clone)]
 enum Values {
     Active(Vec<f32>),
-    Sealed(checkpoint::Mapped<f32>),
     Wal(Arc<WalBlock>),
 }
 
@@ -33,8 +32,6 @@ struct WalBlock {
     verified: std::sync::OnceLock<bool>,
     rows: Vec<Option<(Arc<memmap2::Mmap>, usize)>>,
     dim: usize,
-    #[cfg(feature = "engine")]
-    quantized: std::sync::OnceLock<sq8::Codes>,
 }
 
 impl Clone for WalBlock {
@@ -44,8 +41,6 @@ impl Clone for WalBlock {
             verified: self.verified.clone(),
             rows: self.rows.clone(),
             dim: self.dim,
-            #[cfg(feature = "engine")]
-            quantized: Default::default(),
         }
     }
 }
@@ -81,7 +76,6 @@ impl Values {
     fn full(&self) -> Cow<'_, [f32]> {
         match self {
             Self::Active(v) => Cow::Borrowed(v),
-            Self::Sealed(m) => Cow::Borrowed(m.as_slice()),
             Self::Wal(w) => Cow::Owned(w.decode()),
         }
     }
@@ -89,7 +83,6 @@ impl Values {
         let start = i * dim;
         match self {
             Self::Active(v) => Cow::Borrowed(&v[start..start + dim]),
-            Self::Sealed(m) => Cow::Borrowed(&m.as_slice()[start..start + dim]),
             Self::Wal(w) => Cow::Owned(w.row(i)),
         }
     }
@@ -103,11 +96,15 @@ impl Default for Values {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct DiskBlock {
     key: u64,
-    ids: Vec<Option<String>>,
+    length: u16,
+    mask: u128,
     values: checkpoint::Span,
 }
 
 impl VectorRows {
+    pub(super) fn pages(&self) -> impl Iterator<Item = u64> + '_ {
+        self.blocks.keys().copied()
+    }
     pub(super) fn verify(&self) -> crate::Result<()> {
         let ok = self.verified.get_or_init(|| {
             self.blocks
@@ -121,6 +118,25 @@ impl VectorRows {
                 "WAL vector block checksum mismatch".into(),
             ))
         }
+    }
+
+    pub(super) fn verify_selected(
+        &self,
+        pages: Option<&std::collections::BTreeMap<u64, u128>>,
+    ) -> crate::Result<()> {
+        let Some(pages) = pages else {
+            return self.verify();
+        };
+        if pages
+            .keys()
+            .filter_map(|k| self.blocks.get(k))
+            .any(|b| matches!(&b.values,Values::Wal(w) if !w.valid()))
+        {
+            return Err(crate::Error::Corrupt(
+                "WAL vector block checksum mismatch".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn verify_tail(&self) -> crate::Result<()> {
@@ -139,28 +155,23 @@ impl VectorRows {
         &self,
         since: u64,
         dim: usize,
-        locations: &im::HashMap<String, RecordLocation>,
+        locations: &Locations,
         writer: &mut checkpoint::Writer,
         name: impl Fn(u64) -> &'a str,
     ) -> crate::Result<Vec<DiskBlock>> {
         self.blocks
             .range(since / ROWS as u64..)
             .map(|(&key, block)| {
-                let ids: Vec<_> = block
-                    .live_rows
-                    .iter()
-                    .enumerate()
-                    .map(|(i, live)| {
-                        live.then(|| name(key * ROWS as u64 + i as u64 + 1).to_owned())
-                    })
-                    .collect();
-                let mut offsets = Vec::with_capacity(ids.len() + 1);
+                let mut offsets = Vec::with_capacity(block.live_rows.len() + 1);
                 let mut hash = crc32fast::Hasher::new();
-                for id in &ids {
-                    let Some(id) = id else {
+                let mut mask = 0u128;
+                for (i, &live) in block.live_rows.iter().enumerate() {
+                    if !live {
                         offsets.push([0, 0]);
                         continue;
-                    };
+                    }
+                    mask |= 1u128 << i;
+                    let id = name(key * ROWS as u64 + i as u64 + 1);
                     let at = locations
                         .get(id)
                         .ok_or_else(|| crate::Error::Corrupt("missing vector location".into()))?;
@@ -172,7 +183,8 @@ impl VectorRows {
                 offsets.push([0, u64::from(hash.finalize())]);
                 Ok(DiskBlock {
                     key,
-                    ids,
+                    length: block.live_rows.len() as u16,
+                    mask,
                     values: writer.array(&offsets)?,
                 })
             })
@@ -187,23 +199,28 @@ impl VectorRows {
         let mut rows = Self::default();
         for block in blocks {
             let dim = dim.unwrap_or(0);
-            if block.ids.len() > ROWS || dim == 0 || dim > format::MAX_BATCH_BYTES / 4 {
+            let length = usize::from(block.length);
+            if length > ROWS
+                || (length < ROWS && block.mask >> length != 0)
+                || dim == 0
+                || dim > format::MAX_BATCH_BYTES / 4
+            {
                 return Err(crate::Error::Corrupt(
                     "invalid checkpoint vector shape".into(),
                 ));
             }
             let values =
-                if file.wal_backed {
+                {
                     let offsets = file.array::<[u64; 2]>(block.values)?;
                     offsets.verify()?;
-                    if offsets.as_slice().len() != block.ids.len() + 1 {
+                    if offsets.as_slice().len() != length + 1 {
                         return Err(crate::Error::Corrupt(
                             "invalid checkpoint vector offsets".into(),
                         ));
                     }
-                    let mut rows = Vec::with_capacity(block.ids.len());
-                    for (id, &[segment, offset]) in block.ids.iter().zip(offsets.as_slice()) {
-                        rows.push(if id.is_some() {
+                    let mut rows = Vec::with_capacity(length);
+                    for (i, &[segment, offset]) in offsets.as_slice()[..length].iter().enumerate() {
+                        rows.push(if block.mask & (1 << i) != 0 {
                             Some(file.wal.vector(segment, offset, dim)?)
                         } else {
                             None
@@ -219,27 +236,16 @@ impl VectorRows {
                         verified: Default::default(),
                         rows,
                         dim,
-                        #[cfg(feature = "engine")]
-                        quantized: Default::default(),
                     }))
-                } else {
-                    let values = file.array::<f32>(block.values)?;
-                    if block.ids.len() > ROWS
-                        || block.ids.len().checked_mul(dim) != Some(values.as_slice().len())
-                    {
-                        return Err(crate::Error::Corrupt(
-                            "invalid checkpoint vector block".into(),
-                        ));
-                    }
-                    Values::Sealed(values)
                 };
-            let live = block.ids.iter().flatten().count();
+            let live = block.mask.count_ones() as usize;
             rows.blocks.insert(
                 block.key,
                 Arc::new(Block {
-                    live_rows: block.ids.iter().map(Option::is_some).collect(),
+                    live_rows: (0..length).map(|i| block.mask & (1 << i) != 0).collect(),
                     values,
                     live,
+                    quantized: Default::default(),
                 }),
             );
         }
@@ -264,6 +270,9 @@ impl VectorRows {
         block.live_rows.resize(row + 1, false);
         block.live_rows[row] = true;
         block.live += 1;
+        if let Some(codes) = block.quantized.get_mut() {
+            Arc::make_mut(codes).append(row, vector);
+        }
         if let Some(original) = original {
             if matches!(&block.values, Values::Active(v) if v.is_empty()) {
                 block.values = Values::Wal(Arc::new(WalBlock {
@@ -271,18 +280,12 @@ impl VectorRows {
                     verified: Default::default(),
                     rows: Vec::new(),
                     dim: vector.len(),
-                    #[cfg(feature = "engine")]
-                    quantized: Default::default(),
                 }));
             }
             if let Values::Wal(w) = &mut block.values {
                 let w = Arc::make_mut(w);
                 // A checkpoint tail is checked before appending to it.
                 w.checksum = None;
-                #[cfg(feature = "engine")]
-                {
-                    w.quantized.take();
-                }
                 w.rows.resize(row + 1, None);
                 w.rows[row] = Some(original);
                 return;
@@ -316,9 +319,11 @@ impl VectorRows {
         count: usize,
         dim: usize,
         number: impl Fn(u64) -> u64,
-    ) -> (Vec<u64>, Vec<f32>) {
+    ) -> crate::Result<(Vec<u64>, memmap2::Mmap)> {
+        use std::io::Write;
         let mut ids = Vec::with_capacity(count);
-        let mut values = Vec::with_capacity(count * dim);
+        let file = tempfile::tempfile()?;
+        let mut values = std::io::BufWriter::new(&file);
         for (&key, block) in &self.blocks {
             let rows = block.values.full();
             for (i, (live, row)) in block
@@ -329,11 +334,14 @@ impl VectorRows {
             {
                 if *live {
                     ids.push(number(key * ROWS as u64 + i as u64 + 1));
-                    values.extend_from_slice(row);
+                    values.write_all(bytemuck::cast_slice(row))?;
                 }
             }
         }
-        (ids, values)
+        values.flush()?;
+        // The anonymous file cannot be changed after this writer is dropped.
+        drop(values);
+        Ok((ids, unsafe { memmap2::Mmap::map(&file)? }))
     }
 
     pub fn get(&self, generation: u64, dim: usize) -> Cow<'_, [f32]> {
@@ -341,13 +349,23 @@ impl VectorRows {
         self.blocks[&key].values.row(row, dim)
     }
 
-    #[cfg(feature = "engine")]
+    #[cfg(any(test, feature = "engine"))]
     pub fn scores_batch<'a>(
         &self,
         queries: &[&[f32]],
         limit: usize,
         cache: bool,
         name: impl Fn(u64) -> &'a str,
+    ) -> Vec<Vec<super::RecallHit>> {
+        self.scores_selected(queries, limit, cache, name, None)
+    }
+    pub fn scores_selected<'a>(
+        &self,
+        queries: &[&[f32]],
+        limit: usize,
+        cache: bool,
+        name: impl Fn(u64) -> &'a str,
+        pages: Option<&std::collections::BTreeMap<u64, u128>>,
     ) -> Vec<Vec<super::RecallHit>> {
         use std::collections::BinaryHeap;
         let capacity = limit.min(self.blocks.len().saturating_mul(ROWS));
@@ -362,16 +380,32 @@ impl VectorRows {
             let quantized_queries = std::cell::OnceCell::new();
             let count = queries.len();
             let mut products = vec![0.; ROWS * count];
-            for (&key, block) in &self.blocks {
+            let blocks: Box<dyn Iterator<Item = (_, _, _)> + '_> = match pages {
+                Some(pages) => Box::new(
+                    pages
+                        .iter()
+                        .filter_map(|(&key, &mask)| Some((key, self.blocks.get(&key)?, mask))),
+                ),
+                None => Box::new(
+                    self.blocks
+                        .iter()
+                        .map(|(&key, block)| (key, block, u128::MAX)),
+                ),
+            };
+            for (key, block, mask) in blocks {
                 let out = &mut products[..block.live_rows.len() * count];
-                if cache
-                    && let Values::Wal(w) = &block.values
-                    && (32..=16384).contains(&w.dim)
-                {
-                    let codes = w.quantized.get_or_init(|| sq8::Codes::new(w));
+                let dim = first.len();
+                if cache && (32..=16384).contains(&dim) {
+                    let codes = block.quantized.get_or_init(|| {
+                        Arc::new(sq8::Codes::new(&block.values, dim, block.live_rows.len()))
+                    });
                     codes.search(
-                        w,
-                        |i| block.live_rows[i].then(|| name(key * ROWS as u64 + i as u64 + 1)),
+                        &block.values,
+                        dim,
+                        |i| {
+                            (block.live_rows[i] && mask & (1u128 << i) != 0)
+                                .then(|| name(key * ROWS as u64 + i as u64 + 1))
+                        },
                         quantized_queries.get_or_init(|| {
                             queries
                                 .iter()
@@ -391,7 +425,7 @@ impl VectorRows {
                     .zip(out.chunks_exact(count))
                     .enumerate()
                 {
-                    if !live {
+                    if !live || mask & (1u128 << i) == 0 {
                         continue;
                     }
                     let mut id = None;
@@ -425,14 +459,12 @@ impl VectorRows {
     }
 }
 
-#[cfg(feature = "engine")]
 #[derive(Clone, Copy)]
 struct Neighbor<'a> {
     id: &'a str,
     score: f32,
 }
 
-#[cfg(feature = "engine")]
 impl Ord for Neighbor<'_> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         other
@@ -442,21 +474,18 @@ impl Ord for Neighbor<'_> {
     }
 }
 
-#[cfg(feature = "engine")]
 impl PartialOrd for Neighbor<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-#[cfg(feature = "engine")]
 impl PartialEq for Neighbor<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
     }
 }
 
-#[cfg(feature = "engine")]
 impl Eq for Neighbor<'_> {}
 
 fn slot(generation: u64) -> (u64, usize) {
@@ -464,7 +493,7 @@ fn slot(generation: u64) -> (u64, usize) {
     (index / ROWS as u64, (index % ROWS as u64) as usize)
 }
 
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {
     fn cblas_sgemv(
@@ -499,7 +528,6 @@ unsafe extern "C" {
     );
 }
 
-#[cfg(feature = "engine")]
 fn multiply(rows: &[f32], queries: &[f32], dim: usize, count: usize, out: &mut [f32]) {
     assert_eq!(rows.len(), (out.len() / count) * dim);
     assert_eq!(queries.len(), count * dim);
@@ -553,9 +581,91 @@ fn multiply(rows: &[f32], queries: &[f32], dim: usize, count: usize, out: &mut [
     }
 }
 
-#[cfg(all(test, feature = "engine"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "engine")]
+    #[ignore = "requires the native ScaNN shared library"]
+    fn broad_namespace_uses_scann_and_sparse_or_underfilled_lanes_scan_matching_rows() {
+        use crate::retrieval::{
+            RetrievalIndex,
+            scann::{RecallOptions, ScannBase, ScannLibrary},
+        };
+        use crate::{MemoryFilter, MemoryMeta, Query};
+        let opts = RecallOptions {
+            vector_limit: 8,
+            exact_threshold: 16,
+            partitions_to_search: Some(32),
+            ..Default::default()
+        };
+        let lib = ScannLibrary::load(&ScannLibrary::default_path(), opts).unwrap();
+        let mut index = RetrievalIndex::default();
+        for n in 0..128 {
+            let angle = n as f32 * 0.02;
+            let mut row = vec![0.; 32];
+            row[0] = angle.cos();
+            row[1] = angle.sin();
+            let id = format!("v{n:03}");
+            index.insert(&id, &id, "", Some(row));
+            let meta = MemoryMeta {
+                namespace: (n == 0).then(|| "private".into()),
+                tags: if n >= 96 { vec!["far".into()] } else { vec![] },
+                ..Default::default()
+            };
+            index.set_facets(&id, &id, Some(&meta));
+        }
+        let base = ScannBase::build(&lib, &index).unwrap();
+        assert!(base.partitioned_for(&index, opts));
+        let mut q = [0.; 32];
+        q[0] = 1.;
+        let hits = |filter: MemoryFilter| {
+            let pool = index
+                .candidates_filtered(
+                    &[Query {
+                        text: "",
+                        embedding: Some(&q),
+                    }],
+                    &lib,
+                    &base,
+                    &filter,
+                )
+                .unwrap();
+            pool.ids
+        };
+        let ids =
+            |range: std::ops::Range<usize>| range.map(|n| format!("v{n:03}")).collect::<Vec<_>>();
+        assert_eq!(hits(MemoryFilter::default()), ids(1..9));
+        assert!(
+            index
+                .vectors
+                .blocks
+                .values()
+                .all(|b| b.quantized.get().is_none())
+        );
+        assert_eq!(
+            hits(MemoryFilter {
+                tags: vec!["far".into()],
+                namespace: None
+            }),
+            ids(96..104)
+        );
+        assert!(
+            index
+                .vectors
+                .blocks
+                .values()
+                .any(|b| b.quantized.get().is_some())
+        );
+        assert_eq!(
+            hits(MemoryFilter {
+                namespace: Some("private".into()),
+                tags: vec![]
+            }),
+            ids(0..1)
+        );
+    }
 
     #[test]
     fn batched_heaps_match_scalar_search_with_ties_holes_and_shared_snapshots() {

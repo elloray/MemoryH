@@ -107,3 +107,37 @@ extern "C" __attribute__((visibility("default"))) int memoryh_scann_search_v1(
 extern "C" __attribute__((visibility("default"))) void memoryh_scann_drop_v1(void* handle) noexcept {
   delete static_cast<ScannInterface*>(handle);
 }
+
+extern "C" __attribute__((visibility("default"))) int memoryh_scann_save_v1(
+    void* handle, const char* dir, char* error, size_t capacity) noexcept {
+  try {
+    auto status = static_cast<ScannInterface*>(handle)->SerializeToDirectory(dir, true);
+    if (status.ok()) return 0;
+    error_message(error, capacity, status.ToString());
+  } catch (const std::exception& ex) {
+    error_message(error, capacity, ex.what());
+  } catch (...) {
+    error_message(error, capacity, "ScaNN serialization failed");
+  }
+  return -1;
+}
+
+extern "C" __attribute__((visibility("default"))) void* memoryh_scann_load_v1(
+    const char* dir, char* error, size_t capacity) noexcept {
+  try {
+    auto artifacts = ScannInterface::LoadArtifacts(dir);
+    if (!artifacts.ok()) {
+      error_message(error, capacity, artifacts.status().ToString());
+      return nullptr;
+    }
+    auto index = std::make_unique<ScannInterface>();
+    auto status = index->Initialize(std::move(*artifacts));
+    if (status.ok()) return index.release();
+    error_message(error, capacity, status.ToString());
+  } catch (const std::exception& ex) {
+    error_message(error, capacity, ex.what());
+  } catch (...) {
+    error_message(error, capacity, "ScaNN restore failed");
+  }
+  return nullptr;
+}

@@ -5,16 +5,18 @@
 pub mod engine;
 #[cfg(feature = "engine")]
 mod inference;
+mod metadata;
 #[cfg(feature = "python")]
 mod python;
+pub use metadata::MemoryMeta;
 mod retrieval;
 mod storage;
 
 #[cfg(any(test, feature = "engine"))]
 pub(crate) use retrieval::RetrievalIndex;
 pub use retrieval::{
-    PrefixLeaf, Query, Ranking, SearchMethod, SearchOptions, SearchResult, TreeLayout,
-    query_variants,
+    MemoryFilter, PrefixLeaf, Query, Ranking, SearchMethod, SearchOptions, SearchResult,
+    TreeLayout, query_variants,
 };
 pub(crate) use storage::embedding_values;
 pub use storage::{CacheStats, RevisionCursor, SharedStore, Store};
@@ -44,8 +46,9 @@ pub enum Error {
     RecoveryRequired,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Memory {
+    pub meta: Option<Box<MemoryMeta>>,
     pub id: String,
     pub key: String,
     pub source: String,

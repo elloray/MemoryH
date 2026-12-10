@@ -16,7 +16,8 @@ pub struct DeliveryBlock {
 
 pub(super) struct Delivery<'a> {
     pub core_anchors: usize,
-    pub heads: &'a im::HashMap<String, String>,
+    pub heads: &'a crate::storage::Heads,
+    pub source_heads: &'a crate::storage::Heads,
     pub context: &'a QueryContext,
     pub sources: &'a HashMap<String, Vec<String>>,
     pub budget: usize,
@@ -86,7 +87,7 @@ impl Delivery<'_> {
         let live = |r: &Record| {
             self.context.visible(r)
                 && (self.sources.contains_key(&r.memory.id)
-                    || self.heads.get(&r.memory.key) == Some(&r.memory.id))
+                    || self.source_heads.get(&r.memory.key) == Some(&r.memory.id))
         };
         let selected: Vec<_> = selected
             .iter()
@@ -94,7 +95,7 @@ impl Delivery<'_> {
             .filter(|&i| live(&records[i]))
             .collect();
         let mut openers = vec![None; selected.len()];
-        let neighborhoods: Vec<Vec<&String>> = selected
+        let neighborhoods: Vec<Vec<&str>> = selected
             .iter()
             .enumerate()
             .map(|(rank, &i)| {
@@ -102,12 +103,13 @@ impl Delivery<'_> {
                 if self.sources.contains_key(&m.id) {
                     return vec![];
                 }
-                if let Some((session, n, width)) = evidence::turn(&m.key)
+                let key = m.index_key();
+                if let Some((session, n, width)) = evidence::turn(&key)
                     && n >= 4
                 {
                     openers[rank] = self.heads.get(&format!("{session}{:0width$}", 0));
                 }
-                evidence::offset_keys(&m.key, evidence::DELIVERY_OFFSETS)
+                evidence::offset_keys(&key, evidence::DELIVERY_OFFSETS)
                     .filter_map(|key| self.heads.get(&key))
                     .collect()
             })
@@ -117,8 +119,8 @@ impl Delivery<'_> {
             .flatten()
             .copied()
             .chain(openers.iter().flatten().copied())
-            .filter(|id| !known.contains_key(id.as_str()))
-            .map(|id| (*id).clone())
+            .filter(|id| !known.contains_key(*id))
+            .map(str::to_owned)
             .collect();
         let cold = if missing.is_empty() {
             vec![]
@@ -137,13 +139,10 @@ impl Delivery<'_> {
             i
         }
         for (rank, &index) in selected.iter().enumerate() {
-            for id in std::iter::once(&records[index].memory.id)
+            for id in std::iter::once(records[index].memory.id.as_str())
                 .chain(neighborhoods[rank].iter().copied())
             {
-                if !known
-                    .get(id.as_str())
-                    .is_some_and(|r| self.context.visible(r))
-                {
+                if !known.get(id).is_some_and(|r| self.context.visible(r)) {
                     continue;
                 }
                 if let Some(other) = owners.insert(id, rank) {
@@ -159,9 +158,13 @@ impl Delivery<'_> {
             .map(|&i| records[i].memory.id.as_str())
             .collect();
         let terms = yuanbao::query_terms(query, keywords);
-        let lengths = selected
+        let bodies: Vec<_> = selected
             .iter()
-            .map(|&i| self.measure(&records[i].memory.body))
+            .map(|&i| records[i].memory.evidence_body())
+            .collect();
+        let lengths = bodies
+            .iter()
+            .map(|b| self.measure(b))
             .collect::<Result<Vec<_>>>()?;
         // Price the complete set of anchors before spending anything on context.
         // If their shared soft cap still overflows, shrink it and price the actual
@@ -178,9 +181,9 @@ impl Delivery<'_> {
                 let row = &records[i];
                 let m = &row.memory;
                 let body = if lengths[rank] > cap && !self.sources.contains_key(&m.id) {
-                    self.excerpt(&m.body, &terms, cap)?
+                    self.excerpt(&bodies[rank], &terms, cap)?
                 } else {
-                    Cow::Borrowed(m.body.as_str())
+                    Cow::Borrowed(bodies[rank].as_ref())
                 };
                 let d = &mut drafts[groups[rank]];
                 let pos = insert(d, row, body);
@@ -205,10 +208,10 @@ impl Delivery<'_> {
         };
 
         // A gap of at most three missing turns fits in the union of two ±2 windows.
-        let mut extents = HashMap::<&str, Vec<u64>>::new();
+        let mut extents = HashMap::<String, Vec<u64>>::new();
         for &i in &selected {
-            if let Some((session, n, _)) = evidence::turn(&records[i].memory.key) {
-                extents.entry(session).or_default().push(n);
+            if let Some((session, n, _)) = evidence::turn(&records[i].memory.index_key()) {
+                extents.entry(session.to_owned()).or_default().push(n);
             }
         }
         for turns in extents.values_mut() {
@@ -224,24 +227,25 @@ impl Delivery<'_> {
                 continue;
             }
             for (offset, &id) in neighbors.iter().chain(openers[rank].iter()).enumerate() {
-                let Some(&row) = known.get(id.as_str()) else {
+                let Some(&row) = known.get(id) else {
                     continue;
                 };
-                if anchors.contains(id.as_str()) || !live(row) {
+                if anchors.contains(id) || !live(row) {
                     continue;
                 }
                 let cost = match costs.entry(id) {
                     std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                     std::collections::hash_map::Entry::Vacant(e) => {
-                        *e.insert(self.measure(&row.memory.body)?)
+                        *e.insert(self.measure(&row.memory.evidence_body())?)
                     }
                 };
-                let (session, n, _) = evidence::turn(&row.memory.key).unwrap();
+                let key = row.memory.index_key();
+                let (session, n, _) = evidence::turn(&key).unwrap();
                 let turns = &extents[session];
                 let at = turns.partition_point(|&t| t < n);
                 let bridge = at > 0 && at < turns.len() && turns[at] - turns[at - 1] <= 4;
                 let opener = offset == neighbors.len();
-                let role = evidence::role_body(&row.memory.body).0;
+                let role = evidence::record_role(row);
                 if opener && (cost > 160 || matches!(role, Some("assistant" | "system"))) {
                     continue;
                 }
@@ -262,7 +266,7 @@ impl Delivery<'_> {
                 continue;
             }
             let d = &mut drafts[groups[rank]];
-            let pos = insert(d, row, Cow::Borrowed(&row.memory.body));
+            let pos = insert(d, row, row.memory.evidence_body());
             let (text, cost) = self.price(d, &anchors)?;
             if cost > remaining + d.cost {
                 d.rows.remove(pos);
@@ -281,7 +285,7 @@ impl Delivery<'_> {
                 continue;
             };
             let excerpt =
-                std::mem::replace(&mut d.rows[pos].1, Cow::Borrowed(&records[i].memory.body));
+                std::mem::replace(&mut d.rows[pos].1, Cow::Borrowed(bodies[rank].as_ref()));
             let (text, cost) = self.price(d, &anchors)?;
             if cost <= remaining + d.cost {
                 remaining = remaining + d.cost - cost;
@@ -348,7 +352,7 @@ impl Delivery<'_> {
 }
 
 fn insert<'a>(draft: &mut Draft<'a>, row: &'a Record, body: Cow<'a, str>) -> usize {
-    let number = |r: &Record| evidence::turn(&r.memory.key).map(|(_, n, _)| n);
+    let number = |r: &Record| evidence::turn(&r.memory.index_key()).map(|(_, n, _)| n);
     let pos = draft
         .rows
         .partition_point(|(r, _)| number(r) <= number(row));
@@ -401,6 +405,72 @@ mod tests {
     use crate::{Memory, Mutation, Options, Store};
 
     #[test]
+    fn annotated_anchor_and_cold_neighbor_render_their_host_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Options::default())
+            .unwrap()
+            .into_shared();
+        let row = |id: &str, key: &str, session: Option<&str>, n, ns: &str| {
+            Memory {
+                id: id.into(),
+                key: key.into(),
+                body: "original text".into(),
+                ..Default::default()
+            }
+            .with_metadata(crate::MemoryMeta {
+                namespace: Some(ns.into()),
+                session_id: session.map(str::to_owned),
+                turn_index: n,
+                role: Some("user".into()),
+                ..Default::default()
+            })
+        };
+        store
+            .apply(&[
+                Mutation::Put(row("a", "host.anchor", Some("chat"), Some(2), "blue")),
+                Mutation::Put(row("b", "chat_c001", None, Some(1), "blue")),
+                Mutation::Put(row("c", "private", Some("chat"), Some(3), "red")),
+            ])
+            .unwrap();
+        let (_, heads, source_heads, _) = store.retrieval_directories().unwrap();
+        let records = store.recalled_records(&["a".into()]).unwrap();
+        let context = QueryContext {
+            filter: crate::MemoryFilter {
+                namespace: Some("blue".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let delivery = Delivery {
+            core_anchors: 0,
+            heads: &heads,
+            source_heads: &source_heads,
+            context: &context,
+            sources: &HashMap::new(),
+            budget: 512,
+            tokenizer: None,
+        };
+        let blocks = delivery
+            .build(
+                &records,
+                &[0],
+                |ids| {
+                    assert_eq!(ids, ["b"]);
+                    store.recalled_records(ids)
+                },
+                "",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            blocks[0].text,
+            "[chat_c001 | b | context] user: original text\n[host.anchor | a | anchor] user: original text"
+        );
+        assert_eq!(blocks[0].source_ids, ["b", "a"]);
+        assert_eq!(records[0].memory.body, "original text");
+    }
+
+    #[test]
     fn core_opener_precedes_a_weaker_anchors_short_neighbor() {
         let records: Vec<_> = ["A:4", "B:4", "A:0", "B:6"]
             .into_iter()
@@ -408,6 +478,7 @@ mod tests {
                 revision: 1,
                 supersedes: None,
                 memory: Memory {
+                    meta: None,
                     id: id.into(),
                     key: id.into(),
                     body: "user: evidence".into(),
@@ -422,6 +493,7 @@ mod tests {
         let mut delivery = Delivery {
             core_anchors: 1,
             heads: &heads,
+            source_heads: &heads,
             context: &Default::default(),
             sources: &HashMap::new(),
             budget: 0,
@@ -446,13 +518,14 @@ mod tests {
     #[test]
     fn long_ranked_turns_leave_room_for_bridges_symmetric_neighbors_and_premises() {
         let mut records = Vec::new();
-        let mut heads = im::HashMap::new();
+        let mut heads = crate::storage::Heads::default();
         let mut add = |key: &str, body: String| {
             heads.insert(key.to_owned(), key.to_owned());
             records.push(Record {
                 revision: 1,
                 supersedes: None,
                 memory: Memory {
+                    meta: None,
                     key: key.into(),
                     id: key.into(),
                     source: String::new(),
@@ -482,6 +555,7 @@ mod tests {
         let blocks = Delivery {
             core_anchors: 2,
             heads: &heads,
+            source_heads: &heads,
             context: &Default::default(),
             sources: &HashMap::new(),
             budget: 4096,
@@ -514,6 +588,7 @@ mod tests {
         .unwrap()
         .into_shared();
         let memory = |key: &str, id: &str, date: &str| Memory {
+            meta: None,
             key: key.into(),
             id: id.into(),
             body: format!("verbatim {id}"),
@@ -562,6 +637,7 @@ mod tests {
         let delivery = Delivery {
             core_anchors: 0,
             heads: &heads,
+            source_heads: &heads,
             context: &context,
             sources: &sources,
             budget: 4096,

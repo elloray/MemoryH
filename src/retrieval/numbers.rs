@@ -13,6 +13,11 @@ struct Page {
 }
 
 impl DocNames {
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .values()
+            .flat_map(|page| page.slots.iter().filter_map(Option::as_deref))
+    }
     pub fn insert(&mut self, doc: u64, name: Arc<str>) {
         let page = Arc::make_mut(self.0.entry(doc / PAGE).or_default());
         let slot = (doc % PAGE) as usize;
@@ -81,7 +86,6 @@ impl VectorIds {
     pub fn len(&self) -> usize {
         self.small.len()
     }
-    #[cfg(feature = "engine")]
     pub fn range(&self, r: impl std::ops::RangeBounds<u64>) -> impl Iterator<Item = u64> + '_ {
         self.small.range(r).map(|(k, _)| *k)
     }

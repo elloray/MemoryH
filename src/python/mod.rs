@@ -57,13 +57,14 @@ impl PyStore {
         self.0 = None;
     }
 
-    #[pyo3(signature = (records, embeddings=None))]
+    #[pyo3(signature = (records, embeddings=None, *, metadata=None))]
     fn apply(
         &mut self,
         records: Vec<Write>,
         embeddings: Option<Vec<Option<Vec<f32>>>>,
+        metadata: Option<&Bound<'_, pyo3::types::PyList>>,
     ) -> PyResult<u64> {
-        let mutations = mutations(records);
+        let mutations = annotated(records, metadata)?;
         let store = self.store()?;
         match embeddings {
             Some(vectors) => {
@@ -153,11 +154,35 @@ impl PyStore {
     }
 }
 
+fn annotated(
+    records: Vec<Write>,
+    metadata: Option<&Bound<'_, pyo3::types::PyList>>,
+) -> PyResult<Vec<Mutation>> {
+    let mut ops = mutations(records);
+    if let Some(items) = metadata {
+        if items.len() != ops.len() {
+            return Err(PyValueError::new_err(
+                "one metadata slot is required per record",
+            ));
+        }
+        for (op, data) in ops.iter_mut().zip(items.iter()) {
+            if data.is_none() {
+                continue;
+            }
+            if let Mutation::Put(m) | Mutation::Replace { memory: m, .. } = op {
+                m.meta = Some(Box::new(pythonize::depythonize(&data)?));
+            }
+        }
+    }
+    Ok(ops)
+}
+
 fn mutations(records: Vec<Write>) -> Vec<Mutation> {
     records
         .into_iter()
         .map(|(id, key, source, body, supersedes)| {
             let memory = Memory {
+                meta: None,
                 id,
                 key,
                 source,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::{distilled::ACTIVITY, splitter::Splitter};
+use crate::engine::splitter::Splitter;
 use crate::{Memory, Record};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -171,6 +171,7 @@ fn strict_distill_objects_and_json_object_followups_reach_the_grounding_core() {
     let splitter = Splitter::with_router(ModelRouter::new(HttpAdapter::new(cfg).unwrap()));
     let record = Record {
         memory: Memory {
+            meta: None,
             id: "tea-v1".into(),
             key: "tea".into(),
             source: "2025-01-01".into(),
@@ -246,6 +247,7 @@ fn hosted_plans_omit_ordinary_filters_and_named_atom_rows_decode_as_tuples() {
         revision: 1,
         supersedes: None,
         memory: Memory {
+            meta: None,
             id: "r".into(),
             key: "D0:0".into(),
             source: String::new(),
@@ -326,7 +328,7 @@ fn routing_uses_safe_defaults_and_remote_slots_are_shared_across_clones() {
     }))
     .with_distill_concurrency(3)
     .unwrap();
-    let _foreground = ACTIVITY.enter();
+    let _foreground = router.activity.enter();
     let active = AtomicUsize::new(0);
     let peak = AtomicUsize::new(0);
     let barrier = std::sync::Barrier::new(3);

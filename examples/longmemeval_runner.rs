@@ -40,6 +40,7 @@ fn retrieve(job: Job, models: &EngineModels) -> Result<Value, Box<dyn Error>> {
             session_date(&session.date).ok_or("invalid session date")?,
         );
         let record = Memory {
+            meta: None,
             key: id.clone(),
             id,
             source: session.date,
