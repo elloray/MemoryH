@@ -187,6 +187,8 @@ history = engine.history("team-a:release")
 
 | 环境变量 | 默认值 | 作用说明 |
 | --- | --- | --- |
+| `MEMORYH_VECTOR_STORAGE` | `fp32` | 设为 `compact_sq8` 直接以紧凑 SQ8 格式落盘向量（减少约 74.6% 纯向量磁盘体积） |
+| `MEMORYH_COMPACT_RECOMPUTE_BUDGET` / `_SIGMA` | `16` / `2.0` | `CompactSq8` 选择性按需复算的单次查询最大复算条数（`0` 关闭复算）与统计误差带倍数（`inf` 启用最坏上界） |
 | `MEMORYH_EMBED_DIMENSION` / `MEMORYH_EMBED_SPACE` | Qwen 的默认空间 | 自定义 HTTP 编码器的输出维度与持久化空间标识 |
 | `MEMORYH_SCANN_LIB` | `target/scann-eval/deps/build/libscann_core.*` | 显式指定原生 ScaNN 桥接动态库路径 |
 | `MEMORYH_MAIN_CANDIDATES` | 本地 `24→64` / 远程 `64` | 整题送入 Yuanbao 重排的候选上限（显式设置时采用固定预算） |
