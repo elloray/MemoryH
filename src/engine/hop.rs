@@ -164,15 +164,13 @@ impl FollowUp {
             keywords.first()?
         };
         let mut queries = strings("queries", 2);
-        if question.to_lowercase().contains(&anchor.to_lowercase()) {
-            let normalize = |s: &str| {
-                s.trim()
-                    .trim_end_matches(['?', '？', '.', '。'])
-                    .to_lowercase()
-            };
-            let asked = normalize(question);
-            queries.retain(|q| normalize(q) != asked);
-        }
+        let normalize = |s: &str| {
+            s.trim()
+                .trim_end_matches(['?', '？', '.', '。'])
+                .to_lowercase()
+        };
+        let asked = normalize(question);
+        queries.retain(|q| normalize(q) != asked);
         if !bridge_needed && first_person(question) {
             queries.retain(|q| first_person(q));
         }
@@ -260,7 +258,15 @@ impl HopSearch<'_> {
             queries: follow
                 .queries
                 .iter()
-                .map(|q| format!("{q} [Known clue: {}]", follow.anchor))
+                .map(|q| {
+                    if q.to_lowercase().contains(&follow.anchor.to_lowercase())
+                        || !follow.anchor.chars().any(char::is_alphabetic)
+                    {
+                        q.clone()
+                    } else {
+                        format!("{q} [Known clue: {}]", follow.anchor)
+                    }
+                })
                 .collect(),
             ..Default::default()
         };

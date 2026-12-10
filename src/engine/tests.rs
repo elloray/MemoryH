@@ -133,6 +133,23 @@ mod hop_tests {
             )
             .is_none()
         );
+        // Repeating the exact original question must also be rejected when the anchor
+        // is a newly discovered value not mentioned in the question.
+        let numeric_repeat = serde_json::json!({
+            "status": "need_hop2",
+            "anchor": "25",
+            "keywords": ["25"],
+            "queries": ["How many years older am I than when I finished school?"]
+        });
+        assert!(
+            hop::FollowUp::grounded(
+                &numeric_repeat,
+                &[hop::Evidence::new("I finished school at age 25.", None)],
+                "How many years older am I than when I finished school?",
+                true
+            )
+            .is_none()
+        );
     }
 
     #[test]

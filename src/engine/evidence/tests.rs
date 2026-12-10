@@ -28,6 +28,28 @@ fn positive_turns_keep_their_slots_across_sessions_including_zero_score() {
 }
 
 #[test]
+fn negative_tail_diversifies_without_displacing_positive_or_assistant_hits() {
+    let mut records = originals(&[
+        "A:1", "B:0", "B:1", "B:2", "B:3", "B:4", "C:0", "D:0", "E:0",
+    ]);
+    records[0].memory.body = "assistant: Here is the exact recipe I suggested.".into();
+    // Only A:1 (an assistant hit) is positive; B floods the top of the negative tail.
+    let scores = [4.0, -0.8, -0.9, -1.0, -1.1, -1.2, -1.5, -1.6, -1.7];
+    let mut order: Vec<_> = (0..records.len()).collect();
+    diversify(&mut order, &records, &scores, 6);
+    // Assistant positive hit remains Rank #1 untouched.
+    assert_eq!(order[0], 0);
+    // B:1 is ±1 adjacent to B:0 and B:3/B:4 exceed the soft tail quota, so C:0/D:0/E:0 enter Top-6.
+    let top6: BTreeSet<_> = order[..6].iter().copied().collect();
+    assert!(top6.contains(&1)); // B:0
+    assert!(top6.contains(&3)); // B:2 (non-adjacent second turn of B)
+    assert!(top6.contains(&6)); // C:0
+    assert!(top6.contains(&7)); // D:0
+    assert!(top6.contains(&8)); // E:0
+    assert!(!top6.contains(&2)); // B:1 deferred (±1 adjacent to B:0)
+}
+
+#[test]
 fn aggregate_slots_keep_novel_facts_then_uncovered_windows_across_the_score_boundary() {
     let rows = originals(&[
         "S:0", "S:1", "S:2", "S:5", "S:8", "S:11", "S:12", "U:0", "legacy",

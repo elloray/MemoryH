@@ -16,8 +16,9 @@ pub(super) const INSTRUCTION: &str = concat!(
     "比较或计算（含询问某事发生时多大或已经多久）若依赖分别存储的事实，必须把两个操作数分别写成独立子问，保留对象与时间；",
     "询问两件事谁先发生，分别查两者日期；询问某事件之前做过多少事，分别查符合条件的事件和界定范围的事件，intent 仍为 inventory。并列问题也拆开。",
     "单个事实，或不依赖另一事件、只有一种收录条件的清点题，subquestions 必须是空数组。清点题若明确并列两种动作或状态，分别检索各自的证据。不要生成背景知识、同义追问或后续任务。",
-    "subquestions 为零或二至四条，不补充事实。keywords 写二至四个同语言的核心实体、简称或同义词。英文名词用单数，补充说话者可能使用的另一种动作或身份表达，不写 count 等问题类型，不猜答案。",
-    "仅 inventory 输出 inventory_filters，每种收录条件一组。topics 用英文单数类别及同义词，states 选拥有 owned、购买 purchased、完成 completed、待办 pending、计划 planned，subject 填 user、人名或不限 *。time_quote 照抄题中时间范围，from/until 填 ISO 起止日，无限制三项留空。提问日期仅供换算。",
+    "subquestions 为零或二至四条，不补充事实。keywords 写二至六个同语言的核心实体、简称、同义词或常见下位词。英文名词用单数，补充说话者可能使用的另一种动作或身份表达，不写 count 等问题类型，不猜答案。",
+    "涉及集合类或泛称名词时，keywords 和 topics 需补充日常口语中最常见的具体成员或下位词（如 pet 补 dog、cat；vehicle 补 car、bike）。",
+    "仅 inventory 输出 inventory_filters，每种收录条件一组。topics 用英文单数类别、同义词及常见具体下位词，states 选拥有 owned、购买 purchased、完成 completed、待办 pending、计划 planned，subject 填 user、人名或不限 *。time_quote 照抄题中时间范围，from/until 填 ISO 起止日，无限制三项留空。提问日期仅供换算。",
     "仅在明确征求建议时选 recommendation。问本人已有物品的名称或型号、列举一段时间内完成的事，都选 inventory；单问某事发生的日期选 lookup。只从问题正文抄 time_quote，不能抄 Question date；没有限定时填写空串。",
     r#"例：问某事发生时我多大，subquestions 分别查我的出生日期（或已知年龄及其日期）和该事件的日期。清点日期例：before April 2024 对应 time_quote="before April 2024", from="", until="2024-03-31"。"#,
     r#"
@@ -30,8 +31,8 @@ pub(super) const INSTRUCTION: &str = concat!(
 const PLAN_GRAMMAR: &str = r#"root ::= "{\"bridge_needed\":" boolean ",\"intent\":" (ordinary | inventory) "}"
 ordinary ::= ("\"lookup\"" | "\"recommendation\"") common
 inventory ::= "\"inventory\"" common ",\"inventory_filters\":[" filter ("," filter){0,3} "]"
-common ::= ",\"keywords\":[" string "," string ("," string){0,2} "],\"subquestions\":[" (string ("," string){1,3})? "]"
-filter ::= "{\"subject\":" string ",\"states\":[" state ("," state){0,4} "],\"topics\":[" string ("," string){0,3} "],\"time_quote\":" (unbounded | bounded) "}"
+common ::= ",\"keywords\":[" string "," string ("," string){0,4} "],\"subquestions\":[" (string ("," string){1,3})? "]"
+filter ::= "{\"subject\":" string ",\"states\":[" state ("," state){0,4} "],\"topics\":[" string ("," string){0,5} "],\"time_quote\":" (unbounded | bounded) "}"
 unbounded ::= "\"\",\"from\":\"\",\"until\":\"\""
 bounded ::= "\"" char+ "\"" ",\"from\":" date ",\"until\":" date
 state ::= "\"owned\"" | "\"purchased\"" | "\"completed\"" | "\"pending\"" | "\"planned\""
@@ -59,7 +60,7 @@ pub(in crate::engine) struct Plan {
 
 impl Plan {
     pub(in crate::engine) fn inventory_recall_view(&self) -> Option<String> {
-        if self.intent != QueryIntent::Inventory || self.variants.len() != 1 {
+        if self.intent != QueryIntent::Inventory {
             return None;
         }
         let mut terms: Vec<&str> = Vec::new();
@@ -78,8 +79,36 @@ impl Plan {
                 terms.push(term);
             }
         }
+        if terms.is_empty() {
+            return None;
+        }
         let view = terms.join(" ");
-        (!view.is_empty() && !view.eq_ignore_ascii_case(&self.variants[0])).then_some(view)
+        if self.variants.iter().any(|v| v.eq_ignore_ascii_case(&view)) {
+            return None;
+        }
+        if self.variants.len() > 1 {
+            let existing: std::collections::HashSet<String> = self
+                .variants
+                .iter()
+                .flat_map(|v| {
+                    let norm = crate::retrieval::normalized_text(v).into_owned();
+                    crate::retrieval::tokenize(&norm)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let adds_term = terms.iter().any(|t| {
+                let norm = crate::retrieval::normalized_text(t);
+                crate::retrieval::tokenize(&norm)
+                    .into_iter()
+                    .any(|tok| !existing.contains(tok))
+            });
+            if !adds_term {
+                return None;
+            }
+        }
+        Some(view)
     }
 }
 
@@ -88,7 +117,7 @@ impl Splitter {
         let ordinary = json!({"type":"object","properties":{
             "bridge_needed":{"type":"boolean"},"intent":{"enum":["lookup","recommendation"]},
             "subquestions":{"type":"array","items":{"type":"string"},"maxItems":4},
-            "keywords":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4}
+            "keywords":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":6}
         },"required":["intent","subquestions","keywords","bridge_needed"],"additionalProperties":false});
         let mut inventory = ordinary.clone();
         inventory["properties"]["intent"] = json!({"const":"inventory"});
@@ -167,11 +196,14 @@ impl Splitter {
         };
         let input = json!({"question":question,"evidence":evidence});
         let timeout = Duration::from_secs(8);
-        let instruction = r#"Resolve a serial memory question from quoted evidence. Read the missing attribute separately from the clue that identifies its owner. If a passage identifies the owner but gives no value for that attribute, copy the owner's name as anchor and search for the attribute. Use a session date only for a time question.
-Example question: Which instrument does the teacher who hired Jo play?
+        let instruction = r#"Resolve a serial memory question from quoted evidence. Read the missing attribute separately from the clue that identifies its owner. Never repeat the original question verbatim. If a passage identifies the owner but gives no value for that attribute, copy the owner's name as anchor and search for the attribute. If a comparison or difference question needs two separately stored facts and the evidence only gives one value, copy a grounded clue from the evidence as anchor and search directly for the missing second fact. Use a session date only for a time question.
+Example 1 (entity bridge): Which instrument does the teacher who hired Jo play?
 Evidence: Mara hired Jo. Some teachers play music.
 Return: {"anchor":"Mara","keywords":["Mara"],"queries":["Which instrument does Mara play?"],"status":"need_hop2"}
-If another passage says Mara plays the harp, return {"anchor":"","status":"sufficient"}. Use the same empty response when no evidence identifies the referenced person or event. Check the direction of the relationship and which person owns the missing fact. Roles identify speakers and cannot be clues. Keep the original subject of each action, including first-person references. Respond in the question's language."#;
+Example 2 (missing operand): How much heavier is my current pack than my old pack?
+Evidence: My old pack weighed 12 pounds.
+Return: {"anchor":"pack","keywords":["pack"],"queries":["How much does my current pack weigh?"],"status":"need_hop2"}
+If the evidence already supplies all needed values, return {"anchor":"","status":"sufficient"}. Use the same empty response when no evidence identifies the referenced person, object, or event. Check the direction of the relationship and which person owns the missing fact. Roles identify speakers and cannot be clues. Keep the original subject of each action, including first-person references. Respond in the question's language."#;
         let reply = self.complete(
             LlmRole::FollowUp,
             instruction,
@@ -308,7 +340,7 @@ pub(super) fn parse(query: &str, decoded: &Value) -> Result<Plan> {
     }
     let mut keywords = Vec::new();
     if let Some(items) = decoded["keywords"].as_array() {
-        for item in items.iter().take(4) {
+        for item in items.iter().take(6) {
             if let Some(term) = item.as_str().map(str::trim)
                 && !term.is_empty()
                 && term.chars().count() <= 64

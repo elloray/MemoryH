@@ -95,6 +95,8 @@ impl Delivery<'_> {
             .filter(|&i| live(&records[i]))
             .collect();
         let mut openers = vec![None; selected.len()];
+        let mut anchor_turns = vec![None; selected.len()];
+        let mut opener_gaps = Vec::new();
         let neighborhoods: Vec<Vec<&str>> = selected
             .iter()
             .enumerate()
@@ -104,10 +106,22 @@ impl Delivery<'_> {
                     return vec![];
                 }
                 let key = m.index_key();
-                if let Some((session, n, width)) = evidence::turn(&key)
-                    && n >= 4
-                {
-                    openers[rank] = self.heads.get(&format!("{session}{:0width$}", 0));
+                if let Some((session, n, width)) = evidence::turn(&key) {
+                    anchor_turns[rank] = Some(n);
+                    if n >= 4 {
+                        openers[rank] = self.heads.get(&format!("{session}{:0width$}", 0));
+                        // Prefetch turns strictly between opener 0 and the -2 neighbor so
+                        // a 1-turn user hole right after an included opener can be bridged
+                        // without a second disk read.
+                        if openers[rank].is_some() && n <= 6 {
+                            for gap in 1..n.saturating_sub(2) {
+                                if let Some(id) = self.heads.get(&format!("{session}{gap:0width$}"))
+                                {
+                                    opener_gaps.push(id);
+                                }
+                            }
+                        }
+                    }
                 }
                 evidence::offset_keys(&key, evidence::DELIVERY_OFFSETS)
                     .filter_map(|key| self.heads.get(&key))
@@ -119,6 +133,7 @@ impl Delivery<'_> {
             .flatten()
             .copied()
             .chain(openers.iter().flatten().copied())
+            .chain(opener_gaps.into_iter())
             .filter(|id| !known.contains_key(*id))
             .map(str::to_owned)
             .collect();
@@ -244,25 +259,31 @@ impl Delivery<'_> {
                 let turns = &extents[session];
                 let at = turns.partition_point(|&t| t < n);
                 let bridge = at > 0 && at < turns.len() && turns[at] - turns[at - 1] <= 4;
-                let opener = offset == neighbors.len();
+                let fetched_opener = offset == neighbors.len();
                 let role = evidence::record_role(row);
-                if opener && (cost > 160 || matches!(role, Some("assistant" | "system"))) {
+                if fetched_opener && (cost > 160 || matches!(role, Some("assistant" | "system"))) {
                     continue;
                 }
-                let tier = match (cost <= 160, bridge, opener) {
+                let is_opener = fetched_opener
+                    || (n == 0 && !matches!(role, Some("assistant" | "system")));
+                let dense = drafts[groups[rank]].anchors.len() >= 3;
+                let close_opener = is_opener && anchor_turns[rank].is_some_and(|t| t <= 12);
+                let tier = match (cost <= 160, bridge, is_opener) {
                     (true, _, true) if rank < self.core_anchors => 0,
                     (true, true, _) => 0,
-                    (true, false, false) => 1,
-                    (true, false, true) => 2,
-                    _ => 3,
+                    (true, false, false) if !dense => 1,
+                    (true, false, true) if close_opener => 2,
+                    (true, false, false) => 3,
+                    (true, false, true) => 4,
+                    _ => 5,
                 };
                 candidates.push(((tier, rank, offset), row));
             }
         }
         candidates.sort_by_key(|(priority, _)| *priority);
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::<&str>::new();
         for ((_, rank, _), row) in candidates {
-            if !seen.insert(&row.memory.id) {
+            if !seen.insert(row.memory.id.as_str()) {
                 continue;
             }
             let d = &mut drafts[groups[rank]];
@@ -275,6 +296,63 @@ impl Delivery<'_> {
             remaining = remaining + d.cost - cost;
             d.cost = cost;
             d.text = text;
+        }
+        // Close a short user-turn gap (1..=3) between an already-included session
+        // opener (turn 0) and the next rendered turn in the same block.
+        let mut draft_order: Vec<usize> = (0..drafts.len())
+            .filter(|&i| !drafts[i].anchors.is_empty())
+            .collect();
+        draft_order.sort_by_key(|&i| drafts[i].first_rank);
+        for gi in draft_order {
+            let gap_span = {
+                let d = &drafts[gi];
+                if d.rows.len() < 2 {
+                    None
+                } else {
+                    let first_key = d.rows[0].0.memory.index_key();
+                    let second_key = d.rows[1].0.memory.index_key();
+                    match (evidence::turn(&first_key), evidence::turn(&second_key)) {
+                        (Some((s0, 0, width)), Some((s1, next, _)))
+                            if s0 == s1 && (2..=4).contains(&next) =>
+                        {
+                            Some((s0.to_owned(), width, next))
+                        }
+                        _ => None,
+                    }
+                }
+            };
+            let Some((session, width, next)) = gap_span else {
+                continue;
+            };
+            for t in 1..next {
+                let Some(id) = self.heads.get(&format!("{session}{t:0width$}")) else {
+                    continue;
+                };
+                if anchors.contains(id) || seen.contains(id) {
+                    continue;
+                }
+                let Some(&row) = known.get(id) else {
+                    continue;
+                };
+                if !live(row) || evidence::record_role(row) != Some("user") {
+                    continue;
+                }
+                let row_cost = self.measure(&row.memory.evidence_body())?;
+                if row_cost > 160 {
+                    continue;
+                }
+                let d = &mut drafts[gi];
+                let pos = insert(d, row, row.memory.evidence_body());
+                let (text, cost) = self.price(d, &anchors)?;
+                if cost > remaining + d.cost {
+                    d.rows.remove(pos);
+                    continue;
+                }
+                remaining = remaining + d.cost - cost;
+                d.cost = cost;
+                d.text = text;
+                seen.insert(row.memory.id.as_str());
+            }
         }
         // Restore verbatim anchors when the remaining space can pay for them.
         for (rank, &i) in selected.iter().enumerate() {
@@ -683,5 +761,161 @@ mod tests {
             .unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].anchor_ids, ["note-id"]);
+    }
+
+    #[test]
+    fn close_opener_beats_dense_block_peripheral_neighbor_while_distant_opener_waits() {
+        // Dense session A has 3 anchors (A:0, A:2, A:4) and a peripheral neighbor A:6.
+        // Sparse session B has 1 close anchor (B:8 <= 12) with opener B:0.
+        // Distant long-chat session C has 1 far anchor (C:40 > 12) with opener C:0.
+        let records: Vec<_> = ["A:0", "A:2", "A:4", "B:8", "C:40", "A:6", "B:0", "C:0"]
+            .into_iter()
+            .map(|id| Record {
+                revision: 1,
+                supersedes: None,
+                memory: Memory {
+                    meta: None,
+                    id: id.into(),
+                    key: id.into(),
+                    body: "user: short context".into(),
+                    source: String::new(),
+                },
+            })
+            .collect();
+        let heads = records
+            .iter()
+            .map(|r| (r.memory.key.clone(), r.memory.id.clone()))
+            .collect();
+        let anchors = HashSet::from(["A:0", "A:2", "A:4", "B:8", "C:40"]);
+        let row = |i: usize| (&records[i], Cow::Borrowed(records[i].memory.body.as_str()));
+        let ctx = QueryContext::default();
+        // Budget fits all 5 anchors + exactly 1 extra short context turn.
+        let base_a = render(&[row(0), row(1), row(2)], &ctx, &anchors).len() + 2;
+        let base_b_with_opener = render(&[row(6), row(3)], &ctx, &anchors).len() + 2;
+        let base_c = render(&[row(4)], &ctx, &anchors).len() + 2;
+        let blocks = Delivery {
+            core_anchors: 0,
+            heads: &heads,
+            source_heads: &heads,
+            context: &ctx,
+            sources: &HashMap::new(),
+            budget: base_a + base_b_with_opener + base_c,
+            tokenizer: None,
+        }
+        .build(&records, &[0, 1, 2, 3, 4], |_| unreachable!(), "", &[])
+        .unwrap();
+        let ids: Vec<_> = blocks
+            .iter()
+            .flat_map(|b| b.source_ids.iter().map(String::as_str))
+            .collect();
+        // B:0 (close opener, tier 2) beats A:6 (dense block peripheral neighbor, tier 3).
+        assert!(ids.contains(&"B:0"));
+        assert!(!ids.contains(&"A:6"));
+
+        // Now give budget for 2 extra turns: A:6 (tier 3) beats C:0 (distant opener at turn 40, tier 4).
+        let base_a_with_n = render(&[row(0), row(1), row(2), row(5)], &ctx, &anchors).len() + 2;
+        let blocks2 = Delivery {
+            core_anchors: 0,
+            heads: &heads,
+            source_heads: &heads,
+            context: &ctx,
+            sources: &HashMap::new(),
+            budget: base_a_with_n + base_b_with_opener + base_c,
+            tokenizer: None,
+        }
+        .build(&records, &[0, 1, 2, 3, 4], |_| unreachable!(), "", &[])
+        .unwrap();
+        let ids2: Vec<_> = blocks2
+            .iter()
+            .flat_map(|b| b.source_ids.iter().map(String::as_str))
+            .collect();
+        assert!(ids2.contains(&"B:0"));
+        assert!(ids2.contains(&"A:6"));
+        assert!(!ids2.contains(&"C:0"));
+    }
+
+    #[test]
+    fn included_opener_bridges_single_short_user_turn_gap() {
+        let mk = |id: &str, body: &str| Record {
+            revision: 1,
+            supersedes: None,
+            memory: Memory {
+                meta: None,
+                id: id.into(),
+                key: id.into(),
+                body: body.into(),
+                source: String::new(),
+            },
+        };
+        let records = vec![
+            mk("S:6", "user: anchor turn"),
+            mk("S:4", "user: adjacent -2"),
+            mk("S:0", "user: opening premise"),
+            mk("S:2", "user: middle user fact"),
+            mk("S:3", "assistant: assistant reply"),
+        ];
+        let heads = records
+            .iter()
+            .map(|r| (r.memory.key.clone(), r.memory.id.clone()))
+            .collect();
+        let blocks = Delivery {
+            core_anchors: 0,
+            heads: &heads,
+            source_heads: &heads,
+            context: &Default::default(),
+            sources: &HashMap::new(),
+            budget: 4096,
+            tokenizer: None,
+        }
+        .build(&records, &[0], |_| unreachable!(), "", &[])
+        .unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].source_ids, ["S:0", "S:2", "S:4", "S:6"]);
+    }
+
+    #[test]
+    fn turn_zero_neighbor_gets_opener_priority_in_dense_block() {
+        let mk = |id: &str, body: &str| Record {
+            revision: 1,
+            supersedes: None,
+            memory: Memory {
+                meta: None,
+                id: id.into(),
+                key: id.into(),
+                body: body.into(),
+                source: String::new(),
+            },
+        };
+        // Dense block A has anchors at A:1, A:3, A:5 (so A:0 arrives via neighbor offset -1).
+        // A:0 (short user opener, tier 2) must precede A:7 (dense peripheral neighbor, tier 3).
+        let records = vec![
+            mk("A:5", "user: anchor five"),
+            mk("A:3", "user: anchor three"),
+            mk("A:1", "assistant: reply one"),
+            mk("A:7", "user: peripheral seven"),
+            mk("A:0", "user: opening zero"),
+        ];
+        let heads = records
+            .iter()
+            .map(|r| (r.memory.key.clone(), r.memory.id.clone()))
+            .collect();
+        let anchors = HashSet::from(["A:5", "A:3", "A:1"]);
+        let row = |i: usize| (&records[i], Cow::Borrowed(records[i].memory.body.as_str()));
+        let ctx = QueryContext::default();
+        let budget = render(&[row(4), row(2), row(1), row(0)], &ctx, &anchors).len() + 2;
+        let blocks = Delivery {
+            core_anchors: 0,
+            heads: &heads,
+            source_heads: &heads,
+            context: &ctx,
+            sources: &HashMap::new(),
+            budget,
+            tokenizer: None,
+        }
+        .build(&records, &[0, 1, 2], |_| unreachable!(), "", &[])
+        .unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].source_ids.iter().any(|id| id == "A:0"));
+        assert!(!blocks[0].source_ids.iter().any(|id| id == "A:7"));
     }
 }

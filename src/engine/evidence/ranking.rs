@@ -4,6 +4,9 @@ use super::*;
 use crate::Record;
 
 /// Defer repeated wording and dense runs within a bounded relevance window.
+/// Positive and negative turns are diversified independently so a negative hit
+/// never displaces a nonnegative turn, while the negative tail still avoids
+/// letting one session or ±1 adjacent turns monopolize remaining Top-K slots.
 pub(in crate::engine) fn diversify(
     order: &mut [usize],
     records: &[Record],
@@ -22,37 +25,77 @@ pub(in crate::engine) fn diversify(
     // An unrelated session may not borrow a slot from a nonnegative turn.
     order.sort_by_key(|&i| relevance[i] < 0.);
     let positive = order.partition_point(|&i| relevance[i] >= 0.);
-    let order = &mut order[..positive];
     let mut counts = HashMap::new();
     let mut seen = HashSet::new();
+    let mut covered_neighbors = HashSet::new();
     let mut last = None;
     let mut run = 0;
-    let depth = k.min(order.len());
-    let quota = depth.div_ceil(5).max(2);
-    for pos in 0..depth {
-        let end = order.len().min(pos + depth.min(32));
-        let best = (pos..end)
-            .min_by_key(|&j| {
-                let m = &records[order[j]].memory;
-                let Some(s) = sessions[order[j]] else {
-                    return (false, false);
-                };
-                (
-                    seen.contains(&(s, m.body.as_str())),
-                    counts.get(s).copied().unwrap_or(0) >= quota || (last == Some(s) && run >= 2),
-                )
-            })
-            .unwrap();
-        // Keep the relative order of every deferred candidate.
-        order[pos..=best].rotate_right(1);
-        let m = &records[order[pos]].memory;
-        let session = sessions[order[pos]];
-        if let Some(s) = session {
-            *counts.entry(s).or_insert(0) += 1;
-            seen.insert((s, m.body.as_str()));
+    {
+        let pos_order = &mut order[..positive];
+        let depth = k.min(pos_order.len());
+        let quota = depth.div_ceil(5).max(2);
+        for pos in 0..depth {
+            let end = pos_order.len().min(pos + depth.min(32));
+            let best = (pos..end)
+                .min_by_key(|&j| {
+                    let m = &records[pos_order[j]].memory;
+                    let Some(s) = sessions[pos_order[j]] else {
+                        return (false, false);
+                    };
+                    (
+                        seen.contains(&(s, m.body.as_str())),
+                        counts.get(s).copied().unwrap_or(0) >= quota
+                            || (last == Some(s) && run >= 2),
+                    )
+                })
+                .unwrap();
+            // Keep the relative order of every deferred candidate.
+            pos_order[pos..=best].rotate_right(1);
+            let chosen = pos_order[pos];
+            let m = &records[chosen].memory;
+            let session = sessions[chosen];
+            if let Some(s) = session {
+                *counts.entry(s).or_insert(0) += 1;
+                seen.insert((s, m.body.as_str()));
+                covered_neighbors.extend(offset_keys(&keys[chosen], &[-1, 1]));
+            }
+            run = if session == last { run + 1 } else { 1 };
+            last = session;
         }
-        run = if session == last { run + 1 } else { 1 };
-        last = session;
+    }
+    if positive < k && positive < order.len() {
+        let tail = &mut order[positive..];
+        let depth = (k - positive).min(tail.len());
+        let tail_quota = 2usize;
+        for pos in 0..depth {
+            let end = tail.len().min(pos + depth.min(32));
+            let best = (pos..end)
+                .min_by_key(|&j| {
+                    let idx = tail[j];
+                    let m = &records[idx].memory;
+                    let Some(s) = sessions[idx] else {
+                        return (false, false, false);
+                    };
+                    (
+                        seen.contains(&(s, m.body.as_str())),
+                        covered_neighbors.contains(keys[idx].as_ref()),
+                        counts.get(s).copied().unwrap_or(0) >= tail_quota
+                            || (last == Some(s) && run >= 2),
+                    )
+                })
+                .unwrap();
+            tail[pos..=best].rotate_right(1);
+            let chosen = tail[pos];
+            let m = &records[chosen].memory;
+            let session = sessions[chosen];
+            if let Some(s) = session {
+                *counts.entry(s).or_insert(0) += 1;
+                seen.insert((s, m.body.as_str()));
+                covered_neighbors.extend(offset_keys(&keys[chosen], &[-1, 1]));
+            }
+            run = if session == last { run + 1 } else { 1 };
+            last = session;
+        }
     }
 }
 

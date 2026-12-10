@@ -121,7 +121,7 @@ impl Filter {
 pub(super) fn filter_schema() -> Value {
     json!({"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","additionalProperties":false,
         "required":["topics","states","subject","time_quote","from","until"],"properties":{
-        "topics":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string"}},
+        "topics":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"string"}},
         "states":{"type":"array","minItems":1,"maxItems":5,"items":{"enum":STATES}},
         "subject":{"type":"string"},"time_quote":{"type":"string"},"from":{"type":"string"},"until":{"type":"string"}}}})
 }
