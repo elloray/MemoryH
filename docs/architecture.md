@@ -47,14 +47,14 @@ flowchart TB
     subgraph Storage["版本化存储与 MVCC 快照内核 (src/storage/)"]
         GC["机会式组提交队列 (SharedStore: 最多 64 请求 / 1 MiB 共享 fsync)"]
         WAL["追加式段日志 (.mhl WAL: 修订号 + CRC32 帧校验)"]
-        MHI["封段内存映射索引 (.mhi MHIDX003: 64 KiB 惰性校验)"]
+        MHI["封段内存映射索引 (.mhi MHIDX004: 64 KiB 惰性校验)"]
         Cache["双层内存缓存 (字节预算原文 LRU + 4 KiB 对齐块缓存)"]
         Snap["无锁 MVCC 读取快照 (im 持久化结构: heads + 活跃位图)"]
     end
 
     subgraph Index["双路混合召回索引层 (src/retrieval/)"]
         BM25["词法索引 (Jieba 分词 + Block-Max BM25 + 前 16 轮实体继承)"]
-        SQ8["精确向量层 (≤19,999 行: WAL SQ8 + NEON sdot + FP32 残差上界复算)"]
+        SQ8["精确/紧凑向量层 (≤19,999 行: WAL SQ8 + NEON sdot + FP32 复算或按需重算)"]
         ScaNN["大规模近似层 (≥20,000 行: 原生 ScaNN 分区 + 50 ms 后台增量索引)"]
     end
 
@@ -132,7 +132,8 @@ flowchart LR
 
 ### 4.1 版本化持久存储与 MVCC 快照（`Store` / `SharedStore`）
 
-- **追加式段日志与崩溃自愈**：每个非空事务分配递增修订号并写入带 CRC32 的 `.mhl` 二进制段（默认目标 `64 MiB`），启动自动截断崩溃留下的半帧并校验完整帧；段封存时原子生成 `MHIDX003` `.mhi` 内存映射索引，按 `64 KiB` 块首次访问惰性校验 CRC。
+- **追加式段日志与崩溃自愈**：每个非空事务分配递增修订号并写入带 CRC32 的 `.mhl` 二进制段（默认目标 `64 MiB`），启动自动截断崩溃留下的半帧并校验完整帧；段封存时原子生成 `MHIDX004` `.mhi` 内存映射索引（向下兼容 `MHIDX003`/`MHIDX002`），按 `64 KiB` 块首次访问惰性校验 CRC。
+- **冷段 FP32 向量剥离与紧凑落盘**：通过 `Options::with_vector_storage(VectorStorage::CompactSq8)` 可在写入时直接以紧凑 SQ8 格式（tag `8/9`，每条仅 `12 + dim` 字节，保留精确量化残差上界）持久化，减少 **74.6%** 的纯向量磁盘占用；对已有 FP32 数据库，也可调用 `Store::compact_sealed_vectors(keep_recent_fp32)` 或 `compact_vectors()` 原子剥离冷段 FP32 向量并刷新 `.mhi` 检查点，支持热段 FP32 与冷段 SQ8 混合共存且不破坏 MVCC 审计链路。
 - **机会式组提交与多级缓存**：并发写入时首个线程充当 Leader，自动合并等待队列中最多 `64` 个请求或 `1 MiB` 负载共享一次 `fsync`（单写者零等待）；冷读按段偏移排序批量 `pread`，配合字节预算原文 LRU（默认 `16 MiB`）与可选 `4 KiB` 对齐块缓存降低随机 I/O。
 - **无锁读取快照**：基于 `im` 持久化结构维护当前 `heads` 与活跃位图，读取无需持有写入互斥锁。
 
@@ -140,7 +141,8 @@ flowchart LR
 
 - **会话实体继承 BM25**：识别 `<session_id>:<turn_no>` 对话轮次键后，自动向前追溯 16 轮内最近 8 条发言，提取最多 12 个专名、书名/引号词与字母数字混合型号锚点，以 `0.25×` 词频计入倒排索引；前序轮次发生 `Replace` 或 `Retract` 时自动同步重算。
 - **双层向量索引**：
-  - `≤ 19,999` 活跃向量：常驻每维 1 字节 INT8 标量量化码，利用 ARM64 NEON `sdot` 与双侧量化残差上界筛选候选后回读 WAL 映射做 FP32 精确复算，常驻内存缩减至 1/4 且 Top-K 精度零损失。
+  - `≤ 19,999` 活跃向量：默认模式在内存常驻每维 1 字节 INT8 标量量化码，利用 ARM64 NEON `sdot` 与双侧量化残差上界筛选候选后回读 WAL 映射做 FP32 精确复算，常驻内存缩减至 1/4 且 Top-K 精度零损失。
+  - **紧凑 SQ8 两级检索与选择性按需复算**：当段内向量采用 `CompactSq8` 落盘（或经冷段剥离后）无磁盘 FP32 可读时，一级使用 NEON `sdot` 粗筛 + 零查询量化误差的 `FP32 × SQ8` 非对称点积；二级基于残差统计误差带（默认 `MEMORYH_COMPACT_RECOMPUTE_SIGMA=2.0`、`MEMORYH_COMPACT_RECOMPUTE_BUDGET=16`）跨子问去重选出 Top-16 近邻平局与 Top-K 边界候选，通过 `SessionAnchors::format_envelope` 还原原编码上下文并单批调用进程内编码器按需复算，结合 512 条精确向量 LRU 缓存避免跨跳重复计算。可通过 `MEMORYH_VECTOR_STORAGE=compact_sq8` 启用，或设预算为 `0` 切换纯非对称 SQ8 扫描。
   - `≥ 20,000` 活跃向量：后台无锁构建 Google ScaNN k-means 分区索引（十万级以上自动启用非对称哈希 AH 候选与 BF16 重排），新写入实时点积可见并按 `50 ms` 窗口后台增量合并。
 
 ### 4.3 后台双粒度蒸馏与动态时间线组卡（`src/engine/distilled/`）
@@ -167,4 +169,4 @@ flowchart LR
 - **单进程独占文件锁，进程内高并发**：单个 MemoryH 目录通过文件锁由**单进程独占打开**；进程内多线程请共享同一个 `SharedStore` 或 `MemoryEngine`（支持 `Clone`），以复用无锁读取快照与机会式组提交。多进程共享建议在外部封装轻量 HTTP/gRPC 服务。
 - **批量导入 vs 原子事务**：`apply(&mutations)` 将整批变更作为单个原子修订提交；大批量历史导入可使用 `MemoryEngine::ingest(&mutations)`（按 128 条窗口流水线编码并分段持久化，中途报错会保留已提交前缀）。
 - **向量空间一致性保护**：`MemoryEngine` 首次写入时在库目录记录编码器精度标记（如 `INT8`、`MPS_FP16`、`GGML_Q8_0`），防止不同量化后端混写造成向量空间漂移；切换编码后端时请使用 [跨精度迁移工具](deployment-and-routing.md#5-检索预算调优与跨精度迁移)。
-- **格式版本保护**：项目处于 `0.1.x` 演进阶段，`.mhl` 段日志与 `MHIDX003` `.mhi` 索引均包含显式魔数、版本号与 CRC32 保护。
+- **格式版本保护**：项目处于 `0.1.x` 演进阶段，`.mhl` 段日志与 `MHIDX004` `.mhi` 索引（兼容 `MHIDX003`/`MHIDX002`）均包含显式魔数、版本号与 CRC32 保护。
