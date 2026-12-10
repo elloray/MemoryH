@@ -9,6 +9,7 @@ fn tokens_follow_immutable_neighbors_and_question_dates() {
 
     let record = |id: &str, key: &str| Record {
         memory: Memory {
+            meta: None,
             id: id.into(),
             key: key.into(),
             body: "short text".into(),
@@ -72,6 +73,7 @@ fn cached_windows_follow_the_subquestion_and_pool_only_its_own_rows() {
         id: "immutable".into(),
         day: None,
         asked: None,
+        session_context: None,
         adjacent: vec![],
     };
     let keys = [Some(key)];

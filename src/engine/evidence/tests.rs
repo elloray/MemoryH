@@ -6,6 +6,7 @@ fn originals(keys: &[&str]) -> Vec<Record> {
     keys.iter()
         .map(|key| Record {
             memory: Memory {
+                meta: None,
                 key: (*key).into(),
                 id: format!("latest-{key}"),
                 source: String::new(),
@@ -98,7 +99,7 @@ fn all_weak_inventory_keeps_a_user_account_for_an_assistant_only_head_session() 
 #[test]
 fn lookup_restores_live_bridge_ids_only_in_unrelated_tail_slots() {
     let records = originals(&["D43:4", "D2:0", "D7:8", "D9:0", "D9:1", "D43:5", "D43:3"]);
-    let mut heads: im::HashMap<_, _> = records
+    let mut heads: crate::storage::Heads = records
         .iter()
         .map(|r| (r.memory.key.clone(), r.memory.id.clone()))
         .collect();
@@ -144,6 +145,7 @@ fn adjacent_excerpt_keeps_the_closing_question_and_preserves_originals() {
 fn dates_anchor_each_text_and_handle_missing_dates_and_leap_days() {
     let record = Record {
         memory: Memory {
+            meta: None,
             id: "s".into(),
             key: "s".into(),
             source: "2024/02/28 (Wed) 09:10".into(),
@@ -188,6 +190,7 @@ fn session_neighbors_and_diversity_follow_keys_and_preserve_originals() {
         .enumerate()
         .map(|(i, &key)| Record {
             memory: Memory {
+                meta: None,
                 id: format!("immutable-{i}"),
                 key: key.into(),
                 source: String::new(),

@@ -28,6 +28,7 @@ fn dispatch(store: &MemoryEngine, request: Request) -> Result<Value, Box<dyn Err
                     .iter()
                     .map(|state| {
                         Mutation::Put(Memory {
+                            meta: None,
                             id: state.id.clone(),
                             key: state.id.clone(),
                             source: "LongMemEval-V2".to_owned(),

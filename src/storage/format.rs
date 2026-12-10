@@ -33,6 +33,7 @@ pub(crate) enum Operation<'a> {
         key: &'a str,
         source: &'a str,
         body: &'a str,
+        meta: Option<Box<crate::MemoryMeta>>,
         supersedes: Option<&'a str>,
     },
     Retract {
@@ -61,14 +62,6 @@ pub(crate) enum StoredEmbedding<'a> {
 impl<'a> StoredEmbedding<'a> {
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self, Self::None)
-    }
-
-    pub(crate) fn is_mappable(&self) -> bool {
-        match self {
-            Self::None => false,
-            Self::Fp32(bytes) => bytes.len() >= 128,
-            Self::Sq8 { .. } => true,
-        }
     }
 }
 
@@ -167,23 +160,41 @@ pub(crate) fn encode_batch_with_storage(
         let embedding = embeddings.and_then(|values| values[index]);
         match mutation {
             Mutation::Put(memory) | Mutation::Replace { memory, .. } => {
+                memory.validate_metadata()?;
                 let supersedes = match mutation {
                     Mutation::Replace { expected_id, .. } => Some(expected_id.as_str()),
                     _ => None,
                 };
-                payload.push(match (supersedes.is_some(), embedding.is_some(), storage) {
+                let tag = match (supersedes.is_some(), embedding.is_some(), storage) {
                     (false, false, _) => 1,
                     (true, false, _) => 2,
                     (false, true, VectorStorage::Fp32) => 4,
                     (true, true, VectorStorage::Fp32) => 5,
                     (false, true, VectorStorage::CompactSq8) => 8,
                     (true, true, VectorStorage::CompactSq8) => 9,
+                };
+                payload.push(if memory.meta.is_some() {
+                    tag | 0x80
+                } else {
+                    tag
                 });
                 for value in [&memory.id, &memory.key, &memory.source, &memory.body] {
                     encode_str(&mut payload, value)?;
                 }
                 if let Some(id) = supersedes {
                     encode_str(&mut payload, id)?;
+                }
+                if let Some(meta) = &memory.meta {
+                    use bincode::Options as _;
+                    let data = bincode::DefaultOptions::new()
+                        .with_limit(MAX_BATCH_BYTES as u64)
+                        .serialize(meta)
+                        .map_err(|_| Error::BatchTooLarge)?;
+                    if data.len() + 4 > MAX_BATCH_BYTES.saturating_sub(payload.len()) {
+                        return Err(Error::BatchTooLarge);
+                    }
+                    payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                    payload.extend(data);
                 }
                 if let Some(vector) = embedding {
                     match storage {
@@ -239,15 +250,17 @@ pub(crate) fn compact_payload_to_sq8(payload: &[u8]) -> Result<(Vec<u8>, usize)>
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for entry in entries {
         let tag = payload[entry.span.start];
+        let annotated = tag & 0x80;
         match entry.embedding {
             StoredEmbedding::Fp32(raw) => {
                 let values: Vec<f32> = crate::storage::embedding_values(raw).collect();
                 let ([step, norm, residual], codes) = quantize_sq8(&values)?;
-                let new_tag = match tag {
-                    4 => 8,
-                    5 => 9,
-                    _ => return Err(Error::Corrupt("unexpected FP32 tag".into())),
-                };
+                let new_tag = annotated
+                    | match tag & 0x7f {
+                        4 => 8,
+                        5 => 9,
+                        _ => return Err(Error::Corrupt("unexpected FP32 tag".into())),
+                    };
                 out.push(new_tag);
                 out.extend_from_slice(&payload[entry.span.start + 1..entry.span.end]);
                 out.extend_from_slice(&(codes.len() as u32).to_le_bytes());
@@ -293,7 +306,7 @@ pub(crate) fn decode_batch(payload: &[u8]) -> Result<(u64, Vec<Entry<'_>>)> {
         let start = decoder.offset;
         let operation = decoder.operation()?;
         let span = start..decoder.offset;
-        let embedding = match payload[start] {
+        let embedding = match payload[start] & 0x7f {
             4 | 5 => {
                 let count = decoder.u32()? as usize;
                 let len = count
@@ -318,7 +331,7 @@ pub(crate) fn decode_batch(payload: &[u8]) -> Result<(u64, Vec<Entry<'_>>)> {
             _ => StoredEmbedding::None,
         };
         entries.push(Entry {
-            indexed: !matches!(payload[start], 6 | 7),
+            indexed: !matches!(payload[start] & 0x7f, 6 | 7),
             operation,
             span,
             embedding,
@@ -362,6 +375,8 @@ impl<'a> Decoder<'a> {
 
     fn operation(&mut self) -> Result<Operation<'a>> {
         let tag = self.take(1)?[0];
+        let annotated = tag & 0x80 != 0;
+        let tag = tag & 0x7f;
         match tag {
             1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 => Ok(Operation::Write {
                 id: self.string()?,
@@ -373,8 +388,21 @@ impl<'a> Decoder<'a> {
                 } else {
                     None
                 },
+                meta: if annotated {
+                    use bincode::Options as _;
+                    let len = self.u32()? as usize;
+                    let data = self.take(len)?;
+                    Some(
+                        bincode::DefaultOptions::new()
+                            .with_limit(len as u64)
+                            .deserialize(data)
+                            .map_err(|_| Error::Corrupt("invalid memory metadata".into()))?,
+                    )
+                } else {
+                    None
+                },
             }),
-            3 => Ok(Operation::Retract {
+            3 if !annotated => Ok(Operation::Retract {
                 key: self.string()?,
                 expected_id: self.string()?,
             }),

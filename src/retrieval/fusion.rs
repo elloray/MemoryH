@@ -47,7 +47,7 @@ pub(super) fn merge_variants(
     (merge(&parts, false, limit), merge(&parts, true, limit))
 }
 
-fn merge(parts: &[(&[String], &[String])], reserve: bool, limit: usize) -> Vec<String> {
+pub(super) fn merge(parts: &[(&[String], &[String])], reserve: bool, limit: usize) -> Vec<String> {
     let mut seen = HashSet::new();
     let first = parts.iter().filter_map(|(_, vectors)| vectors.first());
     let mut result: Vec<_> = if reserve {

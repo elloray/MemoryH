@@ -81,6 +81,7 @@ fn handle(
                 .into_iter()
                 .map(|turn| {
                     Mutation::Put(Memory {
+                        meta: None,
                         key: turn.id.clone(),
                         id: turn.id,
                         source: turn.date,

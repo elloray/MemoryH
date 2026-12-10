@@ -90,6 +90,7 @@ fn fact(word: &str) -> Value {
 fn record(id: &str, body: String) -> Record {
     Record {
         memory: Memory {
+            meta: None,
             id: id.into(),
             key: id.into(),
             body,
@@ -1037,10 +1038,7 @@ fn truncated_single_sentence_atom_generation_retries_with_one_row() {
 #[test]
 fn caught_up_inventory_checks_quotes_and_extracts_only_the_new_revision() {
     use crate::engine::distilled::Snapshot;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let calls = AtomicUsize::new(0);
     let existing = record("camera", "I own a Canon camera M6 and a red chair.".into());
     let empty = record("empty", "No acquisitions.".into());
@@ -1081,8 +1079,14 @@ fn caught_up_inventory_checks_quotes_and_extracts_only_the_new_revision() {
                 .unwrap();
             assert_eq!(atoms.len(), 1);
             assert_eq!(atoms["camera"].len(), 2);
+            let temp = tempfile::tempdir().unwrap();
+            let mut store = crate::Store::open(temp.path(), Default::default()).unwrap();
+            let mut page = records[0].memory.clone();
+            page.source = serde_json::to_string(&atoms).unwrap();
+            let page_id = page.id.clone();
+            store.apply(&[crate::Mutation::Put(page)]).unwrap();
             side.atoms
-                .extend(atoms.into_iter().map(|(id, v)| (id, Arc::new(v))));
+                .register(store.pin_record(&page_id).unwrap(), atoms.into_keys());
             for len in [2, 3] {
                 let mut order: Vec<_> = (0..len).rev().collect();
                 let window = InventoryOptions {

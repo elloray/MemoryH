@@ -7,6 +7,7 @@ use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use super::Index;
 use super::checkpoint;
@@ -42,6 +43,8 @@ pub(crate) struct Log {
     pub(crate) data_syncs: u64,
     #[cfg(test)]
     pub(crate) fail_next_sync: bool,
+    compact: Option<std::thread::JoinHandle<Result<super::checkpoint::CompactedTables>>>,
+    last_compact: u64,
     _lock: DirectoryLock,
 }
 
@@ -83,16 +86,27 @@ impl Log {
 
         let lock = DirectoryLock(lock);
         let segments = list_segments(&directory)?;
+        let last_compact = segments
+            .last()
+            .and_then(|&last| state.resume_compacted(&directory, last))
+            .unwrap_or(0);
         let mut active = None;
         for (index, segment) in segments.iter().copied().enumerate() {
+            if segment <= last_compact {
+                continue;
+            }
             let last = index + 1 == segments.len();
             if !last && state.resume_segment(&directory, segment) {
                 continue;
             }
-            let file = OpenOptions::new()
-                .read(true)
-                .write(last)
-                .open(segment_path(&directory, segment))?;
+            let file = if last {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(segment_path(&directory, segment))?
+            } else {
+                read_segment(&directory, segment)?
+            };
             // Replay only truncates an incomplete tail; no published row refers to it.
             let mapping = unsafe { memmap2::Mmap::map(&file) }
                 .ok()
@@ -128,24 +142,10 @@ impl Log {
             data_syncs: 0,
             #[cfg(test)]
             fail_next_sync: false,
+            compact: None,
+            last_compact,
             _lock: lock,
         })
-    }
-
-    pub(crate) fn vector_frame(
-        &self,
-        at: Location,
-        len: usize,
-    ) -> Option<std::sync::Arc<memmap2::Mmap>> {
-        // Published frame bytes are immutable. Only the suffix beyond this range is appended.
-        unsafe {
-            memmap2::MmapOptions::new()
-                .offset(at.offset)
-                .len(len)
-                .map(&self.active)
-        }
-        .ok()
-        .map(std::sync::Arc::new)
     }
 
     pub(crate) fn end(&self) -> Location {
@@ -161,13 +161,20 @@ impl Log {
     /// Read verified, complete frames under the source store's exclusive handle.
     pub(crate) fn visit_committed(&self, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         for segment in 1..=self.segment {
-            let file = File::open(segment_path(&self.directory, segment))?;
+            let file = read_segment(&self.directory, segment)?;
             replay_segment(file, segment, false, &mut |_, payload| visit(payload))?;
         }
         Ok(())
     }
 
     pub(crate) fn append_frame(&mut self, payload: &[u8], state: &mut Index) -> Result<Location> {
+        if self
+            .compact
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            self.finish_compaction(state);
+        }
         let frame_size = (FRAME_HEADER_SIZE + payload.len()) as u64;
         let next_length = self.length.saturating_add(frame_size);
         if self.length > SEGMENT_HEADER.len() as u64 && next_length > self.target_bytes {
@@ -178,6 +185,20 @@ impl Log {
                 .ok_or(Error::SequenceExhausted)?;
             self.active = create_segment(&self.directory, next_segment)?;
             state.seal(&self.directory, self.segment);
+            if state.delta.is_some()
+                && self.segment.is_multiple_of(32)
+                && self.segment >= self.last_compact.saturating_mul(2)
+                && self.compact.is_none()
+            {
+                let work = super::checkpoint::Compaction::new(&self.directory, self.segment, state);
+                let worker = std::thread::Builder::new()
+                    .name("memoryh-compact".into())
+                    .spawn(move || work.run());
+                if let Ok(worker) = worker {
+                    self.compact = Some(worker);
+                    self.last_compact = self.segment;
+                }
+            }
             self.segment = next_segment;
             self.length = SEGMENT_HEADER.len() as u64;
         }
@@ -206,6 +227,7 @@ impl Log {
     }
 
     pub(crate) fn rotate_for_compaction(&mut self, state: &mut Index) -> Result<()> {
+        self.finish_compaction(state);
         if self.length <= SEGMENT_HEADER.len() as u64 {
             return Ok(());
         }
@@ -226,6 +248,7 @@ impl Log {
         keep_recent_fp32: usize,
         state: &mut Index,
     ) -> Result<CompactionStats> {
+        self.finish_compaction(state);
         self.sync_pending()?;
         let sealed = self.segment.saturating_sub(1);
         let cutoff = sealed.saturating_sub(keep_recent_fp32 as u64);
@@ -234,9 +257,15 @@ impl Log {
         }
         let mut stats = CompactionStats::default();
         let mut first_changed: Option<u64> = None;
-        let tmp_path = self.directory.join(".memoryh-pending-compact");
         for seg in 1..=cutoff {
-            let path = segment_path(&self.directory, seg);
+            let primary = segment_path(&self.directory, seg);
+            let path = if primary.try_exists()? {
+                primary
+            } else {
+                segment_path(&self.directory.join(ARCHIVE), seg)
+            };
+            let parent = path.parent().unwrap_or(&self.directory);
+            let tmp_path = parent.join(".memoryh-pending-compact");
             let before = fs::metadata(&path)?.len();
             let file = File::open(&path)?;
             let mut frames = Vec::new();
@@ -268,7 +297,7 @@ impl Log {
             let after = out.metadata()?.len();
             drop(out);
             fs::rename(&tmp_path, &path)?;
-            sync_directory(&self.directory)?;
+            sync_directory(parent)?;
             first_changed.get_or_insert(seg);
             stats.compacted_segments += 1;
             stats.compacted_vectors += seg_vectors;
@@ -289,15 +318,26 @@ impl Log {
             ..Default::default()
         };
         let segments = list_segments(&self.directory)?;
+        let last_compact = segments
+            .last()
+            .and_then(|&last| fresh.resume_compacted(&self.directory, last))
+            .unwrap_or(0);
         for (index, segment) in segments.iter().copied().enumerate() {
+            if segment <= last_compact {
+                continue;
+            }
             let last = index + 1 == segments.len();
             if !last && fresh.resume_segment(&self.directory, segment) {
                 continue;
             }
-            let file = OpenOptions::new()
-                .read(true)
-                .write(last)
-                .open(segment_path(&self.directory, segment))?;
+            let file = if last {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(segment_path(&self.directory, segment))?
+            } else {
+                read_segment(&self.directory, segment)?
+            };
             let mapping = unsafe { memmap2::Mmap::map(&file) }
                 .ok()
                 .map(std::sync::Arc::new);
@@ -316,38 +356,108 @@ impl Log {
                 fresh.seal(&self.directory, segment);
             }
         }
+        self.last_compact = last_compact;
         *state = fresh;
         Ok(())
+    }
+
+    fn finish_compaction(&mut self, index: &mut Index) {
+        if let Some(worker) = self.compact.take() {
+            match worker.join() {
+                Ok(Ok(tables)) => tables.install(index),
+                Ok(Err(e)) => eprintln!("MemoryH compaction deferred: {e}"),
+                Err(_) => eprintln!("MemoryH compaction worker panicked"),
+            }
+        }
+    }
+
+    pub(super) fn archive_retired(&mut self, index: &mut Index, keep_recent: u64) -> Result<u64> {
+        self.finish_compaction(index);
+        let live: std::collections::HashSet<_> = index
+            .by_id
+            .keys()
+            .chain(index.versions.keys().map(String::as_str))
+            .filter_map(|k| index.heads.get(k))
+            .filter_map(|id| index.by_id.get(id).map(|r| r.location.segment))
+            .collect();
+        let archive = self.directory.join(ARCHIVE);
+        let mut moved = 0;
+        for segment in 1..self.segment.saturating_sub(keep_recent) {
+            let from = segment_path(&self.directory, segment);
+            if live.contains(&segment) || !from.try_exists()? {
+                continue;
+            }
+            if moved == 0 {
+                fs::create_dir_all(&archive)?;
+            }
+            let to = segment_path(&archive, segment);
+            if to.try_exists()? {
+                return Err(Error::Corrupt("duplicate archived segment".into()));
+            }
+            fs::rename(from, to)?;
+            moved += 1;
+        }
+        if moved > 0 {
+            sync_directory(&archive)?;
+            sync_directory(&self.directory)?;
+        }
+        Ok(moved)
     }
 
     pub(crate) fn reader(&self) -> LogReader {
         LogReader {
             directory: self.directory.clone(),
-            uncached_reads: false,
-            segments: LruCache::new(NonZeroUsize::new(16).unwrap()),
+            handles: Mutex::new((false, LruCache::new(NonZeroUsize::new(16).unwrap()))),
+        }
+    }
+}
+
+impl Drop for Log {
+    fn drop(&mut self) {
+        if let Some(worker) = self.compact.take() {
+            let _ = worker.join();
         }
     }
 }
 
 pub(crate) struct LogReader {
     directory: PathBuf,
-    uncached_reads: bool,
-    segments: LruCache<u64, File>,
+    handles: Mutex<(bool, LruCache<u64, Arc<File>>)>,
 }
 
 impl LogReader {
-    fn segment(&mut self, number: u64) -> io::Result<&mut File> {
-        self.segments.try_get_or_insert_mut(number, || {
-            let file = File::open(segment_path(&self.directory, number))?;
-            if self.uncached_reads {
-                disable_read_cache(&file)?;
+    fn segment(&self, number: u64) -> io::Result<Arc<File>> {
+        let uncached = {
+            let mut handles = self.handles.lock().unwrap();
+            #[cfg(unix)]
+            if let Some(file) = handles.1.get(&number) {
+                return Ok(file.clone());
             }
-            Ok(file)
-        })
+            handles.0
+        };
+        let file = Arc::new(read_segment(&self.directory, number)?);
+        if uncached {
+            disable_read_cache(&file)?;
+        }
+        #[cfg(unix)]
+        {
+            let mut handles = self.handles.lock().unwrap();
+            // A concurrent mode change drops the cached descriptors. This read
+            // can finish in its original mode without republishing its handle.
+            if handles.0 == uncached {
+                if let Some(other) = handles.1.get(&number) {
+                    return Ok(other.clone());
+                }
+                handles.1.put(number, file.clone());
+            }
+        }
+        Ok(file)
     }
 
-    pub(crate) fn read(&mut self, location: Location, len: usize) -> Result<Vec<u8>> {
-        let file = self.segment(location.segment)?;
+    pub(crate) fn read(&self, location: Location, len: usize) -> Result<Vec<u8>> {
+        let handle = self.segment(location.segment)?;
+        #[allow(unused_mut)]
+        let mut file = handle.as_ref();
         let mut data = vec![0; len];
         #[cfg(unix)]
         file.read_exact_at(&mut data, location.offset)?;
@@ -359,8 +469,10 @@ impl LogReader {
         Ok(data)
     }
 
-    pub(crate) fn read_block(&mut self, location: Location, len: usize) -> Result<Vec<u8>> {
-        let file = self.segment(location.segment)?;
+    pub(crate) fn read_block(&self, location: Location, len: usize) -> Result<Vec<u8>> {
+        let handle = self.segment(location.segment)?;
+        #[allow(unused_mut)]
+        let mut file = handle.as_ref();
         let mut data = vec![0; len];
         let mut read = 0;
         #[cfg(not(unix))]
@@ -381,20 +493,21 @@ impl LogReader {
         Ok(data)
     }
 
-    pub(crate) fn clear_handles(&mut self) {
-        self.segments.clear();
+    pub(crate) fn clear_handles(&self) {
+        self.handles.lock().unwrap().1.clear();
     }
 
-    pub(crate) fn set_uncached_reads(&mut self, enabled: bool) -> io::Result<()> {
+    pub(crate) fn set_uncached_reads(&self, enabled: bool) -> io::Result<()> {
         if enabled && !cfg!(target_os = "macos") {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "uncached reads require macOS",
             ));
         }
-        if self.uncached_reads != enabled {
-            self.segments.clear();
-            self.uncached_reads = enabled;
+        let mut handles = self.handles.lock().unwrap();
+        if handles.0 != enabled {
+            handles.1.clear();
+            handles.0 = enabled;
         }
         Ok(())
     }
@@ -423,26 +536,43 @@ pub(crate) fn segment_path(directory: &Path, id: u64) -> PathBuf {
     directory.join(format!("{id:016x}.mhl"))
 }
 
+const ARCHIVE: &str = ".memoryh-archive";
+
+pub(crate) fn read_segment(dir: &Path, id: u64) -> io::Result<File> {
+    match File::open(segment_path(dir, id)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            File::open(segment_path(&dir.join(ARCHIVE), id))
+        }
+        result => result,
+    }
+}
+
 fn list_segments(directory: &Path) -> Result<Vec<u64>> {
     let mut segments = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".mhl")) else {
-            continue;
+    for dir in [directory.to_owned(), directory.join(ARCHIVE)] {
+        let entries = match fs::read_dir(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && dir != directory => continue,
+            result => result?,
         };
-        let id = u64::from_str_radix(stem, 16)
-            .map_err(|_| Error::Corrupt("invalid segment name".into()))?;
-        if stem != format!("{id:016x}") || !entry.file_type()?.is_file() {
-            return Err(Error::Corrupt("invalid segment file".into()));
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".mhl")) else {
+                continue;
+            };
+            let id = u64::from_str_radix(stem, 16)
+                .map_err(|_| Error::Corrupt("invalid segment name".into()))?;
+            if stem != format!("{id:016x}") || !entry.file_type()?.is_file() {
+                return Err(Error::Corrupt("invalid segment file".into()));
+            }
+            segments.push(id);
         }
-        segments.push(id);
     }
     segments.sort_unstable();
-    for (index, segment) in segments.iter().enumerate() {
-        if *segment != index as u64 + 1 {
-            return Err(Error::Corrupt("gap in segment sequence".into()));
-        }
+    if segments.iter().enumerate().any(|(i, &s)| s != i as u64 + 1) {
+        return Err(Error::Corrupt(
+            "duplicate or gap in segment sequence".into(),
+        ));
     }
     Ok(segments)
 }

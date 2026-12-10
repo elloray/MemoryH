@@ -2,18 +2,21 @@ mod cache;
 pub(crate) mod checkpoint;
 pub(crate) mod format;
 mod group;
+mod history;
+pub(crate) use history::Heads;
+pub(crate) use history::Locations;
 mod index;
 mod journal;
 pub(crate) mod log;
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub use cache::CacheStats;
-use cache::{BLOCK_SIZE, BlockCache, Cache};
+use cache::{BLOCK_SIZE, BlockCache, RecordCache};
 use format::{Operation, decode_batch, decode_operation, encode_batch_with_storage};
 pub use group::SharedStore;
-pub(crate) use index::{Index, RecordLocation, embedding_values, owned_mutations, visible_version};
+pub(crate) use index::{Index, RecordLocation, embedding_values, owned_mutations};
 pub use journal::RevisionCursor;
 pub use log::CompactionStats;
 use log::{Log, LogReader};
@@ -28,15 +31,28 @@ use crate::{
 pub struct Store {
     pub(super) log: Log,
     pub(crate) index: Index,
-    pub(super) reader: Arc<Mutex<RecordReader>>,
+    pub(super) reader: Arc<RecordReader>,
     pub(super) recovery_required: bool,
     pub(super) vector_storage: VectorStorage,
 }
 
 pub(super) struct RecordReader {
     pub(super) log: LogReader,
-    pub(super) cache: Cache,
+    pub(super) cache: RecordCache,
     pub(super) blocks: Option<BlockCache>,
+}
+
+#[cfg(feature = "engine")]
+pub(crate) struct PinnedRecord {
+    pub(crate) id: String,
+    at: RecordLocation,
+    reader: Arc<RecordReader>,
+}
+#[cfg(feature = "engine")]
+impl PinnedRecord {
+    pub(crate) fn read(&self) -> Result<Record> {
+        self.reader.load(&self.id, self.at)
+    }
 }
 
 impl Store {
@@ -68,11 +84,11 @@ impl Store {
         };
         let log = Log::open(path.as_ref(), options.segment_bytes, &mut index)?;
         Ok(Self {
-            reader: Arc::new(Mutex::new(RecordReader {
+            reader: Arc::new(RecordReader {
                 log: log.reader(),
-                cache: Cache::new(record_cache_bytes),
+                cache: RecordCache::new(record_cache_bytes),
                 blocks,
-            })),
+            }),
             log,
             index,
             recovery_required: false,
@@ -93,9 +109,8 @@ impl Store {
             .log
             .compact_sealed_segments(keep_recent_fp32, &mut self.index)?;
         if stats.compacted_segments > 0 {
-            let mut reader = self.reader.lock().unwrap();
-            reader.log.clear_handles();
-            if let Some(blocks) = &mut reader.blocks {
+            self.reader.log.clear_handles();
+            if let Some(blocks) = &self.reader.blocks {
                 blocks.clear();
             }
         }
@@ -110,6 +125,19 @@ impl Store {
         self.compact_sealed_vectors(0)
     }
 
+    #[cfg(feature = "engine")]
+    pub(crate) fn pin_record(&self, id: &str) -> Result<PinnedRecord> {
+        let at = self
+            .index
+            .by_id
+            .get(id)
+            .ok_or_else(|| Error::Corrupt("missing pinned record".into()))?;
+        Ok(PinnedRecord {
+            id: id.into(),
+            at,
+            reader: self.reader.clone(),
+        })
+    }
     pub fn revision(&self) -> u64 {
         self.index.revision
     }
@@ -159,7 +187,7 @@ impl Store {
         let revision = self.index.next_revision()?;
         payload[..8].copy_from_slice(&revision.to_le_bytes());
         let (_, entries) = decode_batch(payload)?;
-        self.index.validate(&entries)?;
+        self.index.validate(&entries, true)?;
 
         let appended = self
             .log
@@ -177,19 +205,8 @@ impl Store {
                 return Err(error);
             }
         };
-        let map = entries
-            .iter()
-            .any(|e| e.embedding.is_mappable())
-            .then(|| self.log.vector_frame(location, payload.len()))
-            .flatten();
-        self.index.install(
-            revision,
-            location,
-            payload,
-            entries,
-            prepared,
-            map.as_ref().map(|m| (m, 0)),
-        );
+        self.index
+            .install(revision, location, payload, entries, prepared, None);
         Ok(revision)
     }
 
@@ -207,13 +224,21 @@ impl Store {
         let (_, entries) = decode_batch(&bytes)?;
         let offsets: Vec<_> = entries.into_iter().map(|e| e.span.start).collect();
         for offset in offsets {
-            bytes[offset] = match bytes[offset] {
-                1 => 6,
-                2 => 7,
-                tag => tag,
-            };
+            bytes[offset] = (bytes[offset] & 0x80)
+                | match bytes[offset] & 0x7f {
+                    1 => 6,
+                    2 => 7,
+                    tag => tag,
+                };
         }
         self.append_batch(&mut bytes, true)
+    }
+
+    /// Relocate fully retired sealed WAL segments to the cold archive. Keep the
+    /// newest `keep_recent` sealed segments hot. Historical reads remain available.
+    pub fn archive_retired_segments(&mut self, keep_recent: u64) -> Result<u64> {
+        self.ensure_available()?;
+        self.log.archive_retired(&mut self.index, keep_recent)
     }
 
     /// Number of successful data-file syncs since open, excluding segment creation.
@@ -240,7 +265,7 @@ impl Store {
         options: &SearchOptions,
     ) -> Result<SearchResult> {
         self.ensure_available()?;
-        Arc::make_mut(&mut self.index.retrieval).search(queries, options)
+        self.index.retrieval.search(queries, options)
     }
 
     /// Return the original records for one search method, up to `top_k`.
@@ -251,33 +276,28 @@ impl Store {
         options: &SearchOptions,
         method: SearchMethod,
     ) -> Result<Vec<Record>> {
-        self.retrieve_ids(queries, options, method)?
-            .iter()
-            .map(|id| {
-                self.get_by_id(id)?
-                    .ok_or_else(|| Error::Corrupt(format!("missing indexed record {id:?}")))
-            })
-            .collect()
+        self.retrieve_filtered(queries, options, method, &Default::default())
     }
 
-    fn retrieve_ids(
+    pub fn retrieve_filtered(
         &mut self,
         queries: &[Query<'_>],
         options: &SearchOptions,
         method: SearchMethod,
-    ) -> Result<Vec<String>> {
-        let mut ids = match method {
-            SearchMethod::Keywords => {
-                let question = queries
-                    .first()
-                    .ok_or_else(|| Error::InvalidQuery("missing question".into()))?;
-                self.search_keywords(question.text, options.top_k)?
-            }
-            SearchMethod::Flat => self.search(queries, options)?.flat_vector_first,
-            SearchMethod::Tree => self.search(queries, options)?.tree_vector_first,
-        };
-        ids.truncate(options.top_k);
-        Ok(ids)
+        filter: &crate::MemoryFilter,
+    ) -> Result<Vec<Record>> {
+        {
+            self.ensure_available()?;
+            self.index
+                .retrieval
+                .retrieve_ids(queries, options, method, filter)?
+        }
+        .iter()
+        .map(|id| {
+            self.get_by_id(id)?
+                .ok_or_else(|| Error::Corrupt(format!("missing indexed record {id:?}")))
+        })
+        .collect()
     }
 
     pub fn get(&mut self, key: &str) -> Result<Option<Record>> {
@@ -289,8 +309,8 @@ impl Store {
         self.ensure_available()?;
         match self.index.head_at(key, revision) {
             Some(id) => {
-                let location = self.index.by_id[id];
-                self.reader.lock().unwrap().load(id, location).map(Some)
+                let location = self.index.by_id.get(id).expect("indexed head");
+                self.reader.load(id, location).map(Some)
             }
             None => Ok(None),
         }
@@ -302,14 +322,23 @@ impl Store {
         self.index
             .by_id
             .get(id)
-            .copied()
-            .map(|location| self.reader.lock().unwrap().load(id, location))
+            .map(|location| self.reader.load(id, location))
             .transpose()
     }
 
     pub fn history(&self, key: &str) -> Result<&[Version]> {
         self.ensure_available()?;
-        Ok(self.index.versions.get(key).map_or(&[], Vec::as_slice))
+        if let Some(rows) = self.index.audits.get(key) {
+            return Ok(rows);
+        }
+        let mut rows = self.index.by_id.history(key);
+        if rows.is_empty() {
+            return Ok(self.index.versions.get(key).map_or(&[], Vec::as_slice));
+        }
+        if let Some(active) = self.index.versions.get(key) {
+            rows.extend_from_slice(active);
+        }
+        Ok(self.index.audits.insert(key.to_owned(), Box::new(rows)))
     }
 
     /// Visit each committed batch in journal order, including corrections and retractions.
@@ -339,28 +368,27 @@ impl Store {
     /// Enumerate visible keys and their record IDs for a retrieval index.
     pub fn visible_keys(&self, revision: u64) -> Result<impl Iterator<Item = (&str, &str)>> {
         self.ensure_available()?;
-        Ok(self
-            .index
-            .versions
-            .iter()
-            .filter_map(move |(key, versions)| {
-                visible_version(versions, revision).map(|id| (key.as_str(), id))
-            }))
+        let keys: std::collections::BTreeSet<_> = {
+            self.index
+                .by_id
+                .keys()
+                .chain(self.index.versions.keys().map(String::as_str))
+                .collect()
+        };
+        Ok(keys
+            .into_iter()
+            .filter_map(move |key| self.index.head_at(key, revision).map(|id| (key, id))))
     }
 
     pub fn cache_stats(&self) -> CacheStats {
-        self.reader.lock().unwrap().cache.stats()
+        self.reader.cache.stats()
     }
 
     /// On macOS, request uncached I/O for disk-tier reads. The RAM cache remains
     /// controlled by `Options::cache_bytes`.
     pub fn set_uncached_reads(&mut self, enabled: bool) -> Result<()> {
         self.ensure_available()?;
-        self.reader
-            .lock()
-            .unwrap()
-            .log
-            .set_uncached_reads(enabled)?;
+        self.reader.log.set_uncached_reads(enabled)?;
         Ok(())
     }
 
@@ -373,11 +401,17 @@ impl Store {
 }
 
 impl RecordReader {
-    pub(super) fn load(&mut self, id: &str, record: RecordLocation) -> Result<Record> {
-        let Self { log, cache, blocks } = self;
-        if let Some(record) = cache.get(id) {
+    pub(super) fn load(&self, id: &str, record: RecordLocation) -> Result<Record> {
+        let shard = self.cache.shard(id);
+        if let Some(record) = shard.lock().unwrap().get(id) {
             return Ok(record);
         }
+        self.load_miss(id, record)
+    }
+
+    fn load_miss(&self, id: &str, record: RecordLocation) -> Result<Record> {
+        let Self { log, cache, blocks } = self;
+        let shard = cache.shard(id);
         let (data, disk_read, block_reads) = match blocks {
             Some(blocks) if record.len <= BLOCK_SIZE => {
                 let (data, loads) = blocks.read(log, record.location, record.len)?;
@@ -396,12 +430,14 @@ impl RecordReader {
             source,
             body,
             supersedes,
+            meta,
         } = decode_operation(&data)?
         else {
             return Err(Error::Corrupt("record index points to a retraction".into()));
         };
         let record = Record {
             memory: Memory {
+                meta,
                 id: id.into(),
                 key: key.into(),
                 source: source.into(),
@@ -410,7 +446,10 @@ impl RecordReader {
             revision: record.revision,
             supersedes: supersedes.map(str::to_owned),
         };
-        cache.loaded(&record, disk_read, block_reads);
+        shard
+            .lock()
+            .unwrap()
+            .loaded(&record, disk_read, block_reads);
         Ok(record)
     }
 }

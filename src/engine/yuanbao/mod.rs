@@ -156,6 +156,7 @@ pub(super) struct DocKey {
     asked: Option<super::Date>,
     // IDs of the visible neighbors actually attached to this passage.
     adjacent: Vec<String>,
+    session_context: Option<Vec<String>>,
 }
 
 impl DocKey {
@@ -172,8 +173,20 @@ impl DocKey {
             id: r.memory.id.clone(),
             day,
             asked: day.and(ctx.question_date),
+            session_context: None,
             adjacent: neighbors.iter().map(|n| n.memory.id.clone()).collect(),
         })
+    }
+    pub(super) fn for_hop(
+        ctx: &super::QueryContext,
+        r: &crate::Record,
+        names: Vec<String>,
+    ) -> Option<Self> {
+        let mut key = Self::for_record(ctx, r, &[])?;
+        if !names.is_empty() {
+            key.session_context = Some(names);
+        }
+        Some(key)
     }
 }
 
@@ -208,6 +221,10 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
+    pub(super) fn whole_documents(&self, pairs: usize) -> Vec<bool> {
+        self.excerpts[..pairs].iter().map(Option::is_none).collect()
+    }
+
     pub(super) fn prompts(&self) -> Vec<Vec<u32>> {
         let mut prompts = vec![Vec::new(); self.tails.len()];
         for (prefix, indices) in &self.groups {

@@ -183,6 +183,7 @@ mod tests {
         let ops: Vec<_> = (0..300)
             .map(|i| {
                 Mutation::Put(Memory {
+                    meta: None,
                     id: i.to_string(),
                     key: i.to_string(),
                     source: String::new(),
@@ -215,6 +216,7 @@ mod tests {
         let mut mutations: Vec<_> = (0..600)
             .map(|i| {
                 Mutation::Put(Memory {
+                    meta: None,
                     id: i.to_string(),
                     key: i.to_string(),
                     source: String::new(),

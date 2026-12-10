@@ -1,18 +1,18 @@
 //! Immutable snapshots share dense row blocks. A write copies at most one touched
 //! block of floats. Retired slots are ignored, and empty blocks are released.
-use crate::storage::{RecordLocation, checkpoint, format};
+use crate::storage::{Locations, checkpoint, format};
 use std::{borrow::Cow, sync::Arc};
-#[cfg(feature = "engine")]
 mod sq8;
 
 const ROWS: usize = 128;
-/// High bit on segment numbers in MHIDX004 offset tables marks a compact SQ8 WAL vector.
+/// High bit on segment numbers in MHIDX006 offset tables marks a compact SQ8 WAL vector.
 const COMPACT_SQ8_BIT: u64 = 1u64 << 63;
 
 #[derive(Clone)]
 pub(crate) enum WalVectorSource {
     Fp32(Arc<memmap2::Mmap>, usize),
     Sq8(Arc<memmap2::Mmap>, usize),
+    InlineSq8(Arc<[u8]>),
 }
 
 #[cfg(feature = "engine")]
@@ -61,12 +61,12 @@ struct Block {
     live_rows: Vec<bool>,
     values: Values,
     live: usize,
+    quantized: std::sync::OnceLock<Arc<sq8::Codes>>,
 }
 
 #[derive(Clone)]
 enum Values {
     Active(Vec<f32>),
-    Sealed(checkpoint::Mapped<f32>),
     Wal(Arc<WalBlock>),
 }
 
@@ -80,6 +80,8 @@ enum WalRow {
         map: Arc<memmap2::Mmap>,
         offset: usize,
     },
+    InlineSq8(Arc<[u8]>),
+    InlineFp32(Arc<[f32]>),
 }
 
 // A sealed checkpoint stores only the validated WAL location of each vector.
@@ -89,8 +91,6 @@ struct WalBlock {
     rows: Vec<Option<WalRow>>,
     dim: usize,
     has_compact: bool,
-    #[cfg(feature = "engine")]
-    quantized: std::sync::OnceLock<sq8::Codes>,
 }
 
 impl Clone for WalBlock {
@@ -101,8 +101,6 @@ impl Clone for WalBlock {
             rows: self.rows.clone(),
             dim: self.dim,
             has_compact: self.has_compact,
-            #[cfg(feature = "engine")]
-            quantized: Default::default(),
         }
     }
 }
@@ -124,6 +122,12 @@ impl WalBlock {
                             &map[*offset..*offset + format::SQ8_HEADER_BYTES + self.dim],
                         );
                     }
+                    WalRow::InlineSq8(bytes) => {
+                        hash.update(bytes);
+                    }
+                    WalRow::InlineFp32(values) => {
+                        hash.update(bytemuck::cast_slice(values));
+                    }
                 }
             }
             hash.finalize() == checksum
@@ -139,6 +143,8 @@ impl WalBlock {
             Some(WalRow::Sq8 { map, offset }) => format::dequantize_sq8(
                 &map[*offset..*offset + format::SQ8_HEADER_BYTES + self.dim],
             ),
+            Some(WalRow::InlineSq8(bytes)) => format::dequantize_sq8(bytes),
+            Some(WalRow::InlineFp32(values)) => values.to_vec(),
             None => vec![0.; self.dim],
         }
     }
@@ -149,10 +155,33 @@ impl WalBlock {
 }
 
 impl Values {
+    fn has_compact(&self) -> bool {
+        matches!(self, Self::Wal(w) if w.has_compact)
+    }
+    fn is_compact_row(&self, i: usize) -> bool {
+        match self {
+            Self::Active(_) => false,
+            Self::Wal(w) => matches!(
+                w.rows.get(i),
+                Some(Some(WalRow::Sq8 { .. } | WalRow::InlineSq8(_)))
+            ),
+        }
+    }
+    fn sq8_bytes(&self, i: usize) -> Option<&[u8]> {
+        match self {
+            Self::Wal(w) => match w.rows.get(i)? {
+                Some(WalRow::Sq8 { map, offset }) => {
+                    Some(&map[*offset..*offset + format::SQ8_HEADER_BYTES + w.dim])
+                }
+                Some(WalRow::InlineSq8(bytes)) => Some(bytes),
+                _ => None,
+            },
+            Self::Active(_) => None,
+        }
+    }
     fn full(&self) -> Cow<'_, [f32]> {
         match self {
             Self::Active(v) => Cow::Borrowed(v),
-            Self::Sealed(m) => Cow::Borrowed(m.as_slice()),
             Self::Wal(w) => Cow::Owned(w.decode()),
         }
     }
@@ -160,7 +189,6 @@ impl Values {
         let start = i * dim;
         match self {
             Self::Active(v) => Cow::Borrowed(&v[start..start + dim]),
-            Self::Sealed(m) => Cow::Borrowed(&m.as_slice()[start..start + dim]),
             Self::Wal(w) => Cow::Owned(w.row(i)),
         }
     }
@@ -175,11 +203,15 @@ impl Default for Values {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct DiskBlock {
     key: u64,
-    ids: Vec<Option<String>>,
+    length: u16,
+    mask: u128,
     values: checkpoint::Span,
 }
 
 impl VectorRows {
+    pub(super) fn pages(&self) -> impl Iterator<Item = u64> + '_ {
+        self.blocks.keys().copied()
+    }
     pub(super) fn verify(&self) -> crate::Result<()> {
         let ok = self.verified.get_or_init(|| {
             self.blocks
@@ -193,6 +225,25 @@ impl VectorRows {
                 "WAL vector block checksum mismatch".into(),
             ))
         }
+    }
+
+    pub(super) fn verify_selected(
+        &self,
+        pages: Option<&std::collections::BTreeMap<u64, u128>>,
+    ) -> crate::Result<()> {
+        let Some(pages) = pages else {
+            return self.verify();
+        };
+        if pages
+            .keys()
+            .filter_map(|k| self.blocks.get(k))
+            .any(|b| matches!(&b.values,Values::Wal(w) if !w.valid()))
+        {
+            return Err(crate::Error::Corrupt(
+                "WAL vector block checksum mismatch".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn verify_tail(&self) -> crate::Result<()> {
@@ -212,32 +263,27 @@ impl VectorRows {
         &self,
         since: u64,
         dim: usize,
-        locations: &im::HashMap<String, RecordLocation>,
+        locations: &Locations,
         writer: &mut checkpoint::Writer,
         name: impl Fn(u64) -> &'a str,
     ) -> crate::Result<Vec<DiskBlock>> {
         self.blocks
             .range(since / ROWS as u64..)
             .map(|(&key, block)| {
-                let ids: Vec<_> = block
-                    .live_rows
-                    .iter()
-                    .enumerate()
-                    .map(|(i, live)| {
-                        live.then(|| name(key * ROWS as u64 + i as u64 + 1).to_owned())
-                    })
-                    .collect();
-                let mut offsets = Vec::with_capacity(ids.len() + 1);
+                let mut offsets = Vec::with_capacity(block.live_rows.len() + 1);
                 let mut hash = crc32fast::Hasher::new();
-                for id in &ids {
-                    let Some(id) = id else {
+                let mut mask = 0u128;
+                for (i, &live) in block.live_rows.iter().enumerate() {
+                    if !live {
                         offsets.push([0, 0]);
                         continue;
-                    };
+                    }
+                    mask |= 1u128 << i;
+                    let id = name(key * ROWS as u64 + i as u64 + 1);
                     let at = locations
                         .get(id)
                         .ok_or_else(|| crate::Error::Corrupt("missing vector location".into()))?;
-                    let tag = writer.wal.tag(at.location.segment, at.location.offset)?;
+                    let tag = writer.wal.tag(at.location.segment, at.location.offset)? & 0x7f;
                     let (is_compact, byte_len) = match tag {
                         4 | 5 => (false, dim * 4),
                         8 | 9 => (true, format::SQ8_HEADER_BYTES + dim),
@@ -261,7 +307,8 @@ impl VectorRows {
                 offsets.push([0, u64::from(hash.finalize())]);
                 Ok(DiskBlock {
                     key,
-                    ids,
+                    length: block.live_rows.len() as u16,
+                    mask,
                     values: writer.array(&offsets)?,
                 })
             })
@@ -276,24 +323,31 @@ impl VectorRows {
         let mut rows = Self::default();
         for block in blocks {
             let dim = dim.unwrap_or(0);
-            if block.ids.len() > ROWS || dim == 0 || dim > format::MAX_BATCH_BYTES / 4 {
+            let length = usize::from(block.length);
+            if length > ROWS
+                || (length < ROWS && block.mask >> length != 0)
+                || dim == 0
+                || dim > format::MAX_BATCH_BYTES / 4
+            {
                 return Err(crate::Error::Corrupt(
                     "invalid checkpoint vector shape".into(),
                 ));
             }
             let values =
-                if file.wal_backed {
+                {
                     let offsets = file.array::<[u64; 2]>(block.values)?;
                     offsets.verify()?;
-                    if offsets.as_slice().len() != block.ids.len() + 1 {
+                    if offsets.as_slice().len() != length + 1 {
                         return Err(crate::Error::Corrupt(
                             "invalid checkpoint vector offsets".into(),
                         ));
                     }
-                    let mut wal_rows = Vec::with_capacity(block.ids.len());
+                    let mut wal_rows = Vec::with_capacity(length);
                     let mut has_compact = false;
-                    for (id, &[segment_word, offset]) in block.ids.iter().zip(offsets.as_slice()) {
-                        wal_rows.push(if id.is_some() {
+                    for (i, &[segment_word, offset]) in
+                        offsets.as_slice()[..length].iter().enumerate()
+                    {
+                        wal_rows.push(if block.mask & (1 << i) != 0 {
                             let is_compact = (segment_word & COMPACT_SQ8_BIT) != 0;
                             let segment = segment_word & !COMPACT_SQ8_BIT;
                             if is_compact {
@@ -324,27 +378,16 @@ impl VectorRows {
                         rows: wal_rows,
                         dim,
                         has_compact,
-                        #[cfg(feature = "engine")]
-                        quantized: Default::default(),
                     }))
-                } else {
-                    let values = file.array::<f32>(block.values)?;
-                    if block.ids.len() > ROWS
-                        || block.ids.len().checked_mul(dim) != Some(values.as_slice().len())
-                    {
-                        return Err(crate::Error::Corrupt(
-                            "invalid checkpoint vector block".into(),
-                        ));
-                    }
-                    Values::Sealed(values)
                 };
-            let live = block.ids.iter().flatten().count();
+            let live = block.mask.count_ones() as usize;
             rows.blocks.insert(
                 block.key,
                 Arc::new(Block {
-                    live_rows: block.ids.iter().map(Option::is_some).collect(),
+                    live_rows: (0..length).map(|i| block.mask & (1 << i) != 0).collect(),
                     values,
                     live,
+                    quantized: Default::default(),
                 }),
             );
         }
@@ -358,7 +401,7 @@ impl VectorRows {
         }
     }
 
-    #[cfg(all(test, feature = "engine"))]
+    #[cfg(test)]
     pub fn insert(
         &mut self,
         generation: u64,
@@ -395,8 +438,9 @@ impl VectorRows {
                     map: map.clone(),
                     offset: *offset,
                 },
+                WalVectorSource::InlineSq8(bytes) => WalRow::InlineSq8(bytes.clone()),
             };
-            let is_compact = matches!(wal_row, WalRow::Sq8 { .. });
+            let is_compact = matches!(wal_row, WalRow::Sq8 { .. } | WalRow::InlineSq8(_));
             if matches!(&block.values, Values::Active(v) if v.is_empty()) {
                 block.values = Values::Wal(Arc::new(WalBlock {
                     checksum: None,
@@ -404,24 +448,68 @@ impl VectorRows {
                     rows: Vec::new(),
                     dim,
                     has_compact: is_compact,
-                    #[cfg(feature = "engine")]
-                    quantized: Default::default(),
+                }));
+            } else if is_compact && let Values::Active(existing) = &block.values {
+                // Switching an active partial block to compact SQ8 preserves exact FP32 rows.
+                let rows = existing
+                    .chunks_exact(dim)
+                    .enumerate()
+                    .map(|(i, r)| {
+                        block
+                            .live_rows
+                            .get(i)
+                            .copied()
+                            .unwrap_or(false)
+                            .then(|| WalRow::InlineFp32(Arc::from(r)))
+                    })
+                    .collect();
+                block.values = Values::Wal(Arc::new(WalBlock {
+                    checksum: None,
+                    verified: Default::default(),
+                    rows,
+                    dim,
+                    has_compact: true,
                 }));
             }
             if let Values::Wal(w) = &mut block.values {
+                if let Some(codes) = block.quantized.get_mut() {
+                    match &wal_row {
+                        WalRow::Sq8 { map, offset } => {
+                            Arc::make_mut(codes).append_sq8(
+                                row,
+                                dim,
+                                &map[*offset..*offset + format::SQ8_HEADER_BYTES + dim],
+                            );
+                        }
+                        WalRow::InlineSq8(bytes) => {
+                            Arc::make_mut(codes).append_sq8(row, dim, bytes);
+                        }
+                        WalRow::Fp32 { map, offset } => {
+                            let decoded: Cow<'_, [f32]> = match vector {
+                                Some(v) => Cow::Borrowed(v),
+                                None => Cow::Owned(
+                                    crate::retrieval::normalize(crate::embedding_values(
+                                        &map[*offset..*offset + dim * 4],
+                                    ))
+                                    .expect("validated nonzero WAL vector"),
+                                ),
+                            };
+                            Arc::make_mut(codes).append(row, &decoded);
+                        }
+                        WalRow::InlineFp32(values) => {
+                            Arc::make_mut(codes).append(row, values);
+                        }
+                    }
+                }
                 let w = Arc::make_mut(w);
                 // A checkpoint tail is checked before appending to it.
                 w.checksum = None;
                 w.has_compact |= is_compact;
-                #[cfg(feature = "engine")]
-                {
-                    w.quantized.take();
-                }
                 w.rows.resize(row + 1, None);
                 w.rows[row] = Some(wal_row);
                 return;
             }
-            // Block was already Active/Sealed; materialize this row as floats.
+            // Block was already Active FP32 and incoming row is FP32; materialize as floats.
             let decoded: Cow<'_, [f32]> = match vector {
                 Some(v) => Cow::Borrowed(v),
                 None => match source {
@@ -431,13 +519,11 @@ impl VectorRows {
                         ))
                         .expect("validated nonzero WAL vector"),
                     ),
-                    WalVectorSource::Sq8(map, offset) => Cow::Owned(format::dequantize_sq8(
-                        &map[offset..offset + format::SQ8_HEADER_BYTES + dim],
-                    )),
+                    WalVectorSource::Sq8(..) | WalVectorSource::InlineSq8(..) => unreachable!(),
                 },
             };
-            if !matches!(block.values, Values::Active(_)) {
-                block.values = Values::Active(block.values.full().into_owned());
+            if let Some(codes) = block.quantized.get_mut() {
+                Arc::make_mut(codes).append(row, &decoded);
             }
             let Values::Active(values) = &mut block.values else {
                 unreachable!()
@@ -447,6 +533,18 @@ impl VectorRows {
             return;
         }
         let vector = vector.expect("non-WAL insert requires float vector");
+        if let Some(codes) = block.quantized.get_mut() {
+            Arc::make_mut(codes).append(row, vector);
+        }
+        if let Values::Wal(w) = &mut block.values
+            && w.has_compact
+        {
+            let w = Arc::make_mut(w);
+            w.checksum = None;
+            w.rows.resize(row + 1, None);
+            w.rows[row] = Some(WalRow::InlineFp32(Arc::from(vector)));
+            return;
+        }
         if !matches!(block.values, Values::Active(_)) {
             block.values = Values::Active(block.values.full().into_owned());
         }
@@ -475,9 +573,11 @@ impl VectorRows {
         count: usize,
         dim: usize,
         number: impl Fn(u64) -> u64,
-    ) -> (Vec<u64>, Vec<f32>) {
+    ) -> crate::Result<(Vec<u64>, memmap2::Mmap)> {
+        use std::io::Write;
         let mut ids = Vec::with_capacity(count);
-        let mut values = Vec::with_capacity(count * dim);
+        let file = tempfile::tempfile()?;
+        let mut values = std::io::BufWriter::new(&file);
         for (&key, block) in &self.blocks {
             let rows = block.values.full();
             for (i, (live, row)) in block
@@ -488,11 +588,14 @@ impl VectorRows {
             {
                 if *live {
                     ids.push(number(key * ROWS as u64 + i as u64 + 1));
-                    values.extend_from_slice(row);
+                    values.write_all(bytemuck::cast_slice(row))?;
                 }
             }
         }
-        (ids, values)
+        values.flush()?;
+        // The anonymous file cannot be changed after this writer is dropped.
+        drop(values);
+        Ok((ids, unsafe { memmap2::Mmap::map(&file)? }))
     }
 
     pub fn get(&self, generation: u64, dim: usize) -> Cow<'_, [f32]> {
@@ -500,7 +603,7 @@ impl VectorRows {
         self.blocks[&key].values.row(row, dim)
     }
 
-    #[cfg(all(test, feature = "engine"))]
+    #[cfg(test)]
     pub fn scores_batch<'a>(
         &self,
         queries: &[&[f32]],
@@ -508,32 +611,16 @@ impl VectorRows {
         cache: bool,
         name: impl Fn(u64) -> &'a str,
     ) -> Vec<Vec<super::RecallHit>> {
-        let any_compact = self
-            .blocks
-            .values()
-            .any(|b| matches!(&b.values, Values::Wal(w) if w.has_compact));
-        if any_compact {
-            let opts = RecomputeOptions {
-                max_recompute: 0,
-                ..Default::default()
-            };
-            return self
-                .scores_batch_with_recompute(queries, limit, cache, opts, name, |_| {
-                    Ok(std::collections::HashMap::new())
-                })
-                .expect("zero-recompute search cannot fail")
-                .0;
-        }
-        self.scores_batch_fp32(queries, limit, cache, name)
+        self.scores_selected(queries, limit, cache, name, None)
     }
 
-    #[cfg(feature = "engine")]
-    fn scores_batch_fp32<'a>(
+    pub fn scores_selected<'a>(
         &self,
         queries: &[&[f32]],
         limit: usize,
         cache: bool,
         name: impl Fn(u64) -> &'a str,
+        pages: Option<&std::collections::BTreeMap<u64, u128>>,
     ) -> Vec<Vec<super::RecallHit>> {
         use std::collections::BinaryHeap;
         let capacity = limit.min(self.blocks.len().saturating_mul(ROWS));
@@ -548,16 +635,34 @@ impl VectorRows {
             let quantized_queries = std::cell::OnceCell::new();
             let count = queries.len();
             let mut products = vec![0.; ROWS * count];
-            for (&key, block) in &self.blocks {
+            let blocks: Box<dyn Iterator<Item = (_, _, _)> + '_> = match pages {
+                Some(pages) => Box::new(
+                    pages
+                        .iter()
+                        .filter_map(|(&key, &mask)| Some((key, self.blocks.get(&key)?, mask))),
+                ),
+                None => Box::new(
+                    self.blocks
+                        .iter()
+                        .map(|(&key, block)| (key, block, u128::MAX)),
+                ),
+            };
+            for (key, block, mask) in blocks {
                 let out = &mut products[..block.live_rows.len() * count];
-                if cache
-                    && let Values::Wal(w) = &block.values
-                    && (32..=16384).contains(&w.dim)
+                let dim = first.len();
+                if (block.values.has_compact() && dim <= 16384)
+                    || (cache && (32..=16384).contains(&dim))
                 {
-                    let codes = w.quantized.get_or_init(|| sq8::Codes::new(w));
+                    let codes = block.quantized.get_or_init(|| {
+                        Arc::new(sq8::Codes::new(&block.values, dim, block.live_rows.len()))
+                    });
                     codes.search(
-                        w,
-                        |i| block.live_rows[i].then(|| name(key * ROWS as u64 + i as u64 + 1)),
+                        &block.values,
+                        dim,
+                        |i| {
+                            (block.live_rows[i] && mask & (1u128 << i) != 0)
+                                .then(|| name(key * ROWS as u64 + i as u64 + 1))
+                        },
                         quantized_queries.get_or_init(|| {
                             queries
                                 .iter()
@@ -577,7 +682,7 @@ impl VectorRows {
                     .zip(out.chunks_exact(count))
                     .enumerate()
                 {
-                    if !live {
+                    if !live || mask & (1u128 << i) == 0 {
                         continue;
                     }
                     let mut id = None;
@@ -618,15 +723,32 @@ impl VectorRows {
         cache: bool,
         opts: RecomputeOptions,
         name: impl Fn(u64) -> &'a str,
+        recompute: impl FnMut(&[&str]) -> crate::Result<std::collections::HashMap<String, Arc<Vec<f32>>>>,
+    ) -> crate::Result<(Vec<Vec<super::RecallHit>>, RecomputeStats)> {
+        self.scores_selected_with_recompute(queries, limit, cache, None, opts, name, recompute)
+    }
+
+    #[cfg(feature = "engine")]
+    pub fn scores_selected_with_recompute<'a>(
+        &self,
+        queries: &[&[f32]],
+        limit: usize,
+        cache: bool,
+        pages: Option<&std::collections::BTreeMap<u64, u128>>,
+        opts: RecomputeOptions,
+        name: impl Fn(u64) -> &'a str,
         mut recompute: impl FnMut(&[&str]) -> crate::Result<std::collections::HashMap<String, Arc<Vec<f32>>>>,
     ) -> crate::Result<(Vec<Vec<super::RecallHit>>, RecomputeStats)> {
-        let any_compact = self
-            .blocks
-            .values()
-            .any(|b| matches!(&b.values, Values::Wal(w) if w.has_compact));
-        if !any_compact {
+        let any_compact = match pages {
+            Some(pages) => pages
+                .keys()
+                .filter_map(|k| self.blocks.get(k))
+                .any(|b| b.values.has_compact()),
+            None => self.blocks.values().any(|b| b.values.has_compact()),
+        };
+        if !any_compact || opts.max_recompute == 0 {
             return Ok((
-                self.scores_batch_fp32(queries, limit, cache, name),
+                self.scores_selected(queries, limit, cache, name, pages),
                 RecomputeStats::default(),
             ));
         }
@@ -645,15 +767,32 @@ impl VectorRows {
             .map(|_| Vec::with_capacity(limit.saturating_mul(2).min(512)))
             .collect();
         let mut products = vec![0.; ROWS * count];
-        for (&key, block) in &self.blocks {
-            if let Values::Wal(w) = &block.values
-                && ((w.has_compact && w.dim <= 16384)
-                    || (cache && (32..=16384).contains(&w.dim)))
+        let blocks: Box<dyn Iterator<Item = (_, _, _)> + '_> = match pages {
+            Some(pages) => Box::new(
+                pages
+                    .iter()
+                    .filter_map(|(&key, &mask)| Some((key, self.blocks.get(&key)?, mask))),
+            ),
+            None => Box::new(
+                self.blocks
+                    .iter()
+                    .map(|(&key, block)| (key, block, u128::MAX)),
+            ),
+        };
+        for (key, block, mask) in blocks {
+            if (block.values.has_compact() && dim <= 16384)
+                || (cache && (32..=16384).contains(&dim))
             {
-                let codes = w.quantized.get_or_init(|| sq8::Codes::new(w));
+                let codes = block.quantized.get_or_init(|| {
+                    Arc::new(sq8::Codes::new(&block.values, dim, block.live_rows.len()))
+                });
                 codes.search_compact(
-                    w,
-                    |i| block.live_rows[i].then(|| name(key * ROWS as u64 + i as u64 + 1)),
+                    &block.values,
+                    dim,
+                    |i| {
+                        (block.live_rows[i] && mask & (1u128 << i) != 0)
+                            .then(|| name(key * ROWS as u64 + i as u64 + 1))
+                    },
                     &approx_queries,
                     queries,
                     limit,
@@ -671,7 +810,7 @@ impl VectorRows {
                 .zip(out.chunks_exact(count))
                 .enumerate()
             {
-                if !live {
+                if !live || mask & (1u128 << i) == 0 {
                     continue;
                 }
                 let mut id = None;
@@ -727,14 +866,12 @@ impl VectorRows {
     }
 }
 
-#[cfg(feature = "engine")]
 #[derive(Clone, Copy)]
 struct Neighbor<'a> {
     id: &'a str,
     score: f32,
 }
 
-#[cfg(feature = "engine")]
 impl Ord for Neighbor<'_> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         other
@@ -744,21 +881,18 @@ impl Ord for Neighbor<'_> {
     }
 }
 
-#[cfg(feature = "engine")]
 impl PartialOrd for Neighbor<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-#[cfg(feature = "engine")]
 impl PartialEq for Neighbor<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
     }
 }
 
-#[cfg(feature = "engine")]
 impl Eq for Neighbor<'_> {}
 
 fn slot(generation: u64) -> (u64, usize) {
@@ -766,7 +900,7 @@ fn slot(generation: u64) -> (u64, usize) {
     (index / ROWS as u64, (index % ROWS as u64) as usize)
 }
 
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {
     fn cblas_sgemv(
@@ -801,7 +935,6 @@ unsafe extern "C" {
     );
 }
 
-#[cfg(feature = "engine")]
 fn multiply(rows: &[f32], queries: &[f32], dim: usize, count: usize, out: &mut [f32]) {
     assert_eq!(rows.len(), (out.len() / count) * dim);
     assert_eq!(queries.len(), count * dim);
@@ -855,9 +988,91 @@ fn multiply(rows: &[f32], queries: &[f32], dim: usize, count: usize, out: &mut [
     }
 }
 
-#[cfg(all(test, feature = "engine"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "engine")]
+    #[ignore = "requires the native ScaNN shared library"]
+    fn broad_namespace_uses_scann_and_sparse_or_underfilled_lanes_scan_matching_rows() {
+        use crate::retrieval::{
+            RetrievalIndex,
+            scann::{RecallOptions, ScannBase, ScannLibrary},
+        };
+        use crate::{MemoryFilter, MemoryMeta, Query};
+        let opts = RecallOptions {
+            vector_limit: 8,
+            exact_threshold: 16,
+            partitions_to_search: Some(32),
+            ..Default::default()
+        };
+        let lib = ScannLibrary::load(&ScannLibrary::default_path(), opts).unwrap();
+        let mut index = RetrievalIndex::default();
+        for n in 0..128 {
+            let angle = n as f32 * 0.02;
+            let mut row = vec![0.; 32];
+            row[0] = angle.cos();
+            row[1] = angle.sin();
+            let id = format!("v{n:03}");
+            index.insert(&id, &id, "", Some(row));
+            let meta = MemoryMeta {
+                namespace: (n == 0).then(|| "private".into()),
+                tags: if n >= 96 { vec!["far".into()] } else { vec![] },
+                ..Default::default()
+            };
+            index.set_facets(&id, &id, Some(&meta));
+        }
+        let base = ScannBase::build(&lib, &index).unwrap();
+        assert!(base.partitioned_for(&index, opts));
+        let mut q = [0.; 32];
+        q[0] = 1.;
+        let hits = |filter: MemoryFilter| {
+            let pool = index
+                .candidates_filtered(
+                    &[Query {
+                        text: "",
+                        embedding: Some(&q),
+                    }],
+                    &lib,
+                    &base,
+                    &filter,
+                )
+                .unwrap();
+            pool.ids
+        };
+        let ids =
+            |range: std::ops::Range<usize>| range.map(|n| format!("v{n:03}")).collect::<Vec<_>>();
+        assert_eq!(hits(MemoryFilter::default()), ids(1..9));
+        assert!(
+            index
+                .vectors
+                .blocks
+                .values()
+                .all(|b| b.quantized.get().is_none())
+        );
+        assert_eq!(
+            hits(MemoryFilter {
+                tags: vec!["far".into()],
+                namespace: None
+            }),
+            ids(96..104)
+        );
+        assert!(
+            index
+                .vectors
+                .blocks
+                .values()
+                .any(|b| b.quantized.get().is_some())
+        );
+        assert_eq!(
+            hits(MemoryFilter {
+                namespace: Some("private".into()),
+                tags: vec![]
+            }),
+            ids(0..1)
+        );
+    }
 
     #[test]
     fn batched_heaps_match_scalar_search_with_ties_holes_and_shared_snapshots() {

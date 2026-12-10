@@ -143,6 +143,7 @@ impl Drop for RemotePermit<'_> {
 
 #[derive(Clone)]
 pub struct ModelRouter {
+    pub(super) activity: Arc<super::distilled::Activity>,
     default: Arc<dyn LlmAdapter>,
     roles: HashMap<LlmRole, Arc<dyn LlmAdapter>>,
     remote_limit: usize,
@@ -154,6 +155,7 @@ pub struct ModelRouter {
 impl ModelRouter {
     pub fn new(default: impl LlmAdapter + 'static) -> Self {
         Self {
+            activity: Default::default(),
             default: Arc::new(default),
             roles: HashMap::new(),
             remote_limit: 2,
@@ -231,7 +233,7 @@ impl ModelRouter {
         f: impl FnOnce() -> std::result::Result<T, E>,
     ) -> std::result::Result<Option<T>, E> {
         if self.adapter(LlmRole::Distill).resource_kind() == ResourceKind::LocalGpu {
-            return super::distilled::ACTIVITY.idle(stop, f);
+            return self.activity.idle(stop, f);
         }
         let slots = &self.remote_slots;
         let mut active = slots.active.lock().unwrap();

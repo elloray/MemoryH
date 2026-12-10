@@ -1,6 +1,8 @@
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::mem::size_of;
 use std::num::NonZeroUsize;
+use std::sync::Mutex;
 
 use lru::LruCache;
 
@@ -28,6 +30,43 @@ pub struct CacheStats {
     pub bytes: usize,
 }
 
+pub(crate) struct RecordCache {
+    hash: RandomState,
+    shards: Vec<Mutex<Cache>>,
+}
+
+impl RecordCache {
+    pub(crate) fn new(bytes: usize) -> Self {
+        let n = (bytes / (64 * 1024)).clamp(1, 32);
+        Self {
+            hash: RandomState::new(),
+            shards: (0..n)
+                .map(|i| Mutex::new(Cache::new(bytes / n + usize::from(i < bytes % n))))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn shard(&self, id: &str) -> &Mutex<Cache> {
+        &self.shards[self.hash.hash_one(id) as usize % self.shards.len()]
+    }
+
+    pub(crate) fn stats(&self) -> CacheStats {
+        let mut sum = CacheStats::default();
+        for shard in &self.shards {
+            let stats = shard.lock().unwrap().stats();
+            sum.hits += stats.hits;
+            sum.misses += stats.misses;
+            sum.disk_reads += stats.disk_reads;
+            sum.block_hits += stats.block_hits;
+            sum.block_reads += stats.block_reads;
+            sum.evictions += stats.evictions;
+            sum.entries += stats.entries;
+            sum.bytes += stats.bytes;
+        }
+        sum
+    }
+}
+
 pub(crate) struct Cache {
     contents: LruCache<String, (Record, usize)>,
     budget: usize,
@@ -41,10 +80,6 @@ impl Cache {
             budget,
             stats: CacheStats::default(),
         }
-    }
-
-    pub(crate) fn contains(&self, id: &str) -> bool {
-        self.contents.contains(id)
     }
 
     pub(crate) fn get(&mut self, id: &str) -> Option<Record> {
@@ -71,7 +106,7 @@ impl Cache {
             + memory.source.len()
             + memory.body.len()
             + record.supersedes.as_ref().map_or(0, String::len);
-        if charge > self.budget {
+        if charge > self.budget || self.contents.contains(&memory.id) {
             return;
         }
         while charge > self.budget - self.stats.bytes {
@@ -93,7 +128,8 @@ impl Cache {
 }
 
 pub(crate) struct BlockCache {
-    blocks: LruCache<Location, Vec<u8>>,
+    shards: Vec<Mutex<LruCache<Location, Vec<u8>>>>,
+    hash: RandomState,
 }
 
 impl BlockCache {
@@ -109,17 +145,28 @@ impl BlockCache {
             )
         })?;
         Ok(Some(Self {
-            blocks: LruCache::new(capacity),
+            shards: (0..capacity.get().min(32))
+                .map(|i| {
+                    let n = capacity.get().min(32);
+                    Mutex::new(LruCache::new(
+                        NonZeroUsize::new(capacity.get() / n + usize::from(i < capacity.get() % n))
+                            .unwrap(),
+                    ))
+                })
+                .collect(),
+            hash: RandomState::new(),
         }))
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.blocks.clear();
+    pub(crate) fn clear(&self) {
+        for shard in &self.shards {
+            shard.lock().unwrap().clear();
+        }
     }
 
     pub(crate) fn read(
-        &mut self,
-        log: &mut LogReader,
+        &self,
+        log: &LogReader,
         location: Location,
         len: usize,
     ) -> Result<(Vec<u8>, u64)> {
@@ -134,24 +181,28 @@ impl BlockCache {
                 segment: location.segment,
                 offset: offset - start as u64,
             };
-            let cache_has_range = self
-                .blocks
-                .peek(&block_at)
-                .is_some_and(|block| block.len() >= end);
-            if !cache_has_range {
-                // Appending can extend a cached short tail. Reload it when a
-                // new record needs bytes beyond the cached prefix.
-                let block = log.read_block(block_at, BLOCK_SIZE)?;
-                if block.len() < end {
-                    return Err(
-                        io::Error::new(io::ErrorKind::UnexpectedEof, "short record block").into(),
-                    );
-                }
-                self.blocks.put(block_at, block);
-                disk_reads += 1;
+            let shard = &self.shards[self.hash.hash_one(block_at) as usize % self.shards.len()];
+            if let Some(block) = shard
+                .lock()
+                .unwrap()
+                .get(&block_at)
+                .filter(|b| b.len() >= end)
+            {
+                data.extend_from_slice(&block[start..end]);
+                continue;
             }
-            let block = self.blocks.get(&block_at).expect("block was loaded");
+            let block = log.read_block(block_at, BLOCK_SIZE)?;
+            if block.len() < end {
+                return Err(
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "short record block").into(),
+                );
+            }
+            disk_reads += 1;
             data.extend_from_slice(&block[start..end]);
+            let mut blocks = shard.lock().unwrap();
+            if blocks.peek(&block_at).is_none_or(|b| b.len() < block.len()) {
+                blocks.put(block_at, block);
+            }
         }
         Ok((data, disk_reads))
     }

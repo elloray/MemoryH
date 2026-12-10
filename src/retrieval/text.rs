@@ -17,7 +17,7 @@ impl PreparedText {
     pub(crate) fn batch(mutations: &[crate::Mutation]) -> Vec<Option<Self>> {
         let prepare = |mutation: &crate::Mutation| match mutation {
             crate::Mutation::Put(m) | crate::Mutation::Replace { memory: m, .. } => {
-                Some(Self::new(&m.key, &m.body))
+                Some(Self::new(&m.index_key(), &m.body))
             }
             crate::Mutation::Retract { .. } => None,
         };
@@ -29,6 +29,14 @@ impl PreparedText {
         mutations.iter().map(prepare).collect()
     }
 
+    pub(crate) fn add_entities(&mut self, names: &[String]) {
+        for name in names {
+            if !name.trim().is_empty() && !self.anchors.contains(name) {
+                self.anchors.insert(0, name.clone());
+            }
+        }
+        self.anchors.truncate(12);
+    }
     pub(crate) fn new(key: &str, body: &str) -> Self {
         let normalized = normalized_text(body);
         let mut terms = BTreeMap::new();

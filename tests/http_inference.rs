@@ -258,6 +258,7 @@ fn two_stores_share_an_http_adapter_with_overlapping_queries() {
                 .unwrap();
             store
                 .apply(&[Mutation::Put(Memory {
+                    meta: None,
                     id: id.into(),
                     key: id.into(),
                     body: "user: needle".into(),
@@ -297,6 +298,12 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
             FP16_MARKER
         }
         fn embed(&self, texts: &[&str], _: Duration) -> Result<Vec<Vec<f32>>> {
+            if texts
+                .iter()
+                .any(|q| q.contains("offline") || q.contains("no vector"))
+            {
+                return Err(memoryh::Error::Embedding("encoder offline".into()));
+            }
             Ok(texts.iter().map(|_| vector(0)).collect())
         }
     }
@@ -308,9 +315,18 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
             true
         }
         fn score(&self, _: &str, pairs: &[(&str, &str)], _: Duration) -> Result<Vec<f32>> {
+            if pairs
+                .iter()
+                .any(|(q, _)| q.contains("offline") || q.contains("no rerank"))
+            {
+                return Err(memoryh::Error::Embedding("reranker offline".into()));
+            }
             Ok(pairs
                 .iter()
                 .map(|&(q, d)| {
+                    if q.contains("planner outage") && d.contains("indigo") {
+                        return 12.;
+                    }
                     if q == "needle shop" && d.contains("needle shop") {
                         return 8.;
                     }
@@ -336,7 +352,17 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
     let planner = CallbackAdapter::new(
         ResourceKind::RemoteApi,
         move |req: StructuredRequest<'_>| {
+            if req.input.contains("planner outage") {
+                thread::sleep(Duration::from_millis(150));
+                return Err(memoryh::engine::llm::CompletionError::Timeout);
+            }
+            if req.input.contains("offline") {
+                return Err(memoryh::engine::llm::CompletionError::Timeout);
+            }
             if req.role == LlmRole::Plan {
+                if req.input == "needle shop" {
+                    thread::sleep(Duration::from_millis(100));
+                }
                 let keywords = if req.input == "needle shop" {
                     ["needle", "shop"]
                 } else {
@@ -374,6 +400,7 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
     .with_llm_router(ModelRouter::new(planner));
     let make = |i: usize, body: &str| {
         Mutation::Put(Memory {
+            meta: None,
             key: format!("r{i:03}"),
             id: format!("r{i:03}"),
             source: String::new(),
@@ -396,6 +423,7 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
                         match i {
                             0 => "sparse needle shop",
                             1..=3 => "sparse",
+                            6 => "indigo",
                             _ => "row",
                         },
                     )
@@ -436,10 +464,80 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
         assert_eq!(p.records.len(), 20);
     }
     let probe = local.retrieve_profiled("needle shop", 3).unwrap();
+    assert!(probe.probe_accepted && probe.probe_pairs > 0);
     assert_eq!(probe.direct_pairs, 16);
     assert_eq!(probe.lookup_pairs_skipped, 48);
     assert_eq!(probe.ranked_ids.len(), 80);
     assert_eq!(probe.records[0].memory.id, "r000");
+    let degraded = local.retrieve_profiled("planner outage", 3).unwrap();
+    assert!(degraded.planner_fallback.is_some());
+    assert!(!degraded.recall_lanes[0].vector.is_empty());
+    assert!(degraded.probe_pairs > 0 && degraded.direct_pairs > 16);
+    assert_eq!(degraded.records[0].memory.id, "r006");
+    let no_vector = local
+        .retrieve_profiled("planner outage no vector indigo", 3)
+        .unwrap();
+    assert!(no_vector.recall_lanes[0].vector.is_empty() && no_vector.direct_pairs > 0);
+    assert_eq!(no_vector.records[0].memory.id, "r006");
+    let no_ranker = local
+        .retrieve_profiled("planner outage no rerank", 3)
+        .unwrap();
+    assert!(!no_ranker.recall_lanes[0].vector.is_empty());
+    assert_eq!(no_ranker.direct_pairs, 0);
+    let offline = local.retrieve_profiled("offline needle shop", 3).unwrap();
+    assert!(offline.planner_fallback.is_some());
+    assert_eq!(offline.scored_pairs, 0);
+    assert_eq!(offline.records[0].memory.id, "r000");
+    assert!(!offline.delivery_blocks.is_empty());
+    // Exercise both public engine paths with a host body whose speaker is metadata.
+    let scoped_op = |id: &str, host: &str, n: u64| {
+        Mutation::Put(
+            Memory {
+                id: id.into(),
+                key: host.into(),
+                body: "indigo".into(),
+                ..Default::default()
+            }
+            .with_metadata(memoryh::MemoryMeta {
+                session_id: Some("abc".into()),
+                turn_index: Some(n),
+                role: Some("user".into()),
+                namespace: Some("tenant".into()),
+                ..Default::default()
+            }),
+        )
+    };
+    local
+        .apply(&[
+            scoped_op("s1", "host-one", 1),
+            scoped_op("s2", "host-two", 2),
+        ])
+        .unwrap();
+    let context = memoryh::engine::QueryContext {
+        filter: memoryh::MemoryFilter {
+            namespace: Some("tenant".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for q in ["needle shop", "planner outage"] {
+        let p = local
+            .retrieve_profiled_with_context(q, Some(1), &context)
+            .unwrap();
+        assert_eq!(p.records[0].memory.body, "indigo");
+        assert!(p.records[0].memory.key.starts_with("host-"));
+        assert_eq!(p.delivery_blocks.len(), 1);
+        let text = &p.delivery_blocks[0].text;
+        assert!(
+            text.contains("host-one") && text.contains("host-two") && text.contains("user: indigo")
+        );
+        assert!(!text.contains('\0') && !text.contains("memoryh/"));
+        assert!(
+            !serde_json::to_string(&p.delivery_blocks)
+                .unwrap()
+                .contains(r"\u0000")
+        );
+    }
     let chain = dir.path().join("chain");
     let store = MemoryEngine::open(&chain, Options::default(), models.clone()).unwrap();
     store

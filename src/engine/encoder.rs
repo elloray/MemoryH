@@ -26,7 +26,7 @@ const METAL_GROUP_ROWS: usize = 512;
 
 /// Resident Qwen3-Embedding-0.6B with a CPU INT8 or pooled Metal FP16 backend.
 pub struct DenseEncoder {
-    tokenizer: Tokenizer,
+    tokenizer: Option<Tokenizer>,
     backend: Backend,
 }
 
@@ -119,7 +119,15 @@ impl DenseEncoder {
         adapter: std::sync::Arc<dyn super::EmbeddingAdapter>,
     ) -> Result<Self> {
         Ok(Self {
-            tokenizer: Self::tokenizer(dir)?.0,
+            tokenizer: if matches!(
+                adapter.marker(),
+                super::FP16_MARKER | super::MPS_MARKER | super::Q8_MARKER | super::MODEL_MARKER
+            ) && dir.join("tokenizer.json").try_exists()?
+            {
+                Some(Self::tokenizer(dir)?.0)
+            } else {
+                None
+            },
             backend: Backend::Adapter(adapter),
         })
     }
@@ -128,7 +136,9 @@ impl DenseEncoder {
         adapter: std::sync::Arc<dyn super::EmbeddingAdapter>,
     ) -> Self {
         Self {
-            tokenizer: self.tokenizer.clone(),
+            tokenizer: (self.marker() == adapter.marker())
+                .then(|| self.tokenizer.clone())
+                .flatten(),
             backend: Backend::Adapter(adapter),
         }
     }
@@ -150,7 +160,7 @@ impl DenseEncoder {
             .min(available.max(1));
         if let Some(path) = super::ggml::encoder_dir() {
             return Ok(Self {
-                tokenizer,
+                tokenizer: Some(tokenizer),
                 backend: Backend::Metal(MetalPool::open(Path::new(&path), instances)?),
             });
         }
@@ -161,7 +171,7 @@ impl DenseEncoder {
         let mut workers = vec![Mutex::new(Some(first))];
         workers.resize_with(instances, || Mutex::new(None));
         Ok(Self {
-            tokenizer,
+            tokenizer: Some(tokenizer),
             backend: Backend::Cpu(CpuPool {
                 pad: i64::from(pad_id),
                 workers,
@@ -184,10 +194,10 @@ impl DenseEncoder {
         if body.len() <= head_tokens + tail_tokens {
             return Ok(body.into());
         }
-        let enc = self
-            .tokenizer
-            .encode(body, false)
-            .map_err(inference_error)?;
+        let Some(tokenizer) = &self.tokenizer else {
+            return Ok(body.into());
+        };
+        let enc = tokenizer.encode(body, false).map_err(inference_error)?;
         if enc.len() <= head_tokens + tail_tokens {
             return Ok(body.into());
         }
@@ -205,7 +215,7 @@ impl DenseEncoder {
         Ok(format!("{}\n…\n{}", &body[..head], &body[tail..]).into())
     }
 
-    pub(super) fn marker(&self) -> &'static str {
+    pub(super) fn marker(&self) -> &str {
         match &self.backend {
             Backend::Adapter(a) => a.marker(),
             Backend::Cpu(_) => super::MODEL_MARKER,
@@ -214,15 +224,30 @@ impl DenseEncoder {
         }
     }
 
+    pub(super) fn dimension(&self) -> usize {
+        match &self.backend {
+            Backend::Adapter(a) => a.dimension(),
+            _ => DIMENSION,
+        }
+    }
+
     pub(super) fn metal(&self) -> bool {
         matches!(self.backend, Backend::Metal(_))
     }
 
     fn adapter_text<'a>(&self, text: &'a str) -> Result<&'a str> {
+        let text = if let Backend::Adapter(a) = &self.backend {
+            a.prepare_input(text)?
+        } else {
+            text
+        };
+        let Some(tokenizer) = &self.tokenizer else {
+            return Ok(text);
+        };
         if text.len() < CONTEXT - 1 {
             return Ok(text);
         }
-        let encoding = self.tokenizer.encode(text, true).map_err(inference_error)?;
+        let encoding = tokenizer.encode(text, true).map_err(inference_error)?;
         if encoding.get_overflowing().is_empty() {
             return Ok(text);
         }
@@ -239,19 +264,18 @@ impl DenseEncoder {
     }
 
     pub(super) fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>> {
-        let _gpu = self.local_gpu().then(|| super::distilled::ACTIVITY.enter());
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
         if let Backend::Adapter(a) = &self.backend {
+            let inputs = queries
+                .iter()
+                .map(|q| self.adapter_text(q).map(str::to_owned))
+                .collect::<Result<Vec<_>>>()?;
             return super::adapters::vectors(
-                if queries.iter().any(|s| s.len() >= CONTEXT - 1) {
-                    let bounded = queries
-                        .iter()
-                        .map(|s| self.adapter_text(s).map(str::to_owned))
-                        .collect::<Result<Vec<_>>>()?;
-                    a.embed_queries(&bounded, super::adapters::TIMEOUT)?
-                } else {
-                    a.embed_queries(queries, super::adapters::TIMEOUT)?
-                },
+                a.embed_queries(&inputs, super::adapters::TIMEOUT)?,
                 queries.len(),
+                a.dimension(),
             );
         }
         if self.metal() {
@@ -280,10 +304,13 @@ impl DenseEncoder {
                     super::adapters::TIMEOUT,
                 )?,
                 texts.len(),
+                a.dimension(),
             );
         }
         let enc = self
             .tokenizer
+            .as_ref()
+            .expect("local encoder tokenizer")
             .encode_batch(texts.to_vec(), true)
             .map_err(inference_error)?;
         let mut indices: Vec<_> = (0..texts.len()).collect();
@@ -663,7 +690,7 @@ dd if=/dev/zero bs=1 count=4088 2>/dev/null
             let pool = MetalPool::open(&dir, 1).unwrap();
             assert_eq!(pool.grouped, grouped);
             let encoder = DenseEncoder {
-                tokenizer: tokenizer.clone(),
+                tokenizer: Some(tokenizer.clone()),
                 backend: Backend::Metal(pool),
             };
             encoder.embed(&texts).unwrap()

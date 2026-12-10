@@ -1,9 +1,10 @@
 //! Searchable, versioned rewrites of small dialogue windows.
+mod atom_index;
 mod rollup;
 mod worker;
 pub use rollup::FacetDomain;
 pub(super) use rollup::{Rollup, merge_winning_pages};
-pub(super) use worker::{ACTIVITY, Distiller, Foreground, validate_originals};
+pub(super) use worker::{Activity, Distiller, Foreground, validate_originals};
 
 use super::{QueryContext, QueryIntent, fusion_order, session_date};
 use crate::retrieval::{
@@ -226,7 +227,7 @@ impl Draft {
             cited.extend(excerpt.tail);
             if !sources.iter().any(|(_, id)| id == &m.id) {
                 sources.push((m.key.clone(), m.id.clone()));
-                source_days.push(session_date(&m.source).map(|d| d.to_julian_day()));
+                source_days.push(m.session_day().map(|d| d.to_julian_day()));
             }
         }
         let event_date = match self.event_date.as_str() {
@@ -293,7 +294,7 @@ struct Summary {
 pub(super) struct Snapshot {
     tokenizer: Option<super::yuanbao::CardTokenizer>,
     pub through_revision: u64,
-    pub atoms: im::HashMap<String, Arc<Vec<super::splitter::atoms::Atom>>>,
+    pub atoms: atom_index::AtomIndex,
     index: Arc<RetrievalIndex>,
     base: Arc<ScannBase>,
     entries: im::HashMap<String, Arc<Summary>>,
@@ -409,7 +410,9 @@ impl Snapshot {
         if self.entries.is_empty() {
             return Ok(SideRecall::default());
         }
-        let pool = self.index.candidates(q, library, &self.base)?;
+        let pool = self
+            .index
+            .candidates_filtered(q, library, &self.base, &context.filter)?;
         let mut ids: Vec<_> = fusion_order(&pool.ids, &pool.lanes)
             .into_iter()
             .map(|i| pool.ids[i].clone())
@@ -477,7 +480,7 @@ impl Snapshot {
         &self,
         ids: &[String],
         raw: &RetrievalIndex,
-        heads: &im::HashMap<String, String>,
+        heads: &crate::storage::Heads,
         revision: u64,
         context: &QueryContext,
     ) -> Expansion {
@@ -486,6 +489,9 @@ impl Snapshot {
         let mut routes = Vec::new();
         for id in ids {
             let s = &self.entries[id];
+            if !context.visible(&s.record) {
+                continue;
+            }
             if s.meta.through_revision > revision {
                 continue;
             }
@@ -514,8 +520,8 @@ impl Snapshot {
             });
             if stale || expired {
                 expansion
-                    .repair_keys
-                    .extend(s.meta.source_ids.iter().map(|(key, _)| key.clone()));
+                    .repair_ids
+                    .extend(s.meta.source_ids.iter().map(|(_, id)| id.clone()));
             }
             let mut route = Vec::new();
             if children.len() == s.meta.source_ids.len() && valid && !raw.contains_id(id) {
@@ -542,7 +548,7 @@ impl Snapshot {
 
 #[derive(Default)]
 pub(super) struct Expansion {
-    repair_keys: Vec<String>,
+    repair_ids: Vec<String>,
     pub aspect_priority: Vec<Vec<String>>,
     pub priority: Vec<String>,
     pub summaries: HashMap<String, Record>,
@@ -601,7 +607,6 @@ impl Recomputer<'_> {
             positions.push(pos);
         }
         let text_refs: Vec<&str> = unique_texts.iter().map(String::as_str).collect();
-        let _gpu = self.encoder.local_gpu().then(|| ACTIVITY.enter());
         let embedded = self.encoder.embed(&text_refs)?;
         let normalized: Vec<Arc<Vec<f32>>> = embedded
             .into_iter()
@@ -635,7 +640,8 @@ pub(super) struct ReadSnapshot<'a> {
     pub side: &'a Snapshot,
     pub library: &'a ScannLibrary,
     pub base: &'a ScannBase,
-    pub heads: &'a im::HashMap<String, String>,
+    pub heads: &'a crate::storage::Heads,
+    pub source_heads: &'a crate::storage::Heads,
     pub revision: u64,
     pub context: &'a QueryContext,
     pub recomputer: Option<Recomputer<'a>>,
@@ -643,7 +649,7 @@ pub(super) struct ReadSnapshot<'a> {
 
 pub(super) struct AsOf<'a> {
     raw: &'a RetrievalIndex,
-    heads: &'a im::HashMap<String, String>,
+    heads: &'a crate::storage::Heads,
     revision: u64,
     context: &'a QueryContext,
 }
@@ -652,9 +658,25 @@ impl ReadSnapshot<'_> {
     pub(super) fn as_of(&self) -> AsOf<'_> {
         AsOf {
             raw: self.raw,
-            heads: self.heads,
+            heads: self.source_heads,
             revision: self.revision,
             context: self.context,
+        }
+    }
+
+    pub(super) fn recall_raw(&self, queries: &[Query<'_>]) -> Result<crate::retrieval::RecallPool> {
+        match &self.recomputer {
+            Some(recomputer) => self.raw.candidates_with_recompute(
+                queries,
+                self.library,
+                self.base,
+                &self.context.filter,
+                recomputer.options,
+                |ids| recomputer.resolve(self.raw, self.source, ids),
+            ),
+            None => self
+                .raw
+                .candidates_filtered(queries, self.library, self.base, &self.context.filter),
         }
     }
 
@@ -664,27 +686,24 @@ impl ReadSnapshot<'_> {
         intent: QueryIntent,
         stage: Stage,
     ) -> Result<(crate::retrieval::RecallPool, Expansion)> {
-        let recall_raw = || match &self.recomputer {
-            Some(recomputer) => self.raw.candidates_with_recompute(
-                queries,
-                self.library,
-                self.base,
-                recomputer.options,
-                |ids| recomputer.resolve(self.raw, self.source, ids),
-            ),
-            None => self.raw.candidates(queries, self.library, self.base),
-        };
         if self.side.entries.is_empty() {
-            return Ok((recall_raw()?, Expansion::default()));
+            return Ok((self.recall_raw(queries)?, Expansion::default()));
         }
-        let (raw, side) = rayon::join(recall_raw, || {
-            self.side
-                .recall(queries, self.library, intent, self.context, stage)
-        });
+        let (raw, side) = rayon::join(
+            || self.recall_raw(queries),
+            || {
+                self.side
+                    .recall(queries, self.library, intent, self.context, stage)
+            },
+        );
         let side = side?;
-        let mut expansion =
-            self.side
-                .expand(&side.top, self.raw, self.heads, self.revision, self.context);
+        let mut expansion = self.side.expand(
+            &side.top,
+            self.raw,
+            self.source_heads,
+            self.revision,
+            self.context,
+        );
         for aspect in side.aspects {
             let mut priority = Vec::new();
             for id in aspect {
@@ -697,8 +716,29 @@ impl ReadSnapshot<'_> {
             priority.retain(|id| seen.insert(id.clone()));
             expansion.aspect_priority.push(priority);
         }
-        if let Some(d) = self.distiller {
-            d.repair(self.revision, &expansion.repair_keys);
+        if let Some(d) = self.distiller
+            && !expansion.repair_ids.is_empty()
+        {
+            expansion.repair_ids.sort_unstable();
+            expansion.repair_ids.dedup();
+            let mut keys = Vec::new();
+            let mut retired = Vec::new();
+            for id in &expansion.repair_ids {
+                if let Some(key) = self.raw.document_key(id) {
+                    keys.push(key.to_owned());
+                } else {
+                    retired.push(id.clone());
+                }
+            }
+            if !retired.is_empty() {
+                keys.extend(
+                    self.source
+                        .recalled_records(&retired)?
+                        .iter()
+                        .map(|r| r.memory.index_key().into_owned()),
+                );
+            }
+            d.repair(self.revision, &keys);
         }
         Ok((raw?, expansion))
     }
@@ -707,9 +747,7 @@ impl ReadSnapshot<'_> {
     pub fn records(&self, ids: &[String], expansion: &Expansion) -> Result<Vec<Record>> {
         if expansion.summaries.is_empty() {
             let mut raw = self.source.recalled_records(ids)?;
-            if self.context.question_date.is_some() {
-                raw.retain(|r| self.context.visible(r));
-            }
+            raw.retain(|r| self.context.visible(r));
             return Ok(raw);
         }
         let raw: Vec<_> = ids

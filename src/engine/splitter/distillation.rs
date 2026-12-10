@@ -3,7 +3,6 @@ use crate::Result;
 use crate::engine::{
     DistilledMeta, FacetDomain,
     distilled::{Draft, Line, lines},
-    session_date,
 };
 use serde_json::json;
 use std::fmt::Write;
@@ -220,8 +219,8 @@ fn preceding_turn<'a>(
 ) -> Option<&'a crate::Record> {
     let previous = previous?;
     match (
-        crate::engine::evidence::turn(&previous.memory.key),
-        crate::engine::evidence::turn(&current.memory.key),
+        crate::engine::evidence::turn(&previous.memory.index_key()),
+        crate::engine::evidence::turn(&current.memory.index_key()),
     ) {
         (Some((s, n, _)), Some((t, m, _))) if s == t && n.checked_add(1) == Some(m) => {
             Some(previous)
@@ -388,7 +387,7 @@ impl Splitter {
                     .tail
                     .map_or_else(|| json!(line.text), |tail| json!([line.text, tail]));
                 rows.push(json!([offset, text]));
-                let day = session_date(&line.record.memory.source);
+                let day = line.record.memory.session_day();
                 if day != previous_day {
                     calendar.push(json!([offset, day.map(|day| day.to_string())]));
                     previous_day = day;
@@ -506,7 +505,7 @@ impl Splitter {
             let mut reference_day = None;
             let first = count + 1;
             for (j, record) in rows.iter().enumerate() {
-                let day = session_date(&record.memory.source);
+                let day = record.memory.session_day();
                 if day != reference_day {
                     writeln!(
                         input,
@@ -659,11 +658,7 @@ impl Splitter {
                     if (antecedent && questions[local].is_none())
                         || (code == TimeCode::Limit && !time.is_array())
                         || (time.is_array() && code != TimeCode::Limit)
-                        || !relative_year_matches(
-                            line.text,
-                            session_date(&line.record.memory.source),
-                            time,
-                        )
+                        || !relative_year_matches(line.text, line.record.memory.session_day(), time)
                         || (!time.is_null() && code == TimeCode::Plain)
                         || (time.is_null() && (fields[1] == "foresight" || code != TimeCode::Plain))
                         || time.as_array().is_some_and(|w| {
@@ -750,7 +745,7 @@ impl Splitter {
             return Ok(Vec::new());
         }
         let turns: Vec<_> = lines.iter().enumerate().map(|(i,line)| json!({
-            "line":i+1,"session_date":session_date(&line.record.memory.source).map(|d| d.to_string()),"text":line.tail.map_or_else(|| line.text.to_owned(), |tail| format!("{} … {tail}", line.text))
+            "line":i+1,"session_date":line.record.memory.session_day().map(|d| d.to_string()),"text":line.tail.map_or_else(|| line.text.to_owned(), |tail| format!("{} … {tail}", line.text))
         })).collect();
         let source = json!({"type":"integer","minimum":1,"maximum":lines.len()});
         let schema = json!({"type":"object","properties":{"memories":{"type":"array","maxItems":4,"items":{
@@ -806,7 +801,7 @@ mod temporal_tests {
 
     #[test]
     fn compact_dates_distinguish_event_years_from_explicit_limits() {
-        let reference = session_date("2022-09-01");
+        let reference = crate::engine::session_date("2022-09-01");
         let wedding = "My friend is getting married next year.";
         assert!(matches!(time_code(wedding), TimeCode::Event));
         assert!(!relative_year_matches(

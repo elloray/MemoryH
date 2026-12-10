@@ -2,17 +2,23 @@
 //! of both operands, so any row that could tie the exact top K is rescored
 //! (from WAL FP32 when present, or via selective on-demand recomputation when
 //! vectors are persisted in compact SQ8 form).
-use super::{Neighbor, RecomputeOptions, WalBlock, WalRow};
+#[cfg(feature = "engine")]
+use super::RecomputeOptions;
+use super::{Neighbor, Values};
 use crate::storage::format;
+#[cfg(feature = "engine")]
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+#[cfg(feature = "engine")]
+use std::collections::HashMap;
+use std::collections::BinaryHeap;
+#[cfg(feature = "engine")]
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
-pub(super) struct Scale {
-    pub(super) step: f64,
-    pub(super) norm: f64,
-    pub(super) residual: f64,
+struct Scale {
+    step: f64,
+    norm: f64,
+    residual: f64,
 }
 
 fn encode(row: &[f32], codes: &mut Vec<i8>) -> Scale {
@@ -34,8 +40,8 @@ fn encode(row: &[f32], codes: &mut Vec<i8>) -> Scale {
 }
 
 pub(super) struct Query {
-    pub(super) codes: Vec<i8>,
-    pub(super) scale: Scale,
+    codes: Vec<i8>,
+    scale: Scale,
 }
 
 impl Query {
@@ -52,6 +58,21 @@ pub(super) fn code_dot(a: &[i8], b: &[i8]) -> i32 {
     if std::arch::is_aarch64_feature_detected!("dotprod") {
         return unsafe { neon_dot(a, b) };
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512vnni")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            return unsafe { vnni_dot(a, b) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { avx2_dot(a, b) };
+        }
+    }
+    scalar_dot(a, b)
+}
+
+fn scalar_dot(a: &[i8], b: &[i8]) -> i32 {
     a.iter()
         .zip(b)
         .map(|(&x, &y)| i32::from(x) * i32::from(y))
@@ -81,6 +102,40 @@ pub(super) fn asymmetric_dot(query: &[f32], codes: &[i8], step: f64) -> f32 {
     (sum * step) as f32
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_dot(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_si256();
+    let (mut x, mut y) = (a.chunks_exact(16), b.chunks_exact(16));
+    for (l, r) in x.by_ref().zip(y.by_ref()) {
+        let left = _mm256_cvtepi8_epi16(unsafe { _mm_loadu_si128(l.as_ptr().cast()) });
+        let right = _mm256_cvtepi8_epi16(unsafe { _mm_loadu_si128(r.as_ptr().cast()) });
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(left, right));
+    }
+    let lanes: [i32; 8] = unsafe { std::mem::transmute(acc) };
+    lanes.iter().sum::<i32>() + scalar_dot(x.remainder(), y.remainder())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512vnni,avx512bw")]
+unsafe fn vnni_dot(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm512_setzero_si512();
+    let bias = _mm512_set1_epi8(i8::MIN);
+    let mut correction = _mm512_setzero_si512();
+    let (mut x, mut y) = (a.chunks_exact(64), b.chunks_exact(64));
+    for (l, r) in x.by_ref().zip(y.by_ref()) {
+        let left = unsafe { _mm512_loadu_si512(l.as_ptr().cast()) };
+        let right = unsafe { _mm512_loadu_si512(r.as_ptr().cast()) };
+        // dpbusd uses unsigned bytes on the left. Subtract the bias times the right row.
+        acc = _mm512_dpbusd_epi32(acc, _mm512_xor_si512(left, bias), right);
+        correction = _mm512_dpbusd_epi32(correction, bias, right);
+    }
+    _mm512_reduce_add_epi32(_mm512_sub_epi32(acc, correction))
+        + scalar_dot(x.remainder(), y.remainder())
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 unsafe fn neon_dot(a: &[i8], b: &[i8]) -> i32 {
@@ -103,27 +158,33 @@ unsafe fn neon_dot(a: &[i8], b: &[i8]) -> i32 {
             .sum::<i32>()
 }
 
+#[cfg(feature = "engine")]
 #[derive(Clone, Copy)]
 pub(super) struct Floor(pub(super) f64);
 
+#[cfg(feature = "engine")]
 impl Ord for Floor {
     fn cmp(&self, other: &Self) -> Ordering {
         // Smallest lower bound sits at the top of the max-heap.
         other.0.total_cmp(&self.0)
     }
 }
+#[cfg(feature = "engine")]
 impl PartialOrd for Floor {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
+#[cfg(feature = "engine")]
 impl PartialEq for Floor {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
     }
 }
+#[cfg(feature = "engine")]
 impl Eq for Floor {}
 
+#[cfg(feature = "engine")]
 #[derive(Clone, Copy)]
 pub(super) struct Candidate<'a> {
     pub(super) id: &'a str,
@@ -132,6 +193,7 @@ pub(super) struct Candidate<'a> {
     pub(super) exact: bool,
 }
 
+#[cfg(feature = "engine")]
 impl Candidate<'_> {
     pub(super) fn cmp_rank(&self, other: &Self) -> Ordering {
         other
@@ -141,6 +203,7 @@ impl Candidate<'_> {
     }
 }
 
+#[cfg(feature = "engine")]
 pub(super) fn push_floor(heap: &mut BinaryHeap<Floor>, k: usize, lower: f64) {
     if heap.len() < k {
         heap.push(Floor(lower));
@@ -149,6 +212,7 @@ pub(super) fn push_floor(heap: &mut BinaryHeap<Floor>, k: usize, lower: f64) {
     }
 }
 
+#[cfg(feature = "engine")]
 pub(super) fn safe_cutoff(heap: &BinaryHeap<Floor>, k: usize) -> f64 {
     if heap.len() == k {
         heap.peek().unwrap().0
@@ -157,38 +221,62 @@ pub(super) fn safe_cutoff(heap: &BinaryHeap<Floor>, k: usize) -> f64 {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Codes {
     rows: Vec<i8>,
     scales: Vec<Scale>,
 }
 
 impl Codes {
-    pub(super) fn new(w: &WalBlock) -> Self {
-        let mut rows = Vec::with_capacity(w.dim * w.rows.len());
-        let mut scales = Vec::with_capacity(w.rows.len());
-        for i in 0..w.rows.len() {
-            match &w.rows[i] {
-                Some(WalRow::Sq8 { map, offset }) => {
-                    let ([step, norm, residual], codes) =
-                        format::decode_sq8(&map[*offset..*offset + format::SQ8_HEADER_BYTES + w.dim]);
-                    rows.extend_from_slice(codes);
-                    scales.push(Scale {
-                        step: f64::from(step),
-                        norm: f64::from(norm),
-                        residual: f64::from(residual),
-                    });
-                }
-                Some(WalRow::Fp32 { .. }) | None => {
-                    scales.push(encode(&w.row(i), &mut rows));
-                }
+    pub(super) fn new(values: &Values, dim: usize, count: usize) -> Self {
+        let mut rows = Vec::with_capacity(dim * count);
+        let mut scales = Vec::with_capacity(count);
+        for i in 0..count {
+            if let Some(bytes) = values.sq8_bytes(i) {
+                let ([step, norm, residual], codes) = format::decode_sq8(bytes);
+                rows.extend_from_slice(codes);
+                scales.push(Scale {
+                    step: f64::from(step),
+                    norm: f64::from(norm),
+                    residual: f64::from(residual),
+                });
+            } else {
+                scales.push(encode(&values.row(i, dim), &mut rows));
             }
         }
         Self { rows, scales }
     }
 
+    pub(super) fn append(&mut self, slot: usize, vector: &[f32]) {
+        self.rows.resize(slot * vector.len(), 0);
+        self.scales.resize_with(slot, || Scale {
+            step: 1.,
+            norm: 0.,
+            residual: 0.,
+        });
+        self.scales.push(encode(vector, &mut self.rows));
+    }
+
+    pub(super) fn append_sq8(&mut self, slot: usize, dim: usize, bytes: &[u8]) {
+        let ([step, norm, residual], codes) = format::decode_sq8(bytes);
+        self.rows.resize(slot * dim, 0);
+        self.scales.resize_with(slot, || Scale {
+            step: 1.,
+            norm: 0.,
+            residual: 0.,
+        });
+        self.rows.extend_from_slice(codes);
+        self.scales.push(Scale {
+            step: f64::from(step),
+            norm: f64::from(norm),
+            residual: f64::from(residual),
+        });
+    }
+
     pub(super) fn search<'a>(
         &self,
-        w: &WalBlock,
+        values: &Values,
+        dim: usize,
         id_at: impl Fn(usize) -> Option<&'a str>,
         approx: &[Query],
         exact: &[&[f32]],
@@ -196,19 +284,23 @@ impl Codes {
         heaps: &mut [BinaryHeap<Neighbor<'a>>],
     ) {
         for ((q, original), heap) in approx.iter().zip(exact).zip(heaps) {
-            for (i, (row, s)) in self.rows.chunks_exact(w.dim).zip(&self.scales).enumerate() {
+            for (i, (row, s)) in self.rows.chunks_exact(dim).zip(&self.scales).enumerate() {
                 let dot = code_dot(row, &q.codes);
                 let estimate = f64::from(dot) * s.step * q.scale.step;
                 let error = s.residual * q.scale.norm
                     + (s.norm + s.residual) * q.scale.residual
-                    + 2. * w.dim as f64 * f64::from(f32::EPSILON) * s.norm * q.scale.norm;
+                    + 2. * dim as f64 * f64::from(f32::EPSILON) * s.norm * q.scale.norm;
                 if heap.len() == k && estimate + error < f64::from(heap.peek().unwrap().score) {
                     continue;
                 }
                 let Some(id) = id_at(i) else {
                     continue;
                 };
-                let score = crate::retrieval::dot(original, &w.row(i));
+                let score = if values.is_compact_row(i) {
+                    asymmetric_dot(original, row, s.step)
+                } else {
+                    crate::retrieval::dot(original, &values.row(i, dim))
+                };
                 let hit = Neighbor { id, score };
                 if heap.len() < k {
                     heap.push(hit);
@@ -220,10 +312,12 @@ impl Codes {
     }
 
     /// Level-1 scan over a block that may contain compact SQ8 rows (without FP32 on disk).
-    /// Uses fast NEON `sdot` pruning followed by zero-query-error asymmetric FP32×SQ8 scoring.
+    /// Uses fast SIMD `code_dot` pruning followed by zero-query-error asymmetric FP32×SQ8 scoring.
+    #[cfg(feature = "engine")]
     pub(super) fn search_compact<'a>(
         &self,
-        w: &WalBlock,
+        values: &Values,
+        dim: usize,
         id_at: impl Fn(usize) -> Option<&'a str>,
         approx: &[Query],
         exact: &[&[f32]],
@@ -232,8 +326,8 @@ impl Codes {
         floors: &mut [BinaryHeap<Floor>],
         candidates: &mut [Vec<Candidate<'a>>],
     ) {
-        let inv_sqrt_dim = 1.0 / (w.dim as f64).sqrt();
-        let eps_factor = 2.0 * (w.dim as f64) * f64::from(f32::EPSILON);
+        let inv_sqrt_dim = 1.0 / (dim as f64).sqrt();
+        let eps_factor = 2.0 * (dim as f64) * f64::from(f32::EPSILON);
         let prune_limit = k.saturating_mul(8).max(256);
         for (((q, original), floor), pool) in approx
             .iter()
@@ -242,7 +336,7 @@ impl Codes {
             .zip(candidates.iter_mut())
         {
             let mut cutoff = safe_cutoff(floor, k);
-            for (i, (row, s)) in self.rows.chunks_exact(w.dim).zip(&self.scales).enumerate() {
+            for (i, (row, s)) in self.rows.chunks_exact(dim).zip(&self.scales).enumerate() {
                 let dot = code_dot(row, &q.codes);
                 let est_sym = f64::from(dot) * s.step * q.scale.step;
                 let err_sym = s.residual * q.scale.norm
@@ -254,23 +348,23 @@ impl Codes {
                 let Some(id) = id_at(i) else {
                     continue;
                 };
-                let (score, band, is_exact) = match &w.rows[i] {
-                    Some(WalRow::Fp32 { .. }) => {
-                        (crate::retrieval::dot(original, &w.row(i)), 0.0, true)
-                    }
-                    Some(WalRow::Sq8 { .. }) => {
-                        let score = asymmetric_dot(original, row, s.step);
-                        let worst = s.residual * q.scale.norm + eps_factor * s.norm * q.scale.norm;
-                        let band = if opts.sigma_multiplier.is_finite() {
-                            let sigma = s.residual * q.scale.norm * inv_sqrt_dim;
-                            (opts.sigma_multiplier * sigma + eps_factor * s.norm * q.scale.norm)
-                                .min(worst)
-                        } else {
-                            worst
-                        };
-                        (score, band, false)
-                    }
-                    None => continue,
+                let (score, band, is_exact) = if values.is_compact_row(i) {
+                    let score = asymmetric_dot(original, row, s.step);
+                    let worst = s.residual * q.scale.norm + eps_factor * s.norm * q.scale.norm;
+                    let band = if opts.sigma_multiplier.is_finite() {
+                        let sigma = s.residual * q.scale.norm * inv_sqrt_dim;
+                        (opts.sigma_multiplier * sigma + eps_factor * s.norm * q.scale.norm)
+                            .min(worst)
+                    } else {
+                        worst
+                    };
+                    (score, band, false)
+                } else {
+                    (
+                        crate::retrieval::dot(original, &values.row(i, dim)),
+                        0.0,
+                        true,
+                    )
                 };
                 if f64::from(score) + band < cutoff {
                     continue;
@@ -294,6 +388,7 @@ impl Codes {
 /// Identify deduplicated compact-SQ8 document IDs across all query variants whose
 /// top-anchor ordering or top-K membership is uncertain within `band`, prioritized
 /// by top-anchor near-ties first and cutoff closeness second.
+#[cfg(feature = "engine")]
 pub(super) fn select_uncertain_ids<'a>(
     candidates: &[Vec<Candidate<'a>>],
     k: usize,
@@ -371,6 +466,7 @@ pub(super) fn select_uncertain_ids<'a>(
         .collect()
 }
 
+#[cfg(feature = "engine")]
 pub(super) fn apply_recomputed(
     candidates: &mut [Vec<Candidate<'_>>],
     queries: &[&[f32]],
@@ -435,7 +531,9 @@ mod tests {
                 let Values::Wal(w) = &block.values else {
                     panic!("expected WAL-backed fixture")
                 };
-                let codes = w.quantized.get_or_init(|| super::Codes::new(w));
+                let codes = block.quantized.get_or_init(|| {
+                    Arc::new(super::Codes::new(&block.values, w.dim, w.rows.len()))
+                });
                 bytes += codes.rows.len() + codes.scales.len() * size_of::<super::Scale>();
             }
         }
@@ -497,6 +595,7 @@ mod tests {
                 .iter()
                 .map(|id| {
                     Mutation::Put(Memory {
+                        meta: None,
                         id: id.clone(),
                         key: id.clone(),
                         body: "test".into(),
@@ -538,9 +637,13 @@ mod tests {
                     assert_eq!((&hit.id, hit.score), (id, f64::from(score)));
                 }
             }
-            assert!(index.vectors.blocks.values().all(
-                |b| matches!(&b.values,super::super::Values::Wal(w) if w.quantized.get().is_some())
-            ));
+            assert!(
+                index
+                    .vectors
+                    .blocks
+                    .values()
+                    .all(|block| block.quantized.get().is_some())
+            );
         };
         check(&store);
         drop(store);
@@ -548,6 +651,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "engine")]
     fn compact_sq8_with_exact_recompute_matches_fp32_and_shrinks_disk() {
         let fp32_dir = tempfile::tempdir().unwrap();
         let compact_dir = tempfile::tempdir().unwrap();
@@ -602,6 +706,7 @@ mod tests {
                 .iter()
                 .map(|id| {
                     Mutation::Put(Memory {
+                        meta: None,
                         id: id.clone(),
                         key: id.clone(),
                         body: format!("memory body text for {id}"),
@@ -714,6 +819,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "engine")]
     fn compact_sealed_vectors_keeps_recent_hot_fp32_and_preserves_mvcc_history() {
         let dir = tempfile::tempdir().unwrap();
         let dim = 256;
@@ -743,6 +849,7 @@ mod tests {
             store
                 .apply_with_embeddings(
                     &[Mutation::Put(Memory {
+                        meta: None,
                         id: id.clone(),
                         key: id,
                         body: format!("body {i}"),
@@ -764,6 +871,7 @@ mod tests {
                     Mutation::Replace {
                         expected_id: "m005".into(),
                         memory: Memory {
+                            meta: None,
                             id: "m005-v2".into(),
                             key: "m005".into(),
                             body: "updated body 5".into(),
@@ -855,5 +963,154 @@ mod tests {
             reopened.index.retrieval.vectors.verify(),
             Err(crate::Error::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn compact_sq8_preserves_metadata_filters_and_works_with_cold_archiving() {
+        use crate::{MemoryFilter, MemoryMeta, Query, SearchMethod, SearchOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 64;
+        let opts = Options {
+            segment_bytes: 2048,
+            vector_storage: VectorStorage::Fp32,
+            ..Default::default()
+        };
+        let mut store = Store::open(dir.path(), opts.clone()).unwrap();
+        for i in 0..48usize {
+            let mut vec = vec![0.0f32; dim];
+            vec[i % dim] = 1.0;
+            vec[(i + 1) % dim] = 0.25;
+            let ns = if i % 2 == 0 { "alpha" } else { "beta" };
+            let memory = Memory {
+                id: format!("m{i:02}"),
+                key: format!("k{i:02}"),
+                body: format!("topic alpha beta item {i}"),
+                source: "2026-06-01".into(),
+                meta: None,
+            }
+            .with_metadata(MemoryMeta {
+                namespace: Some(ns.into()),
+                tags: vec![if i % 3 == 0 { "pinned" } else { "normal" }.into()],
+                session_id: Some(format!("s{}", i / 8)),
+                turn_index: Some((i % 8) as u64 + 1),
+                ..Default::default()
+            });
+            store
+                .apply_with_embeddings(&[Mutation::Put(memory)], &[Some(vec.as_slice())])
+                .unwrap();
+        }
+        // Replace key k00 in a later segment so segment 1 has a retired record,
+        // then compact all vectors to SQ8 (verifying 0x80 meta bit survives compaction).
+        let mut replacement = vec![0.0f32; dim];
+        replacement[0] = 1.0;
+        store
+            .apply_with_embeddings(
+                &[Mutation::Replace {
+                    expected_id: "m00".into(),
+                    memory: Memory {
+                        id: "m00-v2".into(),
+                        key: "k00".into(),
+                        body: "topic updated alpha item 0".into(),
+                        source: "2026-06-02".into(),
+                        meta: None,
+                    }
+                    .with_metadata(MemoryMeta {
+                        namespace: Some("alpha".into()),
+                        tags: vec!["pinned".into()],
+                        session_id: Some("s0".into()),
+                        turn_index: Some(1),
+                        ..Default::default()
+                    }),
+                }],
+                &[Some(replacement.as_slice())],
+            )
+            .unwrap();
+
+        let stats = store.compact_vectors().unwrap();
+        assert!(stats.compacted_segments >= 1);
+        assert_eq!(stats.compacted_vectors, 49);
+        assert!(stats.bytes_after < stats.bytes_before);
+
+        // Also append a fresh CompactSq8 write directly into the active tail (live InlineSq8).
+        drop(store);
+        let compact_opts = Options {
+            segment_bytes: 2048,
+            vector_storage: VectorStorage::CompactSq8,
+            ..Default::default()
+        };
+        let mut reopened = Store::open(dir.path(), compact_opts.clone()).unwrap();
+        let mut live_vec = vec![0.0f32; dim];
+        live_vec[2] = 1.0;
+        reopened
+            .apply_with_embeddings(
+                &[Mutation::Put(
+                    Memory {
+                        id: "live-compact".into(),
+                        key: "k-live".into(),
+                        body: "live compact tail record".into(),
+                        source: "2026-06-03".into(),
+                        meta: None,
+                    }
+                    .with_metadata(MemoryMeta {
+                        namespace: Some("alpha".into()),
+                        tags: vec!["pinned".into()],
+                        ..Default::default()
+                    }),
+                )],
+                &[Some(live_vec.as_slice())],
+            )
+            .unwrap();
+
+        let check = |s: &mut Store| {
+            let filter = MemoryFilter {
+                namespace: Some("alpha".into()),
+                tags: vec!["pinned".into()],
+            };
+            let mut q = vec![0.0f32; dim];
+            q[0] = 1.0;
+            let hits = s
+                .retrieve_filtered(
+                    &[Query {
+                        text: "updated alpha",
+                        embedding: Some(&q),
+                    }],
+                    &SearchOptions {
+                        top_k: 5,
+                        ..Default::default()
+                    },
+                    SearchMethod::Flat,
+                    &filter,
+                )
+                .unwrap();
+            assert!(!hits.is_empty());
+            assert_eq!(hits[0].memory.id, "m00-v2");
+            assert!(hits.iter().all(|r| {
+                let meta = r.memory.meta.as_deref().unwrap();
+                meta.namespace.as_deref() == Some("alpha")
+                    && meta.tags.iter().any(|t| t == "pinned")
+            }));
+            // Verify live InlineSq8 record is also searchable with filter.
+            let live_hits = s
+                .retrieve_filtered(
+                    &[Query {
+                        text: "live compact",
+                        embedding: Some(&live_vec),
+                    }],
+                    &SearchOptions {
+                        top_k: 3,
+                        ..Default::default()
+                    },
+                    SearchMethod::Flat,
+                    &filter,
+                )
+                .unwrap();
+            assert_eq!(live_hits[0].memory.id, "live-compact");
+            assert_eq!(s.get("k00").unwrap().unwrap().memory.id, "m00-v2");
+            assert_eq!(s.history("k00").unwrap().len(), 2);
+        };
+        check(&mut reopened);
+        drop(reopened);
+        let mut reopened_again = Store::open(dir.path(), compact_opts).unwrap();
+        check(&mut reopened_again);
     }
 }

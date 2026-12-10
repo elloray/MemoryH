@@ -156,6 +156,7 @@ mod tests {
                 );
                 reference.insert(&id, &id, &body, None);
                 Mutation::Put(Memory {
+                    meta: None,
                     key: id.clone(),
                     id,
                     body,

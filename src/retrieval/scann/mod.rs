@@ -4,7 +4,7 @@ pub(crate) use background::{ScannBase, VectorIndex};
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::{Error, Result};
 use libloading::Library;
@@ -24,7 +24,7 @@ type Search = unsafe extern "C" fn(
 type Destroy = unsafe extern "C" fn(*mut c_void);
 
 /// Each query variant independently retrieves up to these limits before ID deduplication.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecallOptions {
     pub vector_limit: usize,
     pub keyword_limit: usize,
@@ -47,6 +47,16 @@ impl Default for RecallOptions {
 
 pub(crate) struct ScannLibrary {
     pub(super) options: RecallOptions,
+    path: PathBuf,
+    native: OnceLock<Option<Arc<Native>>>,
+}
+
+type Save = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_char, usize) -> i32;
+type Load = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> *mut c_void;
+
+struct Native {
+    save: Option<Save>,
+    load: Option<Load>,
     build: Build,
     search: Search,
     destroy: Destroy,
@@ -70,15 +80,37 @@ impl ScannLibrary {
         {
             return Err(scann_error("invalid recall limits or partition count"));
         }
-        // The pinned bridge exports these three versioned C signatures.
+        Ok(Arc::new(Self {
+            path: path.into(),
+            options,
+            native: Default::default(),
+        }))
+    }
+
+    fn native(&self) -> Option<&Arc<Native>> {
+        self.native
+            .get_or_init(|| match Native::load(&self.path) {
+                Ok(native) => Some(Arc::new(native)),
+                Err(e) => {
+                    eprintln!("MemoryH using SQ8 for vector search: {e}");
+                    None
+                }
+            })
+            .as_ref()
+    }
+}
+
+impl Native {
+    fn load(path: &Path) -> Result<Self> {
         unsafe {
             let lib = Library::new(
                 path.canonicalize()
                     .map_err(|err| scann_error(format!("{}: {err}", path.display())))?,
             )
             .map_err(scann_error)?;
-            Ok(Arc::new(Self {
-                options,
+            Ok(Self {
+                save: lib.get(b"memoryh_scann_save_v1").ok().map(|s| *s),
+                load: lib.get(b"memoryh_scann_load_v1").ok().map(|s| *s),
                 build: *lib.get(b"memoryh_scann_build_v2").map_err(scann_error)?,
                 search: *lib.get(b"memoryh_scann_search_v2").map_err(|err| {
                     scann_error(format!(
@@ -87,7 +119,7 @@ impl ScannLibrary {
                 })?,
                 destroy: *lib.get(b"memoryh_scann_drop_v1").map_err(scann_error)?,
                 _library: lib,
-            }))
+            })
         }
     }
 }
@@ -98,6 +130,7 @@ fn scann_error(error: impl std::fmt::Display) -> Error {
 
 // Translate native row numbers through the pinned read snapshot. Even a retired
 // and reinserted logical key receives a new document number.
+#[derive(serde::Serialize, serde::Deserialize)]
 enum DocNumbers {
     Small(Vec<u32>),
     Wide(Vec<u64>),
@@ -118,7 +151,7 @@ impl DocNumbers {
 }
 
 pub(super) struct ScannVectors {
-    lib: Arc<ScannLibrary>,
+    lib: Arc<Native>,
     index: NonNull<c_void>,
     ids: DocNumbers,
     dim: u32,
@@ -145,18 +178,21 @@ impl ScannVectors {
             ids.push(id);
             rows.extend_from_slice(v);
         }
-        Self::build_packed(library, ids, rows, dim)
+        Self::build_packed(library, ids, &rows, dim)
     }
 
     pub(super) fn build_packed(
         library: &Arc<ScannLibrary>,
         ids: Vec<u64>,
-        rows: Vec<f32>,
+        rows: &[f32],
         dim: usize,
     ) -> Result<Option<Self>> {
         if ids.is_empty() {
             return Ok(None);
         }
+        let Some(native) = library.native() else {
+            return Ok(None);
+        };
         let ids = if ids.iter().all(|&n| n <= u64::from(u32::MAX)) {
             DocNumbers::Small(ids.into_iter().map(|n| n as u32).collect())
         } else {
@@ -167,7 +203,7 @@ impl ScannVectors {
         let mut error = [0; 512];
         // Initialize copies the dense rows into the owned native index.
         let raw = unsafe {
-            (library.build)(
+            (native.build)(
                 rows.as_ptr(),
                 count,
                 dim,
@@ -182,11 +218,51 @@ impl ScannVectors {
             scann_error(unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy())
         })?;
         Ok(Some(Self {
-            lib: library.clone(),
+            lib: native.clone(),
             index,
             ids,
             dim,
         }))
+    }
+
+    fn path_string(path: &Path) -> Result<std::ffi::CString> {
+        std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(scann_error)
+    }
+
+    fn save(&self, path: &Path) -> Result<bool> {
+        let Some(save) = self.lib.save else {
+            return Ok(false);
+        };
+        let dir = Self::path_string(path)?;
+        let mut error = [0; 512];
+        if unsafe {
+            save(
+                self.index.as_ptr(),
+                dir.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        } != 0
+        {
+            return Err(scann_error(
+                unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy(),
+            ));
+        }
+        Ok(true)
+    }
+
+    fn restore(lib: &ScannLibrary, path: &Path, ids: DocNumbers, dim: u32) -> Option<Self> {
+        let native = lib.native()?;
+        let dir = Self::path_string(path).ok()?;
+        let mut error = [0; 512];
+        let index =
+            NonNull::new(unsafe { (native.load?)(dir.as_ptr(), error.as_mut_ptr(), error.len()) })?;
+        Some(Self {
+            lib: native.clone(),
+            index,
+            ids,
+            dim,
+        })
     }
 
     pub(super) fn search(&self, vector: &[f32], limit: usize) -> Result<Vec<(u64, f64)>> {

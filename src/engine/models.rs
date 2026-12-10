@@ -9,7 +9,7 @@ use super::rerank::CrossEncoder;
 use super::scorer::{Rankers, Reranker, Scorer};
 use super::{
     DenseEncoder, EmbeddingAdapter, FP16_MARKER, MEMORY_INSTRUCTION, RecallOptions,
-    RecomputeOptions, RerankAdapter, adapters, distilled, encoder, llm, splitter, yuanbao,
+    RecomputeOptions, RerankAdapter, adapters, distilled, llm, splitter, yuanbao,
 };
 use crate::inference::inference_error;
 use crate::retrieval::scann::ScannLibrary;
@@ -41,14 +41,17 @@ pub struct EngineModels {
 }
 
 impl EngineModels {
-    pub(super) fn foreground(&self) -> Option<distilled::Foreground<'static>> {
-        use llm::{LlmRole, ResourceKind::LocalGpu};
-        let gpu_ranker = match self.reranker.as_ref() {
+    pub(super) fn gpu_ranker(&self) -> bool {
+        match self.reranker.as_ref() {
             Scorer::Local(rankers) => rankers.local_gpu,
-            Scorer::Adapter(adapter, _) => adapter.resource_kind() == LocalGpu,
-        };
+            Scorer::Adapter(adapter, _) => adapter.resource_kind() == llm::ResourceKind::LocalGpu,
+        }
+    }
+
+    pub(super) fn foreground(&self) -> Option<distilled::Foreground<'_>> {
+        use llm::{LlmRole, ResourceKind::LocalGpu};
         (self.encoder.local_gpu()
-            || gpu_ranker
+            || self.gpu_ranker()
             || [
                 LlmRole::Plan,
                 LlmRole::Inventory,
@@ -57,7 +60,7 @@ impl EngineModels {
             ]
             .iter()
             .any(|&role| self.splitter.router.adapter(role).resource_kind() == LocalGpu))
-        .then(|| distilled::ACTIVITY.enter())
+        .then(|| self.splitter.router.activity.enter())
     }
 
     pub fn with_recall_options(mut self, options: RecallOptions) -> Self {
@@ -71,8 +74,17 @@ impl EngineModels {
     }
 
     /// Override the local Qwen3.5-2B endpoint for this set of models.
-    pub fn with_splitter(mut self, address: std::net::SocketAddr) -> Result<Self> {
-        self.splitter = splitter::Splitter::new(address)?;
+    pub fn with_splitter(self, address: std::net::SocketAddr) -> Result<Self> {
+        Ok(self.with_llm_router(splitter::Splitter::new(address)?.router))
+    }
+
+    pub fn with_plan_timeout(mut self, timeout: Duration) -> Result<Self> {
+        if timeout.is_zero() || timeout > Duration::from_secs(3600) {
+            return Err(inference_error(
+                "planner timeout must be positive and at most one hour",
+            ));
+        }
+        self.splitter.plan_timeout = timeout;
         Ok(self)
     }
 
@@ -90,14 +102,15 @@ impl EngineModels {
     }
 
     /// Set the default generation backend and optional per-role overrides.
-    pub fn with_llm_router(mut self, router: llm::ModelRouter) -> Self {
-        self.splitter = splitter::Splitter::with_router(router);
+    pub fn with_llm_router(mut self, mut router: llm::ModelRouter) -> Self {
+        router.activity = self.splitter.router.activity.clone();
+        self.splitter.router = router;
         self
     }
 
     /// Override the native ScaNN library location before opening a store.
     pub fn with_scann(mut self, library: impl AsRef<Path>) -> Result<Self> {
-        self.scann_library = library.as_ref().canonicalize()?;
+        self.scann_library = std::path::absolute(library)?;
         Ok(self)
     }
 
@@ -135,13 +148,13 @@ impl EngineModels {
         self
     }
     pub fn with_rerank_adapter(mut self, adapter: impl RerankAdapter + 'static) -> Result<Self> {
-        self.yuanbao = adapter.is_yuanbao();
+        self.yuanbao = adapter.calibration().is_some();
         self.main_budget = MainBudget::load(adapter.resource_kind())?;
         self.aspect_limit = positive_setting(
             "MEMORYH_ASPECT_CANDIDATES",
             if self.yuanbao { 16 } else { 40 },
         )?;
-        self.card_tokenizer = if self.yuanbao {
+        self.card_tokenizer = if adapter.is_yuanbao() {
             let (p, pinned, _) = yuanbao::Preparer::load(&self.ranker_dir, &self.instruction)?;
             Some(p.card_tokenizer(pinned)?)
         } else {
@@ -204,8 +217,8 @@ impl EngineModels {
             .as_ref()
             .map_or(llm::ResourceKind::LocalGpu, |a| a.resource_kind());
         let (reranker, yuanbao, card_tokenizer) = if let Some(adapter) = ranking {
-            let yuanbao = adapter.is_yuanbao();
-            let card = if yuanbao {
+            let yuanbao = adapter.calibration().is_some();
+            let card = if adapter.is_yuanbao() {
                 let (p, pinned, _) = yuanbao::Preparer::load(reranker, &task_instruction)?;
                 Some(p.card_tokenizer(pinned)?)
             } else {
@@ -337,7 +350,15 @@ fn recompute_from_env() -> Result<RecomputeOptions> {
     Ok(opts)
 }
 
-pub(super) fn bind_model(path: &Path, store: &Store, selected: &str) -> Result<()> {
+pub(super) fn bind_model(
+    path: &Path,
+    store: &Store,
+    selected: &str,
+    dimension: usize,
+) -> Result<()> {
+    if dimension == 0 {
+        return Err(inference_error("embedding dimension must be positive"));
+    }
     const CUSTOM: &str = "MEMORYH_EMBED_SPACE_";
     let known = [MPS_MARKER, FP16_MARKER, Q8_MARKER, MODEL_MARKER];
     let custom;
@@ -388,13 +409,13 @@ pub(super) fn bind_model(path: &Path, store: &Store, selected: &str) -> Result<(
         .index
         .retrieval
         .dimension
-        .is_some_and(|d| d != encoder::DIMENSION)
+        .is_some_and(|d| d != dimension)
         || path.join("QWEN3_EMBEDDING_06B_INT8_V1").try_exists()?
         || path.join("QWEN3_EMBEDDING_06B_MPS_FP16_V1").try_exists()?
         || (store.revision() > 0 && !marker.is_file())
     {
         return Err(inference_error(
-            "existing store has a different or unknown embedding model; re-encode its originals in a new Qwen store",
+            "existing store has a different or unknown embedding model; re-encode its originals in a new store with the selected encoder",
         ));
     }
     match OpenOptions::new()

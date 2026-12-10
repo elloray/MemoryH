@@ -20,6 +20,7 @@ pub struct InputRecord {
 impl From<InputRecord> for Mutation {
     fn from(record: InputRecord) -> Self {
         let memory = Memory {
+            meta: None,
             id: record.id,
             key: record.key,
             source: record.source,

@@ -326,7 +326,14 @@ impl Atom {
         filters: &[Filter],
         support: TopicSupport,
     ) -> Option<InventoryFact> {
-        if !self.attributed(speaker(&record.memory.body)) {
+        if !self.attributed(
+            record
+                .memory
+                .meta
+                .as_ref()
+                .and_then(|m| m.role.as_deref())
+                .unwrap_or_else(|| speaker(&record.memory.body)),
+        ) {
             return None;
         }
         let day = occurrence_day(&self.day, &self.quote, context.date_of(record));
@@ -358,7 +365,7 @@ impl Atom {
         let mut fact = InventoryFact::new(
             &self.name,
             &self.quote,
-            session,
+            &session,
             if event { day } else { None },
         );
         if event && day.is_none() {
@@ -755,6 +762,7 @@ mod tests {
     fn strong_topic_support_preserves_subject_state_and_date_constraints() {
         let record = Record {
             memory: crate::Memory {
+                meta: None,
                 id: "r".into(),
                 key: "D1:2".into(),
                 source: "2025-03-10".into(),

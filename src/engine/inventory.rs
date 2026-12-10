@@ -43,14 +43,14 @@ impl InventoryOptions {
             .copied()
             .filter_map(|i| {
                 let r = &records[i];
-                if evidence::role_body(&r.memory.body).0 != Some("user") {
+                if evidence::record_role(r) != Some("user") {
                     return None;
                 }
                 let session = evidence::session_key(r);
-                let &rank = sessions.get(session)?;
+                let &rank = sessions.get(&session)?;
                 if represented.insert(session) {
                     Some((i, usize::from(rank >= evidence::INVENTORY_HEAD)))
-                } else if evidence::turn(&r.memory.key).is_some_and(|(_, n, _)| n == 0) {
+                } else if evidence::turn(&r.memory.index_key()).is_some_and(|(_, n, _)| n == 0) {
                     // Later advice may outrank the opening user turn containing the premise.
                     Some((i, 2))
                 } else {
@@ -68,10 +68,7 @@ impl InventoryOptions {
             .filter(|&i| exhaustive || representatives.contains_key(&i) || supports(i))
             .map(|i| {
                 let r = &records[i];
-                let assistant = matches!(
-                    evidence::role_body(&r.memory.body).0,
-                    Some("assistant" | "system")
-                );
+                let assistant = matches!(evidence::record_role(r), Some("assistant" | "system"));
                 let visit = visits
                     .entry((assistant, evidence::session_key(r)))
                     .or_default();
@@ -126,7 +123,7 @@ pub(super) fn select_inventory(
     };
     let mut pending = Vec::new();
     let mut extraction_error = None;
-    let (cached, tail): (Vec<_>, Vec<_>) = window.indices.iter().copied().partition(|&i| {
+    let (cached, mut tail): (Vec<_>, Vec<_>) = window.indices.iter().copied().partition(|&i| {
         cache.as_ref().is_some_and(|cache| {
             let side = cache.side;
             records[i].revision <= side.through_revision
@@ -146,7 +143,17 @@ pub(super) fn select_inventory(
                 Some("Planner supplied no inventory filters for indexed originals".into());
         }
         for i in cached {
-            if let Some(atoms) = side.atoms.get(&records[i].memory.id) {
+            let atoms = match side.atoms.get(&records[i].memory.id) {
+                Ok(atoms) => atoms,
+                Err(error) => {
+                    result.fallback = Some(error.to_string());
+                    result.cached_records -= 1;
+                    result.online_records += 1;
+                    tail.push(i);
+                    continue;
+                }
+            };
+            if let Some(atoms) = atoms {
                 use splitter::atoms::TopicSupport;
                 let support = if yuanbao_scores.is_some_and(|scores| scores[i] >= 2.) {
                     if atoms.len() == 1 && filters.len() == 1 {
@@ -167,10 +174,14 @@ pub(super) fn select_inventory(
         }
     }
     // Visit the first chunk of each original before revisiting a long record.
+    let bodies: Vec<_> = tail
+        .iter()
+        .map(|&i| records[i].memory.evidence_body())
+        .collect();
     let mut work: Vec<_> = tail
         .iter()
-        .map(|&i| {
-            let body = &records[i].memory.body;
+        .zip(&bodies)
+        .map(|(&i, body)| {
             let assistant = evidence::role_body(body).0 == Some("assistant");
             let long = body.len() > splitter::CHUNK_BYTES;
             let list = assistant
@@ -216,7 +227,7 @@ pub(super) fn select_inventory(
                 .iter()
                 .map(|&(i, text)| splitter::InventoryChunk {
                     text,
-                    session: evidence::session_key(&records[i]).to_owned(),
+                    session: evidence::session_key(&records[i]).into_owned(),
                     day: context.date_of(&records[i]),
                 })
                 .collect();
@@ -226,8 +237,9 @@ pub(super) fn select_inventory(
             let groups = splitter::InventoryChunk::batches(&sources, |pos| {
                 let record = &records[round[pos].0];
                 dated
-                    && evidence::role_body(&record.memory.body).0 == Some("user")
-                    && evidence::turn(&record.memory.key).is_some_and(|(_, turn, _)| turn == 0)
+                    && evidence::record_role(record) == Some("user")
+                    && evidence::turn(&record.memory.index_key())
+                        .is_some_and(|(_, turn, _)| turn == 0)
                     && !splitter::single_sentence(sources[pos].text)
             });
             let extract = |range: std::ops::Range<usize>| {

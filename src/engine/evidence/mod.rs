@@ -14,12 +14,15 @@ pub(in crate::engine) use rollup::{
 };
 
 use crate::Record;
+use std::borrow::Cow;
 use std::collections::HashMap;
 pub use time::Date;
 
 /// Dates belong to the question and the original session, independently of storage revisions.
 #[derive(Default)]
 pub struct QueryContext {
+    pub filter: crate::MemoryFilter,
+    pub as_of_ms: Option<i64>,
     pub question_date: Option<Date>,
     /// Explicit session dates keyed by immutable record ID take precedence over a dated source.
     pub session_dates: HashMap<String, Date>,
@@ -65,12 +68,34 @@ impl QueryContext {
         self.session_dates
             .get(&record.memory.id)
             .copied()
-            .or_else(|| session_date(&record.memory.source))
+            .or_else(|| record.memory.session_day())
     }
 
     pub(super) fn visible(&self, record: &Record) -> bool {
-        self.question_date
-            .is_none_or(|q| self.date_of(record).is_none_or(|d| d <= q))
+        self.filter.matches(record.memory.meta.as_deref())
+            && self.as_of_ms.is_none_or(|cutoff| {
+                record
+                    .memory
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.timestamp_ms)
+                    .map_or_else(
+                        || {
+                            self.date_of(record)
+                                .zip(
+                                    time::OffsetDateTime::from_unix_timestamp_nanos(
+                                        i128::from(cutoff) * 1_000_000,
+                                    )
+                                    .ok(),
+                                )
+                                .is_none_or(|(date, time)| date <= time.date())
+                        },
+                        |ms| ms <= cutoff,
+                    )
+            })
+            && self
+                .question_date
+                .is_none_or(|q| self.date_of(record).is_none_or(|d| d <= q))
     }
 
     pub(super) fn header(&self, record: &Record) -> String {
@@ -78,6 +103,18 @@ impl QueryContext {
             return String::new();
         };
         let mut hints = vec![weekday(date).to_owned()];
+        if let Some(ms) = record.memory.meta.as_ref().and_then(|m| m.timestamp_ms)
+            && let Ok(t) =
+                time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        {
+            hints.push(format!(
+                "{:02}:{:02}:{:02}.{:03} UTC",
+                t.hour(),
+                t.minute(),
+                t.second(),
+                t.millisecond()
+            ));
+        }
         if let Some(asked) = self.question_date {
             let days = (asked - date).whole_days();
             if days == 0 {
@@ -119,16 +156,35 @@ impl QueryContext {
 
     pub(super) fn document(&self, record: &Record) -> String {
         let mut text = self.header(record);
-        text.push_str(&record.memory.body);
+        text.push_str(&record.memory.evidence_body());
         text
     }
 }
 
 pub(super) use crate::retrieval::context::turn;
 
-pub(super) fn session_key(record: &Record) -> &str {
-    let key = record.memory.key.as_str();
-    turn(key).map_or(key, |(s, _, _)| s)
+pub(super) fn session_key(record: &Record) -> Cow<'_, str> {
+    let key = record.memory.index_key();
+    match key {
+        Cow::Borrowed(key) => turn(key).map_or(key, |(s, _, _)| s).into(),
+        Cow::Owned(mut key) => {
+            if let Some((s, _, _)) = turn(&key) {
+                key.truncate(s.len());
+            }
+            key.into()
+        }
+    }
+}
+
+pub(super) fn record_role(r: &Record) -> Option<&'static str> {
+    match r.memory.meta.as_ref().and_then(|m| m.role.as_deref()) {
+        Some(role) => role_label(role),
+        None => role_body(&r.memory.body).0,
+    }
+}
+
+pub(super) fn turn_map(records: &[Record]) -> HashMap<Cow<'_, str>, &Record> {
+    records.iter().map(|r| (r.memory.index_key(), r)).collect()
 }
 
 pub(super) const DELIVERY_OFFSETS: &[i64] = &[-1, 1, -2, 2];
@@ -173,7 +229,7 @@ pub(super) fn role_label(label: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn role_body(text: &str) -> (Option<&'static str>, &str) {
+pub(crate) fn role_body(text: &str) -> (Option<&'static str>, &str) {
     if let Some((label, body)) = text.trim_start().split_once([':', '：'])
         && let Some(role) = role_label(label)
     {
@@ -217,12 +273,12 @@ pub(super) fn uses_neighbors(record: &Record, bridge: bool) -> bool {
 pub(super) fn neighbors<'a>(
     record: &Record,
     bridge: bool,
-    turns: &HashMap<&str, &'a Record>,
+    turns: &HashMap<Cow<'_, str>, &'a Record>,
 ) -> Vec<&'a Record> {
     if !uses_neighbors(record, bridge) {
         return Vec::new();
     }
-    neighbor_keys(&record.memory.key)
+    neighbor_keys(&record.memory.index_key())
         .filter_map(|key| turns.get(key.as_str()).copied())
         .collect()
 }
@@ -230,14 +286,14 @@ pub(super) fn neighbors<'a>(
 pub(super) fn passage(context: &QueryContext, record: &Record, adjacent: &[&Record]) -> String {
     let mut text = context.document(record);
     for neighbor in adjacent {
-        append_adjacent(&mut text, &neighbor.memory.body);
+        append_adjacent(&mut text, &neighbor.memory.evidence_body());
     }
     text
 }
 
 #[cfg(test)]
 pub(super) fn documents(context: &QueryContext, records: &[Record], bridge: bool) -> Vec<String> {
-    let turns = records.iter().map(|r| (r.memory.key.as_str(), r)).collect();
+    let turns = turn_map(records);
     records
         .iter()
         .map(|r| passage(context, r, &neighbors(r, bridge, &turns)))

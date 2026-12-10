@@ -25,7 +25,7 @@
 ### 路线 A：进程内 `ggml-metal`（macOS Apple Silicon）或 `ggml-cuda`（Linux）原生加速（推荐）
 
 ```sh
-# 1. 编译 Google ScaNN 原生动态库（默认输出至 target/scann-eval/deps/build/）
+# 1. 如需大库分区检索，编译可选的 Google ScaNN 原生动态库（默认输出至 target/scann-eval/deps/build/）
 bash scripts/build-scann.sh
 
 # 2. 转换并构建 GGML Q8_0 编码器、Yuanbao 重排器与进程内动态库 libmemoryh-ggml-ffi
@@ -163,12 +163,31 @@ engine = MemoryEngine(
 
 ---
 
+### 4.3 结构化导入与范围检索
+
+已打开的 Python `MemoryEngine` 支持批量导入、历史读取和范围查询。每条五元组依次为版本 ID、逻辑 key、来源、正文和被替换的版本 ID。
+
+```python
+revision = engine.ingest(
+    [("team-a:r1", "team-a:release", "", "切换窗口是周五晚上。", None)],
+    metadata=[{"namespace": "team-a", "tags": ["release"],
+               "session_id": "handover", "turn_index": 1,
+               "timestamp_ms": 1796032800000, "role": "user"}],
+)
+hits = engine.search("切换窗口是什么时候？", 3, namespace="team-a", tags=["release"])
+record = engine.get_at("team-a:release", revision)
+history = engine.history("team-a:release")
+```
+
+构造函数接受 `cache_bytes` 与 `segment_bytes`。自定义 embedding 回调用 `embedding_space` 和 `embedding_dimension` 声明空间及维度。重排回调可指定 `rerank_family="probability"` 或 `"log_odds"`，通过 `rerank_concurrency` 声明可同时处理的请求数。Rust 适配器可用 `ScoreCalibration::Linear` 配置原始分数的中心与尺度。查询参数 `as_of_ms` 可以区分同一天的不同时刻。
+
 ## 5. 检索预算调优与跨精度迁移
 
 ### 检索与并发调优环境变量
 
 | 环境变量 | 默认值 | 作用说明 |
 | --- | --- | --- |
+| `MEMORYH_EMBED_DIMENSION` / `MEMORYH_EMBED_SPACE` | Qwen 的默认空间 | 自定义 HTTP 编码器的输出维度与持久化空间标识 |
 | `MEMORYH_SCANN_LIB` | `target/scann-eval/deps/build/libscann_core.*` | 显式指定原生 ScaNN 桥接动态库路径 |
 | `MEMORYH_MAIN_CANDIDATES` | 本地 `24→64` / 远程 `64` | 整题送入 Yuanbao 重排的候选上限（显式设置时采用固定预算） |
 | `MEMORYH_ASPECT_CANDIDATES` | `16`（MiniLM 为 `40`） | 每个子问从向量与关键词榜交替保留的最大重排候选数 |

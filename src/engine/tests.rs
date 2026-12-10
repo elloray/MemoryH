@@ -4,6 +4,7 @@ mod hop_tests {
     fn r(n: usize) -> Record {
         Record {
             memory: Memory {
+                meta: None,
                 id: n.to_string(),
                 key: format!("D{n}:1"),
                 body: n.to_string(),
@@ -161,19 +162,19 @@ mod hop_tests {
             expected_id: key.into(),
         };
         let first = [writes("D2:1"), writes("D1:1")];
-        let held = writers.acquire(&first);
+        let held = writers.acquire(&first, &Default::default());
         std::thread::scope(|scope| {
             let (done, rx) = mpsc::channel();
             let done2 = done.clone();
             let writers = &writers;
             scope.spawn(move || {
                 let overlapping = [writes("D1:7"), writes("D3:2")];
-                let _guard = writers.acquire(&overlapping);
+                let _guard = writers.acquire(&overlapping, &Default::default());
                 done.send("overlap").unwrap();
             });
             scope.spawn(move || {
                 let independent = [writes("D4:8")];
-                let _guard = writers.acquire(&independent);
+                let _guard = writers.acquire(&independent, &Default::default());
                 done2.send("independent").unwrap();
             });
             assert_eq!(
@@ -203,6 +204,7 @@ mod hop_tests {
         let branches = [("D2", "Bob"), ("D8", "Alice")];
         let mutation = |key: String, body: String| {
             Mutation::Put(Memory {
+                meta: None,
                 id: key.clone(),
                 key,
                 body,
@@ -387,6 +389,7 @@ fn saturation_counts_distinct_originals_and_requires_each_aspect() {
         revision: 1,
         supersedes: None,
         memory: Memory {
+            meta: None,
             id: ids[4].clone(),
             key: "__derived__/summary/1".into(),
             source: String::new(),
@@ -416,6 +419,7 @@ fn inventory_extracts_supported_candidates_without_losing_slots_or_emptying_weak
     let order = [4, 1, 3, 2, 0];
     let records = order.map(|i| Record {
         memory: crate::Memory {
+            meta: None,
             key: i.to_string(),
             id: i.to_string(),
             source: String::new(),
@@ -479,9 +483,9 @@ fn fusion_keeps_cross_channel_winners() {
 fn different_encoder_cannot_claim_even_an_empty_marked_store() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), Options::default()).unwrap();
-    bind_model(dir.path(), &store, MPS_MARKER).unwrap();
-    assert!(bind_model(dir.path(), &store, MODEL_MARKER).is_err());
-    assert!(bind_model(dir.path(), &store, Q8_MARKER).is_err());
+    bind_model(dir.path(), &store, MPS_MARKER, 1024).unwrap();
+    assert!(bind_model(dir.path(), &store, MODEL_MARKER, 1024).is_err());
+    assert!(bind_model(dir.path(), &store, Q8_MARKER, 1024).is_err());
     assert!(!dir.path().join(MODEL_MARKER).exists());
 }
 
@@ -490,10 +494,11 @@ fn portable_fp16_reopens_mac_stores_and_sidecars_in_both_directions() {
     for (a, b) in [(FP16_MARKER, MPS_MARKER), (MPS_MARKER, FP16_MARKER)] {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path(), Options::default()).unwrap();
-        bind_model(dir.path(), &store, a).unwrap();
+        bind_model(dir.path(), &store, a, 1024).unwrap();
         store
             .apply_with_embeddings(
                 &[Mutation::Put(Memory {
+                    meta: None,
                     id: "a".into(),
                     key: "k".into(),
                     source: String::new(),
@@ -502,9 +507,9 @@ fn portable_fp16_reopens_mac_stores_and_sidecars_in_both_directions() {
                 &[Some(&[1.; encoder::DIMENSION])],
             )
             .unwrap();
-        bind_model(dir.path(), &store, b).unwrap();
-        assert!(bind_model(dir.path(), &store, Q8_MARKER).is_err());
-        assert!(bind_model(dir.path(), &store, MODEL_MARKER).is_err());
+        bind_model(dir.path(), &store, b, 1024).unwrap();
+        assert!(bind_model(dir.path(), &store, Q8_MARKER, 1024).is_err());
+        assert!(bind_model(dir.path(), &store, MODEL_MARKER, 1024).is_err());
     }
 }
 #[test]
@@ -512,6 +517,7 @@ fn rejects_unmarked_vectors_even_with_a_matching_dimension() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path(), Options::default()).unwrap();
     let memory = Memory {
+        meta: None,
         id: "1".into(),
         key: "k".into(),
         source: "s".into(),
@@ -523,6 +529,6 @@ fn rejects_unmarked_vectors_even_with_a_matching_dimension() {
             &[Some(&[1.0; encoder::DIMENSION])],
         )
         .unwrap();
-    assert!(bind_model(dir.path(), &store, MODEL_MARKER).is_err());
+    assert!(bind_model(dir.path(), &store, MODEL_MARKER, 1024).is_err());
     assert!(!dir.path().join(MODEL_MARKER).exists());
 }

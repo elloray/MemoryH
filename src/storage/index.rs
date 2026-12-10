@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::checkpoint;
-use super::format::{Entry, Operation, StoredEmbedding, decode_batch, decode_sq8, dequantize_sq8};
+use super::format::{Entry, Operation, StoredEmbedding, decode_batch, decode_sq8};
 use super::log::Location;
 use crate::retrieval::{self, RetrievalIndex, WalVectorSource, normalize};
 use crate::{Error, Memory, Mutation, Result, Version};
@@ -21,8 +21,10 @@ pub(crate) struct Index {
     pub(super) history_hash: u32,
     pub(super) revision: u64,
     pub(super) versions: BTreeMap<String, Vec<Version>>,
-    pub(super) heads: im::HashMap<String, String>,
-    pub(super) by_id: im::HashMap<String, RecordLocation>,
+    pub(super) heads: super::Heads,
+    pub(super) query_heads: Option<super::Heads>,
+    pub(super) by_id: super::history::Locations,
+    pub(super) audits: elsa::sync::FrozenMap<String, Box<Vec<Version>>>,
     pub(crate) retrieval: Arc<RetrievalIndex>,
 }
 
@@ -37,7 +39,7 @@ impl Index {
         if revision != self.next_revision()? {
             return Err(Error::Corrupt("nonconsecutive revision".into()));
         }
-        self.validate(&entries)?;
+        self.validate(&entries, false)?;
         self.install(
             revision,
             location,
@@ -55,14 +57,28 @@ impl Index {
 
     pub(super) fn head_at(&self, key: &str, revision: u64) -> Option<&str> {
         if revision == self.revision {
-            return self.heads.get(key).map(String::as_str);
+            return self.heads.get(key);
         }
-        visible_version(self.versions.get(key)?, revision)
+        if let Some(versions) = self.versions.get(key)
+            && versions.first().is_some_and(|v| v.revision <= revision)
+        {
+            return visible_version(versions, revision);
+        }
+        self.by_id.head_at(key, revision)
     }
 
-    pub(super) fn validate(&self, entries: &[Entry<'_>]) -> Result<()> {
+    pub(super) fn validate(&self, entries: &[Entry<'_>], new_write: bool) -> Result<()> {
         let mut heads = HashMap::new();
         let mut new_ids = HashSet::new();
+        let mut coordinate_counts = HashMap::new();
+        let count = |session: &str, n: u64| {
+            self.retrieval
+                .context
+                .sessions
+                .docs_in_window(session, n, n)
+                .count()
+        };
+        let mut written_coordinates = HashMap::<&str, String>::new();
         let mut dimension = self.retrieval.dimension;
         if entries.iter().any(|e| !e.embedding.is_empty()) {
             self.retrieval.verify_vector_tail()?;
@@ -77,7 +93,7 @@ impl Index {
                 .or_insert_with(|| self.head_at(key, self.revision));
             let (expected, next) = match entry.operation {
                 Operation::Write { id, supersedes, .. } => {
-                    if id.is_empty() || self.by_id.contains_key(id) || !new_ids.insert(id) {
+                    if id.is_empty() || self.by_id.get(id).is_some() || !new_ids.insert(id) {
                         return Err(Error::Conflict(format!(
                             "empty or duplicate record ID {id:?}"
                         )));
@@ -90,6 +106,39 @@ impl Index {
                 return Err(Error::Conflict(format!(
                     "key {key:?} expected {expected:?}, current version {head:?}"
                 )));
+            }
+            // Older WALs could commit distinct host keys at the same coordinate.
+            // Retain every committed document, and enforce uniqueness on new writes.
+            if new_write {
+                if let Some(old) = expected {
+                    let before = written_coordinates.remove(old);
+                    if let Some(key) = before
+                        .as_deref()
+                        .or_else(|| self.retrieval.document_key(old))
+                        && let Some((session, n, _)) = retrieval::context::turn(key)
+                    {
+                        *coordinate_counts
+                            .entry(key.to_owned())
+                            .or_insert_with(|| count(session, n)) -= 1;
+                    }
+                }
+                if entry.indexed
+                    && let Operation::Write { id, ref meta, .. } = entry.operation
+                {
+                    let view = crate::metadata::index_key(key, meta.as_deref());
+                    if let Some((session, n, _)) = retrieval::context::turn(&view) {
+                        let live = coordinate_counts
+                            .entry(view.to_string())
+                            .or_insert_with(|| count(session, n));
+                        if *live != 0 {
+                            return Err(Error::Conflict(format!(
+                                "duplicate session/turn coordinate for key {key:?}"
+                            )));
+                        }
+                        *live += 1;
+                        written_coordinates.insert(id, view.into_owned());
+                    }
+                }
             }
             match entry.embedding {
                 StoredEmbedding::None => {}
@@ -144,13 +193,32 @@ impl Index {
         prepared: &mut std::slice::IterMut<'_, Option<retrieval::PreparedText>>,
         map: Option<(&Arc<memmap2::Mmap>, usize)>,
     ) {
+        self.audits = Default::default();
         for entry in entries {
             let text = prepared.next().and_then(Option::take);
             let key = entry.operation.key();
+            let previous = self
+                .heads
+                .get(key)
+                .and_then(|id| self.retrieval.document_key(id))
+                .map(str::to_owned);
+            if let Some(delta) = &mut self.delta {
+                match &entry.operation {
+                    Operation::Write {
+                        supersedes: Some(old),
+                        ..
+                    }
+                    | Operation::Retract {
+                        expected_id: old, ..
+                    } => delta.retired.push((*old).into()),
+                    _ => {}
+                }
+            }
             let id = match entry.operation {
                 Operation::Write {
                     id,
                     body,
+                    ref meta,
                     supersedes,
                     ..
                 } => {
@@ -158,40 +226,49 @@ impl Index {
                         Arc::make_mut(&mut self.retrieval).remove(old);
                     }
                     if entry.indexed {
-                        let (embedding, original) = match entry.embedding {
-                            StoredEmbedding::None => (None, None),
-                            StoredEmbedding::Fp32(raw) => (
-                                normalize(embedding_values(raw)),
-                                map.filter(|_| raw.len() >= 128).map(|(m, base)| {
+                        let index_key = crate::metadata::index_key(key, meta.as_deref());
+                        if index_key != key && self.query_heads.is_none() {
+                            self.query_heads = Some(self.heads.clone());
+                        }
+                        let mut prepared =
+                            text.unwrap_or_else(|| retrieval::PreparedText::new(&index_key, body));
+                        if let Some(meta) = meta {
+                            prepared.add_entities(&meta.entities);
+                        }
+                        let (embedding, compact_dim, original) = match entry.embedding {
+                            StoredEmbedding::None => (None, None, None),
+                            StoredEmbedding::Fp32(raw) => {
+                                let original = map.filter(|_| raw.len() >= 128).map(|(m, base)| {
                                     WalVectorSource::Fp32(m.clone(), base + entry.span.end + 4)
-                                }),
-                            ),
-                            StoredEmbedding::Sq8 { bytes, .. } => {
-                                let original = map.map(|(m, base)| {
-                                    WalVectorSource::Sq8(m.clone(), base + entry.span.end + 4)
                                 });
                                 let values = if original.is_some() {
-                                    // Placeholder length-only slice is avoided; pass dim via Sq8 source.
                                     None
                                 } else {
-                                    Some(dequantize_sq8(bytes))
+                                    normalize(embedding_values(raw))
                                 };
-                                (values, original)
+                                (values, Some(raw.len() / 4), original)
+                            }
+                            StoredEmbedding::Sq8 { dim, bytes } => {
+                                let original = match map {
+                                    Some((m, base)) => {
+                                        WalVectorSource::Sq8(m.clone(), base + entry.span.end + 4)
+                                    }
+                                    None => WalVectorSource::InlineSq8(Arc::from(bytes)),
+                                };
+                                (None, Some(dim), Some(original))
                             }
                         };
-                        let compact_dim = match entry.embedding {
-                            StoredEmbedding::Sq8 { dim, .. } => Some(dim),
-                            _ => None,
-                        };
-                        Arc::make_mut(&mut self.retrieval).insert_prepared_compact(
+                        let index = Arc::make_mut(&mut self.retrieval);
+                        index.insert_prepared_compact(
                             id,
-                            key,
+                            &index_key,
                             body,
                             embedding,
                             compact_dim,
                             original,
-                            text.unwrap_or_else(|| retrieval::PreparedText::new(key, body)),
+                            prepared,
                         );
+                        index.set_facets(id, key, meta.as_deref());
                     }
                     let span = entry.span;
                     let record = RecordLocation {
@@ -211,6 +288,20 @@ impl Index {
                     None
                 }
             };
+            if let Some(query_heads) = &mut self.query_heads {
+                if let Some(old) = previous {
+                    if let Some(remaining) = self.retrieval.coordinate_head(&old) {
+                        query_heads.insert(old, remaining.into());
+                    } else {
+                        query_heads.remove(&old);
+                    }
+                }
+                if let Some(id) = &id
+                    && let Some(view) = self.retrieval.document_key(id)
+                {
+                    query_heads.insert(view.to_owned(), id.clone());
+                }
+            }
             match &id {
                 Some(id) => {
                     self.heads.insert(key.to_owned(), id.clone());
@@ -222,7 +313,7 @@ impl Index {
             if let Some(delta) = &mut self.delta {
                 delta.edits.push(checkpoint::Edit {
                     key: key.into(),
-                    record: id.as_ref().map(|id| self.by_id[id]),
+                    record: id.as_ref().and_then(|id| self.by_id.get(id)),
                     id: id.clone(),
                     revision,
                 });
@@ -250,8 +341,10 @@ pub(crate) fn owned_mutations(payload: &[u8]) -> Result<(u64, Vec<Mutation>)> {
                 body,
                 source,
                 supersedes,
+                meta,
             } => {
                 let memory = Memory {
+                    meta,
                     id: id.into(),
                     key: key.into(),
                     source: source.into(),
