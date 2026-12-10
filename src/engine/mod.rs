@@ -301,6 +301,22 @@ impl MemoryEngine {
         )
     }
 
+    pub fn revision(&self) -> Result<u64> {
+        self.store.revision()
+    }
+
+    pub fn get(&self, key: &str) -> Result<Option<Record>> {
+        self.store.get(key)
+    }
+
+    pub fn get_by_id(&self, id: &str) -> Result<Option<Record>> {
+        self.store.get_by_id(id)
+    }
+
+    pub fn archive_retired_segments(&self, keep_recent: u64) -> Result<u64> {
+        self.store.archive_retired_segments(keep_recent)
+    }
+
     pub fn get_at(&self, key: &str, revision: u64) -> Result<Option<Record>> {
         self.store.get_at(key, revision)
     }

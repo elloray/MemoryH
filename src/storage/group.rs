@@ -397,6 +397,16 @@ impl SharedStore {
         self.read(|store| Ok(store.log.directory().to_owned()))
     }
 
+    pub fn revision(&self) -> Result<u64> {
+        self.read(|store| Ok(store.revision()))
+    }
+
+    pub fn archive_retired_segments(&self, keep_recent: u64) -> Result<u64> {
+        let mut store = self.inner.store.lock().unwrap();
+        self.publish_pending(&mut store)?;
+        store.archive_retired_segments(keep_recent)
+    }
+
     pub fn get_at(&self, key: &str, revision: u64) -> Result<Option<Record>> {
         self.read(|store| store.get_at(key, revision))
     }
