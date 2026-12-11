@@ -1,6 +1,6 @@
 # 基准评测详情与完整复现指南
 
-本文档汇总 MemoryH 在权威长记忆评测（LongMemEval-S / V2、LoCoMo）与底层存储/向量内核上的完整实测数据、软硬件配置及一键复现命令。返回主页请参阅 [README.md](../README.md)。
+本文档汇总 MemoryH 在权威长记忆评测（LongMemEval-S / V2、LoCoMo）与底层存储/向量内核上的完整实测数据、软硬件配置及一键复现命令。返回[中文主页](../README.zh-CN.md)。
 
 ---
 

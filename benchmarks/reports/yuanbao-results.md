@@ -65,7 +65,7 @@ Yuanbao 的官方 BF16 快照为 `0101299a7937a016848d8d55b092f6e31cfa312d`。�
 
 ## 复现
 
-按 [本地运行说明](../../README.md#快速上手) 准备模型与运行库。从仓库根目录运行。基准 JSON 的 `ranked_pool` 含按重排分数排序的所有候选 ID，`evidence_ranks` 为标注证据的名次。
+按 [本地运行说明](../../README.zh-CN.md#快速开始) 准备模型与运行库。从仓库根目录运行。基准 JSON 的 `ranked_pool` 含按重排分数排序的所有候选 ID，`evidence_ranks` 为标注证据的名次。
 
 ```sh
 scripts/fetch-qwen-models.sh target/memoryh-models minilm
