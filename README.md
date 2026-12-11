@@ -12,7 +12,7 @@ Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-ea580c.svg)](Cargo.toml)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776ab.svg)](pyproject.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio-7c3aed.svg)](#mcp-接入)
-[![LongMemEval-S](https://img.shields.io/badge/LongMemEval--S-94.2%25-16a34a.svg)](docs/benchmarks.md)
+[![LongMemEval-S](https://img.shields.io/badge/LongMemEval--S-94.6%25-16a34a.svg)](docs/benchmarks.md)
 
 [为什么选它](#为什么选-memoryh) · [核心指标](#核心指标) · [快速开始](#快速开始) · [架构与文档](#架构与文档)
 
@@ -26,7 +26,7 @@ Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (
 
 - **零外部服务，单目录即数据库**：像 SQLite 一样内嵌进进程（`.mhl` WAL + `MHIDX006` mmap），无需部署任何数据库或向量服务。
 - **真·MVCC 版本更正，旧事实零泄露**：用 `Put / Replace / Retract` 原子演进记忆，旧版本立刻从活跃检索隐藏，同时随时可按修订号或版本 ID 追溯审计；原生支持 `namespace / tags` 多租户位图隔离。
-- **94.2% LongMemEval-S，仅 4.9K Tokens**：16 GB Apple M4 本机跑 2.42 GiB 小模型即达 **94.2%（471/500）**，用 4K 预算逐字证据块（`DeliveryBlock`）替代动辄 14K–50K 的整段聊天上下文。
+- **LongMemEval-S 答对 473/500 题（94.6%）**。本地检索交付带出处的原文证据块，GPT-5.6 Terra 每题平均读入 4,908 tokens。
 - **省磁盘、省内存、微秒级响应**：`CompactSq8` 省 **74.6%** 纯向量体积且 Recall@20 零掉点；热读 **0.33 µs**（快于 SQLite **9.5×**）；百万行冷启动 **0.28 s / 135 MiB**，百万向量 SQ8 精确扫描 **28.6 ms**。
 - **按需渐进接入**：可零模型秒启（纯存储 + BM25 + MCP），也可开启完整语义召回、证据窗重排、时间线与多跳追索，支持 Metal / CUDA / ONNX 及任意 OpenAI 兼容 API。
 
@@ -41,17 +41,17 @@ Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (
 
 ## 核心指标
 
-以下数据在单台 **16 GB Apple M4** 实测，对齐 [EverOS `d2b74780`](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/configs/longmemeval.toml) 500 题评测协议：
+本轮在 **Apple M5 Max（128 GiB 统一内存）** 上运行 MemoryH 检索，作答与判分通过 OpenAI API 完成。500 题沿用 [EverOS 评测协议](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/configs/longmemeval.toml)。
 
 | 方案 | 检索与交付单元 | 作答模型 | 平均输入 Tokens | Overall | Task-Avg |
 | --- | --- | --- | ---: | ---: | ---: |
-| **MemoryH（`44fa3eb`）** | 双路召回 + 证据窗重排 + 逐字证据块 | GPT-5.6 Terra (`xhigh`) | **4,912** | **471/500 (94.2%)** | **96.0%** |
+| **MemoryH（`42b0723`）** | 双路召回 + 证据窗重排 + 逐字证据块 | GPT-5.6 Terra (`xhigh`) | **4,908** | **473/500 (94.6%)** | **96.0%** |
 | [EverOS 基线](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/README.md) | 多轮检索，最多 20 个归纳 episode | Gemini 3.6 Flash | — | 94.0% | — |
 | [官方 BM25](benchmarks/reports/longmemeval-results.md) | 会话级 BM25，Top 5 完整会话 | `gpt-4o-2024-08-06` | 14,312 | 366/500 (73.2%) | 75.1% |
 
-- **分题型**：单会话用户 **100%** · 偏好 **100%** · 助手 **98.2%** · 知识更新 **97.4%** · 时间推理 **93.2%** · 多会话综合 **87.2%**。
-- **紧凑向量（`CompactSq8`）**：LongMemEval-S 500 库总磁盘 **-59.4%**（1,213 → 493 MiB）、纯向量 **-74.6%**，All-Gold Recall@20 与 FP32 **完全持平（451/470 = 95.96%）**，阅读 Prompt 逐字节一致 **93.8%**。
-- **内核速度**：热读 P50 **0.33 µs** · 8 写者组提交 **1,410 req/s**（`SIGKILL` 零丢写）· 百万行冷启动 **0.28–0.75 s / 135 MiB** · 百万行 SQ8 精确扫描 **28.61 ms**（ARM NEON / x86 AVX2 & VNNI）· 并行单事实探针 **105 ms**。
+- **分题型准确率**为单会话用户 69/70（98.6%）、偏好 30/30（100%）、助手 54/56（96.4%）、知识更新 76/78（97.4%）、时间推理 125/133（94.0%）、多会话综合 119/133（89.5%）。
+- **M4 紧凑向量对照（`CompactSq8`）**：LongMemEval-S 500 库总磁盘 **-59.4%**（1,213 → 493 MiB）、纯向量 **-74.6%**，All-Gold Recall@20 与 FP32 **完全持平（451/470 = 95.96%）**，阅读 Prompt 逐字节一致 **93.8%**。
+- **M4 内核速度**：热读 P50 **0.33 µs** · 8 写者组提交 **1,410 req/s**（`SIGKILL` 零丢写）· 百万行冷启动 **0.28–0.75 s / 135 MiB** · 百万行 SQ8 精确扫描 **28.61 ms**（ARM NEON / x86 AVX2 & VNNI）· 并行单事实探针 **105 ms**。
 
 完整评测与复现脚本见 [docs/benchmarks.md](docs/benchmarks.md)。
 

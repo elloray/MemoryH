@@ -12,7 +12,7 @@ Rust Crate (`memoryh`) · Python Bindings (`memoryh_store`) · Built-in MCP Serv
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-ea580c.svg)](Cargo.toml)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776ab.svg)](pyproject.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio-7c3aed.svg)](#mcp-server)
-[![LongMemEval-S](https://img.shields.io/badge/LongMemEval--S-94.2%25-16a34a.svg)](docs/benchmarks.md)
+[![LongMemEval-S](https://img.shields.io/badge/LongMemEval--S-94.6%25-16a34a.svg)](docs/benchmarks.md)
 
 [Why MemoryH](#why-memoryh) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Architecture & Docs](#architecture--docs)
 
@@ -26,7 +26,7 @@ Giving AI agents reliable long-term memory usually means operating **Postgres + 
 
 - **Zero external services, SQLite-style**: Embeds directly in your process (`.mhl` WAL + `MHIDX006` mmap). No database cluster, no sidecar daemon.
 - **True MVCC corrections, zero stale-fact leakage**: Mutate memories atomically with `Put / Replace / Retract`. Superseded facts disappear from active search immediately while staying auditable by revision or immutable ID, with native `namespace / tags` multi-tenant bitmap filtering.
-- **94.2% on LongMemEval-S in 4.9K tokens**: Runs a 2.42 GiB local model stack on a single 16 GB Apple M4 and delivers verbatim 4K-budget evidence blocks (`DeliveryBlock`) instead of 14K–50K raw transcripts.
+- **473/500 correct on LongMemEval-S (94.6%).** MemoryH retrieves verbatim evidence locally. The GPT-5.6 Terra reader received 4,908 input tokens per question on average.
 - **Small footprint, fast kernels**: `CompactSq8` cuts pure vector disk usage by **74.6%** with zero Recall@20 loss; **0.33 µs** hot reads (**9.5×** faster than SQLite); **0.28 s / 135 MiB** cold open on 1M rows; **28.6 ms** exact SQ8 scan across 1M × 1024-dim vectors.
 - **Adopt incrementally**: Start zero-model in milliseconds (storage + entity-inherited BM25 + MCP), or enable the full semantic, reranking, temporal, and multi-hop engine on local Metal / CUDA / ONNX or any OpenAI-compatible API.
 
@@ -41,17 +41,17 @@ Giving AI agents reliable long-term memory usually means operating **Postgres + 
 
 ## Benchmarks
 
-Measured on a single **16 GB Apple M4**, aligned with the [EverOS `d2b74780`](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/configs/longmemeval.toml) 500-question protocol:
+This run used an **Apple M5 Max with 128 GiB of unified memory** for local retrieval and the OpenAI API for answering and grading. All 500 questions followed the [EverOS evaluation protocol](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/configs/longmemeval.toml).
 
 | System | Retrieval & Delivery Unit | Reader Model | Avg Input Tokens | Overall | Task-Avg |
 | --- | --- | --- | ---: | ---: | ---: |
-| **MemoryH (`44fa3eb`)** | Hybrid recall + rerank + verbatim `DeliveryBlock` | GPT-5.6 Terra (`xhigh`) | **4,912** | **471/500 (94.2%)** | **96.0%** |
+| **MemoryH (`42b0723`)** | Hybrid recall + rerank + verbatim `DeliveryBlock` | GPT-5.6 Terra (`xhigh`) | **4,908** | **473/500 (94.6%)** | **96.0%** |
 | [EverOS Baseline](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/README.md) | Multi-round recall, up to 20 episodes | Gemini 3.6 Flash | — | 94.0% | — |
 | [Official BM25](benchmarks/reports/longmemeval-results.md) | Session BM25, top 5 full sessions | `gpt-4o-2024-08-06` | 14,312 | 366/500 (73.2%) | 75.1% |
 
-- **By category**: Single-session user **100%** · Preference **100%** · Assistant **98.2%** · Knowledge update **97.4%** · Temporal reasoning **93.2%** · Multi-session **87.2%**.
-- **Compact vectors (`CompactSq8`)**: **-59.4%** total store size across all 500 LongMemEval-S histories (1,213 → 493 MiB), **-74.6%** pure vector bytes, **0-loss** All-Gold Recall@20 tie vs FP32 (**451/470 = 95.96%**), **93.8%** byte-identical reader prompts.
-- **Core engine speed**: **0.33 µs** P50 hot read · **1,410 req/s** 8-writer group commit (zero loss on `SIGKILL`) · **0.28–0.75 s / 135 MiB** cold open on 1M rows · **28.61 ms** 1M × 1024-dim SQ8 scan (ARM NEON / x86 AVX2 & VNNI) · **105 ms** parallel single-fact probe.
+- **Accuracy by category** was 69/70 (98.6%) for single-session user, 30/30 (100%) for preference, 54/56 (96.4%) for assistant, 76/78 (97.4%) for knowledge update, 125/133 (94.0%) for temporal reasoning, and 119/133 (89.5%) for multi-session.
+- **Compact vectors on M4 (`CompactSq8`)**: **-59.4%** total store size across all 500 LongMemEval-S histories (1,213 → 493 MiB), **-74.6%** pure vector bytes, **0-loss** All-Gold Recall@20 tie vs FP32 (**451/470 = 95.96%**), **93.8%** byte-identical reader prompts.
+- **Core engine speed on M4**: **0.33 µs** P50 hot read · **1,410 req/s** 8-writer group commit (zero loss on `SIGKILL`) · **0.28–0.75 s / 135 MiB** cold open on 1M rows · **28.61 ms** 1M × 1024-dim SQ8 scan (ARM NEON / x86 AVX2 & VNNI) · **105 ms** parallel single-fact probe.
 
 Full numbers and reproduction commands: [docs/benchmarks.md](docs/benchmarks.md) *(zh-CN)*.
 
