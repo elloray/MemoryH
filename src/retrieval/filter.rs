@@ -52,6 +52,44 @@ impl Bitmap {
     }
 }
 
+/// Sparse for the common undated case. Row zero means there is no vector.
+/// Only persisted timestamps are needed to rebuild the ordered range index.
+#[derive(Clone, Default)]
+pub(super) struct Times {
+    pub by_doc: im::HashMap<u64, crate::metadata::RecordTime>,
+    #[cfg(feature = "engine")]
+    chronological: im::OrdMap<(i64, u64), u64>,
+    #[cfg(feature = "engine")]
+    dated: Bitmap,
+    #[cfg(feature = "engine")]
+    dated_vectors: Bitmap,
+}
+
+impl Times {
+    pub fn insert(&mut self, n: u64, _row: Option<u64>, time: crate::metadata::RecordTime) {
+        self.by_doc.insert(n, time);
+        #[cfg(feature = "engine")]
+        if let Some(ms) = time.instant() {
+            self.chronological.insert((ms, n), _row.unwrap_or(0));
+            self.dated.set(n, true);
+            if let Some(row) = _row {
+                self.dated_vectors.set(row - 1, true);
+            }
+        }
+    }
+
+    pub fn remove(&mut self, n: u64) {
+        let _time = self.by_doc.remove(&n);
+        #[cfg(feature = "engine")]
+        if let Some(ms) = _time.and_then(|t| t.instant()) {
+            self.dated.set(n, false);
+            if let Some(row) = self.chronological.remove(&(ms, n)).filter(|&r| r != 0) {
+                self.dated_vectors.set(row - 1, false);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Groups {
     spaces: im::HashMap<String, Bitmap>,

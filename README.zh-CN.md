@@ -24,8 +24,8 @@ Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (
 
 给 AI Agent 做长期记忆，通常绕不开 **Postgres + 向量库 + 图库** 的重型运维，或者在信息更新后反复召回过时记忆。**MemoryH** 把版本化存储、混合检索、时间推理与 MCP 服务收进一个**单目录嵌入式 Rust 引擎**：
 
-- **零外部服务，单目录即数据库**：像 SQLite 一样内嵌进进程（`.mhl` WAL + `MHIDX006` mmap），无需部署任何数据库或向量服务。
-- **真·MVCC 版本更正，旧事实零泄露**：用 `Put / Replace / Retract` 原子演进记忆，旧版本立刻从活跃检索隐藏，同时随时可按修订号或版本 ID 追溯审计；原生支持 `namespace / tags` 多租户位图隔离。
+- **嵌入式存储**将 `.mhl` 日志与 `MHIDX007` 内存映射索引放在一个目录内，直接在应用进程中运行，无需另行部署数据库或向量服务。
+- **MVCC 版本管理**支持原子执行 `Put`、`Replace` 和 `Retract`。检索只返回活跃版本，可按命名空间和标签筛选。旧版本仍可按修订号或版本 ID 追溯。
 - **LongMemEval-S 答对 473/500 题（94.6%）**。本地检索交付带出处的原文证据块，GPT-5.6 Terra 每题平均读入 4,908 tokens。
 - **省磁盘、省内存、微秒级响应**：`CompactSq8` 省 **74.6%** 纯向量体积且 Recall@20 零掉点；热读 **0.33 µs**（快于 SQLite **9.5×**）；百万行冷启动 **0.28 s / 135 MiB**，百万向量 SQ8 精确扫描 **28.6 ms**。
 - **按需渐进接入**：可零模型秒启（纯存储 + BM25 + MCP），也可开启完整语义召回、证据窗重排、时间线与多跳追索，支持 Metal / CUDA / ONNX 及任意 OpenAI 兼容 API。
@@ -219,9 +219,11 @@ finally:
 
 ## 架构与文档
 
+**升级已有目录**时，首次打开可能需要从 WAL 重建旧索引。外部消费者若以 JSON 保存 `RevisionCursor`，请在首次压缩向量前用新版续读并保存游标。若旧帧已被改写，旧游标可能需要从头重放。压缩全程持有写入锁，替换文件和重载索引时会暂停依赖文件偏移的读取，建议安排在低峰期。详见[升级说明](docs/architecture.md#升级已有目录)。
+
 ```mermaid
 flowchart LR
-    W["Put / Replace / Retract"] --> Core["MVCC 存储内核<br/>.mhl WAL + MHIDX006 mmap"]
+    W["Put / Replace / Retract"] --> Core["MVCC 存储内核<br/>.mhl WAL + MHIDX007 mmap"]
     Core --> Recall["双路召回<br/>实体继承 BM25 + SQ8 / ScaNN"]
     Core -. "RevisionCursor" .-> Views["后台派生旁库<br/>L1 摘要 + 清点原子"]
     Views --> Recall

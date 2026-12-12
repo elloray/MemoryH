@@ -94,13 +94,28 @@ pub struct SearchResult {
     pub tree_vector_first: Vec<String>,
 }
 
+/// Identifies a physical layout for in-process cursors and native vector bases.
+/// Clones share a layout. Reopening or reloading the WAL creates a fresh one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayoutId(u64);
+
+impl Default for LayoutId {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct RetrievalIndex {
+    pub(crate) layout: LayoutId,
     pub(crate) context: context::ContextIndex,
     documents: im::OrdMap<Arc<str>, Arc<Document>>,
     frozen_docs: im::Vector<Arc<forward::Table>>,
     count: usize,
     facets: filter::Facets,
+    times: filter::Times,
     vector_generation: u64,
     vectors: rows::VectorRows,
     // Only live vectors, ordered by insertion generation for bounded delta scans.
@@ -160,6 +175,7 @@ struct Posting {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Document {
+    context_signature: u64,
     anchors: Vec<String>,
     user: bool,
     number: u64,
@@ -265,6 +281,9 @@ impl RetrievalIndex {
         self.documents.insert(
             id,
             Arc::new(Document {
+                context_signature: vector.map_or(0, |_| {
+                    context::signature(&self.context.sessions.context(key))
+                }),
                 anchors,
                 user,
                 number,
@@ -281,8 +300,18 @@ impl RetrievalIndex {
     pub(crate) fn document_key(&self, id: &str) -> Option<&str> {
         self.document(id).map(|d| d.key)
     }
-    pub(crate) fn set_facets(&mut self, id: &str, key: &str, meta: Option<&crate::MemoryMeta>) {
-        let number = self.document(id).expect("inserted document").number;
+    pub(crate) fn set_facets(
+        &mut self,
+        id: &str,
+        key: &str,
+        source: &str,
+        meta: Option<&crate::MemoryMeta>,
+    ) {
+        let doc = self.document(id).expect("inserted document");
+        let (number, row) = (doc.number, doc.vector);
+        if let Some(time) = crate::metadata::RecordTime::new(source, meta) {
+            self.times.insert(number, row, time);
+        }
         if self.document_key(id) != Some(key) {
             self.logical_prefixes
                 .insert(number, key.split('.').next().unwrap_or(key).into());
@@ -300,7 +329,6 @@ impl RetrievalIndex {
                 self.user_turns.set(number, false);
             }
         }
-        let row = self.document(id).and_then(|d| d.vector);
         self.facets.insert(
             number,
             row,
@@ -388,6 +416,7 @@ impl RetrievalIndex {
             self.documents.remove(id);
             self.count -= 1;
             self.facets.remove(number, vector);
+            self.times.remove(number);
             self.set_context(&key, number, None);
             #[cfg(feature = "engine")]
             self.user_turns.set(number, false);

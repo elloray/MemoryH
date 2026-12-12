@@ -62,6 +62,61 @@ pub(crate) fn index_key<'a>(key: &'a str, meta: Option<&MemoryMeta>) -> Cow<'a, 
     }
 }
 
+// Keep the checkpoint representation identical with or without the engine.
+// Calendar validation is done by the engine's time library when using the date.
+pub(crate) fn date_prefix(source: &str) -> Option<(i32, u8, u8)> {
+    let source = source.trim_start();
+    let prefix = source.get(..10)?;
+    let separator = prefix.as_bytes()[4];
+    if !matches!(separator, b'/' | b'-')
+        || prefix.as_bytes()[7] != separator
+        || source
+            .as_bytes()
+            .get(10)
+            .is_some_and(|b| !matches!(b, b' ' | b'T' | b'(' | b'\t'))
+    {
+        return None;
+    }
+    let year = prefix.get(..4)?.parse().ok()?;
+    let month: u8 = prefix.get(5..7)?.parse().ok()?;
+    let day = prefix.get(8..)?.parse().ok()?;
+    Some((year, month, day))
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum RecordTime {
+    Millis(i64),
+    Day(i32, u8, u8),
+}
+
+impl RecordTime {
+    pub(crate) fn new(source: &str, meta: Option<&MemoryMeta>) -> Option<Self> {
+        if let Some(ms) = meta.and_then(|m| m.timestamp_ms) {
+            return Some(Self::Millis(ms));
+        }
+        let (y, m, d) = date_prefix(source)?;
+        Some(Self::Day(y, m, d))
+    }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn instant(self) -> Option<i64> {
+        match self {
+            Self::Millis(ms) => Some(ms),
+            Self::Day(y, m, d) => {
+                let day = time::Date::from_calendar_date(y, m.try_into().ok()?, d).ok()?;
+                Some(day.midnight().assume_utc().unix_timestamp() * 1000)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "engine")]
+pub(crate) fn utc_day(ms: i64) -> Option<time::Date> {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .ok()
+        .map(|t| t.date())
+}
+
 impl Memory {
     pub fn with_metadata(mut self, meta: MemoryMeta) -> Self {
         self.meta = Some(Box::new(meta));
@@ -88,10 +143,7 @@ impl Memory {
         self.meta
             .as_ref()
             .and_then(|m| m.timestamp_ms)
-            .and_then(|ms| {
-                time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
-            })
-            .map(|t| t.date())
+            .and_then(utc_day)
             .or_else(|| crate::engine::session_date(&self.source))
     }
     #[cfg(feature = "engine")]

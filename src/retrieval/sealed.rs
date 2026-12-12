@@ -30,6 +30,7 @@ pub(crate) struct Segment {
     docs: forward::Directory,
     logical_prefixes: Vec<(u64, String)>,
     fields: std::collections::HashMap<u64, MemoryFilter>,
+    times: std::collections::HashMap<u64, crate::metadata::RecordTime>,
     terms: Vec<DiskRun>,
     blocks: Vec<rows::DiskBlock>,
     dimension: Option<usize>,
@@ -108,6 +109,10 @@ impl RetrievalIndex {
                     Some((d.number, self.logical_prefixes.get(&d.number)?.to_string()))
                 })
                 .collect(),
+            times: docs
+                .iter()
+                .filter_map(|(_, d)| Some((d.number, *self.times.by_doc.get(&d.number)?)))
+                .collect(),
             fields: docs
                 .iter()
                 .filter_map(|(_, d)| Some((d.number, self.facets.metadata.get(&d.number)?.clone())))
@@ -177,6 +182,7 @@ impl RetrievalIndex {
                 .map(|(n, p)| (*n, p.to_string()))
                 .collect(),
             terms,
+            times: self.times.by_doc.iter().map(|(&n, &t)| (n, t)).collect(),
             fields: self
                 .facets
                 .metadata
@@ -256,6 +262,7 @@ impl RetrievalIndex {
         );
         let mut anchors = segment.docs.anchors.into_iter().peekable();
         let mut fields = segment.fields;
+        let mut times = segment.times;
         for (i, (id, doc)) in docs.iter().enumerate() {
             let names = anchors
                 .next_if(|(at, _)| *at as usize == i)
@@ -263,6 +270,9 @@ impl RetrievalIndex {
             self.names.insert(doc.number, Arc::from(id));
             self.total_terms += doc.len;
             self.count += 1;
+            if let Some(time) = times.remove(&doc.number) {
+                self.times.insert(doc.number, doc.vector, time);
+            }
             if let Some(fields) = fields.remove(&doc.number) {
                 self.facets.insert(doc.number, doc.vector, fields);
             }

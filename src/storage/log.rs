@@ -1,6 +1,6 @@
 use lru::LruCache;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroUsize;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -247,6 +247,8 @@ impl Log {
         &mut self,
         keep_recent_fp32: usize,
         state: &mut Index,
+        recovery_required: &mut bool,
+        before_first_replace: impl FnOnce(),
     ) -> Result<CompactionStats> {
         self.finish_compaction(state);
         self.sync_pending()?;
@@ -256,7 +258,7 @@ impl Log {
             return Ok(CompactionStats::default());
         }
         let mut stats = CompactionStats::default();
-        let mut first_changed: Option<u64> = None;
+        let mut staged = Vec::new();
         for seg in 1..=cutoff {
             let primary = segment_path(&self.directory, seg);
             let path = if primary.try_exists()? {
@@ -265,50 +267,62 @@ impl Log {
                 segment_path(&self.directory.join(ARCHIVE), seg)
             };
             let parent = path.parent().unwrap_or(&self.directory);
-            let tmp_path = parent.join(".memoryh-pending-compact");
-            let before = fs::metadata(&path)?.len();
-            let file = File::open(&path)?;
-            let mut frames = Vec::new();
+            let mut out: Option<BufWriter<tempfile::NamedTempFile>> = None;
             let mut seg_vectors = 0usize;
-            replay_segment(file, seg, false, &mut |_, payload| {
-                let (rewritten, count) = compact_payload_to_sq8(payload)?;
-                seg_vectors += count;
-                frames.push(rewritten);
-                Ok(())
-            })?;
-            if seg_vectors == 0 {
-                continue;
-            }
-            match fs::remove_file(&tmp_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-            let mut out = private_file_options()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            out.write_all(SEGMENT_HEADER)?;
-            for payload in &frames {
-                out.write_all(&frame_header(payload))?;
-                out.write_all(payload)?;
-            }
-            out.sync_all()?;
-            let after = out.metadata()?.len();
-            drop(out);
-            fs::rename(&tmp_path, &path)?;
-            sync_directory(parent)?;
-            first_changed.get_or_insert(seg);
+            let (_, before) =
+                replay_segment(File::open(&path)?, seg, false, &mut |at, payload| {
+                    let (rewritten, count) = compact_payload_to_sq8(payload)?;
+                    if out.is_none() && count != 0 {
+                        // Start only on the first change. Copy any already verified
+                        // prefix, then stream one frame at a time instead of retaining
+                        // an entire segment in addition to the live index.
+                        let mut writer = BufWriter::new(tempfile::NamedTempFile::new_in(parent)?);
+                        let prefix = at.offset - FRAME_HEADER_SIZE as u64;
+                        let mut input = File::open(&path)?.take(prefix);
+                        if io::copy(&mut input, &mut writer)? != prefix {
+                            return Err(Error::Corrupt("short segment during compaction".into()));
+                        }
+                        out = Some(writer);
+                    }
+                    if let Some(writer) = &mut out {
+                        writer.write_all(&frame_header(&rewritten))?;
+                        writer.write_all(&rewritten)?;
+                    }
+                    seg_vectors += count;
+                    Ok(())
+                })?;
+            let Some(writer) = out else { continue };
+            let tmp = writer.into_inner().map_err(|e| e.into_error())?;
+            tmp.as_file().sync_all()?;
+            let after = tmp.as_file().metadata()?.len();
+            // Close each synced file before preparing the next. TempPath
+            // cleans up every unpublished replacement on an early return.
+            staged.push((seg, path, tmp.into_temp_path()));
             stats.compacted_segments += 1;
             stats.compacted_vectors += seg_vectors;
             stats.bytes_before += before;
             stats.bytes_after += after;
         }
-        if let Some(first) = first_changed {
-            checkpoint::remove_segment_checkpoints(&self.directory, first, sealed)?;
-            sync_directory(&self.directory)?;
-            self.reload_index(state)?;
+        let Some(&(first, _, _)) = staged.first() else {
+            return Ok(stats);
+        };
+        // All reads, encoding, and file syncs finish while the old offsets
+        // are still valid. Only publication needs to exclude layout readers.
+        before_first_replace();
+        let mut archived = false;
+        for (_, path, tmp) in staged {
+            tmp.persist(&path).map_err(|e| e.error)?;
+            // Any error after a rename must fence readers until recovery.
+            *recovery_required = true;
+            archived |= path.parent() != Some(self.directory.as_path());
         }
+        if archived {
+            sync_directory(&self.directory.join(ARCHIVE))?;
+        }
+        sync_directory(&self.directory)?;
+        checkpoint::remove_segment_checkpoints(&self.directory, first, sealed)?;
+        sync_directory(&self.directory)?;
+        self.reload_index(state)?;
         Ok(stats)
     }
 

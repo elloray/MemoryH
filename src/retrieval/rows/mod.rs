@@ -5,7 +5,7 @@ use std::{borrow::Cow, sync::Arc};
 mod sq8;
 
 const ROWS: usize = 128;
-/// High bit on segment numbers in MHIDX006 offset tables marks a compact SQ8 WAL vector.
+/// High bit on segment numbers in MHIDX007 offset tables marks a compact SQ8 WAL vector.
 const COMPACT_SQ8_BIT: u64 = 1u64 << 63;
 
 #[derive(Clone)]
@@ -1021,7 +1021,7 @@ mod tests {
                 tags: if n >= 96 { vec!["far".into()] } else { vec![] },
                 ..Default::default()
             };
-            index.set_facets(&id, &id, Some(&meta));
+            index.set_facets(&id, &id, "", Some(&meta));
         }
         let base = ScannBase::build(&lib, &index).unwrap();
         assert!(base.partitioned_for(&index, opts));

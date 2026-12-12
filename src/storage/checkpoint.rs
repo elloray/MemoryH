@@ -15,7 +15,7 @@ use super::history;
 use super::{Index, RecordLocation, log};
 use crate::{Error, Result, retrieval::sealed};
 
-const MAGIC: &[u8; 8] = b"MHIDX006";
+const MAGIC: &[u8; 8] = b"MHIDX007";
 const FOOTER: usize = 20;
 const CHECK_BYTES: usize = 64 * 1024;
 
@@ -274,7 +274,7 @@ struct Metadata {
     source: Source,
     query_heads: Option<history::Directory>,
     previous: (u64, u32),
-    through: (u64, u32),
+    through: (u64, u32, u32),
     edits: history::Directory,
     retrieval: sealed::Segment,
 }
@@ -294,8 +294,7 @@ pub(crate) fn remove_segment_checkpoints(dir: &Path, from: u64, through: u64) ->
         }
     }
     let manifest_path = dir.join(MANIFEST);
-    if let Ok(bytes) = fs::read(&manifest_path)
-        && let Ok(manifest) = bincode::deserialize::<Manifest>(&bytes)
+    if let Some(manifest) = Manifest::read(&manifest_path)
         && manifest.sources.last().is_some_and(|s| s.segment >= from)
     {
         if let Some(last) = manifest.sources.last() {
@@ -312,7 +311,7 @@ pub(crate) fn remove_segment_checkpoints(dir: &Path, from: u64, through: u64) ->
 
 struct LoadedIndex {
     edits: Arc<history::Table>,
-    through: (u64, u32),
+    through: (u64, u32, u32),
     retrieval: sealed::Loaded,
     query_heads: Option<Arc<history::Table>>,
     retired: Vec<String>,
@@ -402,6 +401,7 @@ impl Index {
         let Ok(loaded) = result else {
             return false;
         };
+        self.prefixes.seal(segment, loaded.through);
         self.install_checkpoint(loaded);
         true
     }
@@ -409,7 +409,7 @@ impl Index {
     fn install_checkpoint(&mut self, loaded: LoadedIndex) {
         let LoadedIndex {
             edits,
-            through: (revision, hash),
+            through: (revision, hash, mutation_hash),
             retrieval,
             query_heads,
             retired,
@@ -430,6 +430,7 @@ impl Index {
         self.audits = Default::default();
         self.revision = revision;
         self.history_hash = hash;
+        self.mutation_hash = mutation_hash;
         self.start_delta();
     }
 
@@ -444,6 +445,10 @@ impl Index {
     }
 
     pub(crate) fn seal(&mut self, dir: &Path, segment: u64) {
+        self.prefixes.seal(
+            segment,
+            (self.revision, self.history_hash, self.mutation_hash),
+        );
         let Some(delta) = self.delta.take() else {
             return;
         };
@@ -497,7 +502,7 @@ impl Index {
             source: src,
             query_heads,
             previous,
-            through: (self.revision, self.history_hash),
+            through: (self.revision, self.history_hash, self.mutation_hash),
             edits,
             retrieval,
         };
@@ -569,20 +574,48 @@ fn stamp_file(tmp: &tempfile::NamedTempFile, stamp: u64) -> Result<()> {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     sources: Vec<Source>,
+    // The individual .mhi files are retired after merging. Preserve their
+    // cumulative hashes so cursors inside this prefix can still fast-forward.
+    through: Vec<super::journal::Through>,
 }
-const MANIFEST: &str = ".memoryh-compaction-v6";
+const MANIFEST: &str = ".memoryh-compaction-v7";
+
+impl Manifest {
+    fn read(path: &Path) -> Option<Self> {
+        let bytes = fs::read(path).ok()?;
+        let (data, trailer) = bytes.split_last_chunk::<4>()?;
+        if crc32fast::hash(data).to_le_bytes() != *trailer {
+            return None;
+        }
+        bincode::DefaultOptions::new()
+            .with_limit(data.len() as u64)
+            .deserialize(data)
+            .ok()
+    }
+
+    fn write(&self, out: &mut impl Write) -> Result<()> {
+        let data = bincode::DefaultOptions::new()
+            .serialize(self)
+            .map_err(|e| Error::Corrupt(e.to_string()))?;
+        out.write_all(&data)?;
+        out.write_all(&crc32fast::hash(&data).to_le_bytes())?;
+        Ok(())
+    }
+}
 fn compact_path(dir: &Path, last: u64) -> PathBuf {
     dir.join(format!("{last:016x}.mhc"))
 }
 
 impl Index {
     pub(super) fn resume_compacted(&mut self, dir: &Path, active: u64) -> Option<u64> {
-        if self.delta.is_none() {
-            return None;
-        }
-        let manifest: Manifest = bincode::deserialize(&fs::read(dir.join(MANIFEST)).ok()?).ok()?;
+        self.delta.as_ref()?;
+        let manifest = Manifest::read(&dir.join(MANIFEST))?;
         let last = manifest.sources.last()?;
-        if last.segment >= active || last.segment != manifest.sources.len() as u64 {
+        if last.segment >= active
+            || last.segment != manifest.sources.len() as u64
+            || manifest.through.len() != manifest.sources.len()
+            || manifest.through.windows(2).any(|w| w[0].0 >= w[1].0)
+        {
             return None;
         }
         for (i, s) in manifest.sources.iter().enumerate() {
@@ -591,6 +624,10 @@ impl Index {
             }
         }
         let loaded = read_checkpoint(&compact_path(dir, last.segment), last, (0, 0)).ok()?;
+        if manifest.through.last()? != &loaded.through {
+            return None;
+        }
+        self.prefixes.sealed = manifest.through.into_iter().collect();
         self.install_checkpoint(loaded);
         Some(last.segment)
     }
@@ -600,7 +637,8 @@ impl Index {
 pub(super) struct Compaction {
     dir: PathBuf,
     segment: u64,
-    through: (u64, u32),
+    through: (u64, u32, u32),
+    prefixes: im::Vector<super::journal::Through>,
     projected_keys: bool,
     prefix_tables: usize,
     locations: super::Locations,
@@ -632,7 +670,8 @@ impl Compaction {
         Self {
             dir: dir.into(),
             segment,
-            through: (index.revision, index.history_hash),
+            through: (index.revision, index.history_hash, index.mutation_hash),
+            prefixes: index.prefixes.sealed.clone(),
             projected_keys: index.query_heads.is_some(),
             locations: index.by_id.clone(),
             prefix_tables: index.by_id.table_count(),
@@ -704,8 +743,11 @@ impl Compaction {
             .map_err(|e| e.error)?;
         log::sync_directory(dir)?;
         let mut manifest = tempfile::NamedTempFile::new_in(dir)?;
-        bincode::serialize_into(&mut manifest, &Manifest { sources })
-            .map_err(|e| Error::Corrupt(e.to_string()))?;
+        Manifest {
+            sources,
+            through: self.prefixes.into_iter().collect(),
+        }
+        .write(&mut manifest)?;
         manifest.as_file().sync_all()?;
         manifest.persist(dir.join(MANIFEST)).map_err(|e| e.error)?;
         log::sync_directory(dir)?;
@@ -809,6 +851,17 @@ mod tests {
         let mut reopened = Store::open(dir, options).unwrap();
         assert_eq!(reopened.get("host").unwrap().unwrap().memory.id, "v36");
         assert_eq!(reopened.history("host").unwrap().len(), 36);
+        drop(reopened);
+        // Even a well-formed directory of sources cannot supply cursor
+        // checkpoints if its checksum trailer has been corrupted.
+        let path = dir.join(MANIFEST);
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert!(Manifest::read(&path).is_none());
+        let recovered = Store::open(dir, Options::default()).unwrap();
+        assert_eq!(recovered.index.prefixes.sealed.len(), 35);
+        assert_eq!(recovered.revision(), 36);
     }
 
     #[test]

@@ -787,16 +787,51 @@ fn scoped_turns_survive_compaction_archival_and_wal_recovery() {
     };
     verify(&mut store);
     drop(store);
-    assert!(dir.join(".memoryh-compaction-v6").is_file());
+    assert!(dir.join(".memoryh-compaction-v7").is_file());
     let mut reopened = Store::open(dir, options.clone()).unwrap();
     verify(&mut reopened);
     assert!(reopened.archive_retired_segments(0).unwrap() >= 2);
     drop(reopened);
-    fs::write(dir.join(".memoryh-compaction-v6"), b"invalid manifest").unwrap();
+    fs::write(dir.join(".memoryh-compaction-v7"), b"invalid manifest").unwrap();
     let mut recovered = Store::open(dir, options).unwrap();
     verify(&mut recovered);
     assert!(matches!(
         recovered.apply(&[Mutation::Put(memory("v1", "other", "audit"))]),
         Err(Error::Conflict(_))
     ));
+}
+
+#[test]
+fn decoded_cache_includes_heap_allocations_owned_by_metadata() -> memoryh::Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(
+        dir.path(),
+        Options {
+            cache_bytes: 4096,
+            ..Default::default()
+        },
+    )?;
+    let oversized = memory("big", "big", "hello").with_metadata(memoryh::MemoryMeta {
+        entities: vec!["x".repeat(65536)],
+        ..Default::default()
+    });
+    let many_tags = memory("tags", "tags", "small").with_metadata(memoryh::MemoryMeta {
+        tags: (0..256).map(|i| i.to_string()).collect(),
+        ..Default::default()
+    });
+    store.apply(&[Mutation::Put(oversized), Mutation::Put(many_tags)])?;
+    for _ in 0..2 {
+        assert_eq!(
+            store.get("big")?.unwrap().memory.meta.unwrap().entities[0].len(),
+            65536
+        );
+        assert_eq!(
+            store.get("tags")?.unwrap().memory.meta.unwrap().tags.len(),
+            256
+        );
+    }
+    assert_eq!(store.cache_stats().entries, 0);
+    assert_eq!(store.cache_stats().bytes, 0);
+    assert_eq!(store.cache_stats().disk_reads, 4);
+    Ok(())
 }

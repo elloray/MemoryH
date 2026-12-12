@@ -269,7 +269,6 @@ impl SessionAnchors {
         Ok(Some(format!("[{}]\n{body}", header.join(" | ")).into()))
     }
 
-    #[cfg(feature = "engine")]
     pub(crate) fn context(&self, key: &str) -> Vec<String> {
         let Some((session, n, _)) = turn(key) else {
             return Vec::new();
@@ -315,6 +314,19 @@ impl SessionAnchors {
             })
             .collect()
     }
+}
+
+// The immutable record and the store's bound model fix the rest of the
+// encoding input. Persist a stable length + CRC of the variable header.
+pub(super) fn signature(names: &[String]) -> u64 {
+    let mut hash = crc32fast::Hasher::new();
+    let mut length = 0u64;
+    for name in names {
+        length += name.len() as u64;
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+    }
+    (length << 32) | u64::from(hash.finalize())
 }
 
 fn preceding(rows: &Session, n: u64) -> Vec<String> {

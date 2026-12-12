@@ -293,41 +293,58 @@ impl State {
         let side = dir.join(".memoryh-views-v2");
         let mut db = Store::open(&side, Options::default())?;
         bind_model(&side, &db, marker, dimension)?;
-        let progress = db
+        let mut progress = db
             .get(PROGRESS)?
             .map(|r| decode::<Pass>(&r.memory.source))
             .transpose()?;
-        let mut cursor = progress.as_ref().map(|p| p.cursor).unwrap_or_default();
         let mut resume = db
             .get(TARGET)?
             .map(|r| decode::<Pass>(&r.memory.source))
             .transpose()?;
-        let end = source.journal_end()?;
+        let layout = source.pin_layout();
+        let (_, _, journal) = source.journal_snapshot()?;
         // Check the unfinished batch's WAL lineage as well as the published cursor.
-        for pass in progress.iter().chain(resume.iter()) {
-            let c = pass.cursor;
-            let mut check = RevisionCursor::default();
-            let valid = c == end
-                || (c.position <= end.position
-                    && check.frames(dir, c.position, |_, _| Ok(())).is_ok()
-                    && check == c);
-            if !valid || !pass.canonical_turns {
-                let mut stale: Vec<_> = db
-                    .visible_keys(db.revision())?
-                    .map(|(k, id)| Mutation::Retract {
-                        key: k.into(),
-                        expected_id: id.into(),
-                    })
-                    .collect();
-                stale.sort_by_key(|op| matches!(op, Mutation::Retract{key,..} if key == TARGET || key == PROGRESS));
-                for chunk in stale.chunks(128) {
-                    db.apply(chunk)?;
-                }
-                cursor = RevisionCursor::default();
-                resume = None;
+        let mut valid = true;
+        let mut refresh = Vec::new();
+        for (key, pass) in [(PROGRESS, progress.as_mut()), (TARGET, resume.as_mut())] {
+            let Some(pass) = pass else { continue };
+            let previous = pass.cursor;
+            if !pass.canonical_turns || !pass.cursor.rebase(dir, &journal)? {
+                valid = false;
                 break;
             }
+            if pass.cursor != previous {
+                refresh.push((key, encode(pass)?));
+            }
         }
+        drop(layout);
+        if !valid {
+            let mut stale: Vec<_> = db
+                .visible_keys(db.revision())?
+                .map(|(k, id)| Mutation::Retract {
+                    key: k.into(),
+                    expected_id: id.into(),
+                })
+                .collect();
+            stale.sort_by_key(
+                |op| matches!(op, Mutation::Retract{key,..} if key == TARGET || key == PROGRESS),
+            );
+            for chunk in stale.chunks(128) {
+                db.apply(chunk)?;
+            }
+            progress = None;
+            resume = None;
+        } else if !refresh.is_empty() {
+            // Persist legacy cursor upgrades even if there is no new raw work.
+            // The next compaction can otherwise erase the only verifiable prefix.
+            let version = db.revision() + 1;
+            let changes = refresh
+                .into_iter()
+                .map(|(key, value)| upsert(&mut db, key, version, value, String::new()))
+                .collect::<Result<Vec<_>>>()?;
+            db.apply_derived(&changes, None)?;
+        }
+        let mut cursor = progress.as_ref().map(|p| p.cursor).unwrap_or_default();
         let valid_through = resume.as_ref().map_or(cursor, |p| p.cursor).revision();
         // Replay legacy summary-only cursors once. Only passes that wrote atoms can skip windows.
         if !progress.is_some_and(|p| p.inventory) {
@@ -561,7 +578,9 @@ impl State {
     }
 
     fn catch_up(&mut self, worker: &Worker<'_>) -> Result<()> {
-        let (raw, heads, end) = worker.source.retrieval_with_heads()?;
+        let layout = worker.source.pin_layout();
+        let (raw, heads, journal) = worker.source.journal_snapshot()?;
+        let end = journal.end;
         let (repair_revision, repairs) = {
             let queue = worker.repairs.lock().unwrap();
             (queue.revision, queue.pending.clone())
@@ -571,18 +590,23 @@ impl State {
             return Ok(());
         }
         let mut cursor = self.cursor;
-        cursor.visit(worker.dir, end.position, |revision, ops| {
+        cursor.visit(worker.dir, &journal, |revision, ops| {
             for op in ops {
                 let mut keys = Vec::new();
-                if let Mutation::Replace{expected_id,..} | Mutation::Retract{expected_id,..} = op
-                    && let Some(old)=worker.source.get_by_id(expected_id)? {
+                if let Mutation::Replace { expected_id, .. } | Mutation::Retract { expected_id, .. } = op
+                    && let Some(old) = layout.get_by_id(expected_id)?
+                {
                     keys.push(old.memory.index_key().into_owned());
                 }
-                if let Mutation::Put(m) | Mutation::Replace{memory:m,..}=op { keys.push(m.index_key().into_owned()); }
+                if let Mutation::Put(m) | Mutation::Replace { memory: m, .. } = op {
+                    keys.push(m.index_key().into_owned());
+                }
                 for key in keys {
                     let (w, n) = Window::of(&key);
                     for window in w.next_overlap(n).into_iter().chain(std::iter::once(w)) {
-                        if !self.resume.as_ref().is_some_and(|pass| pass.covers(&window, revision)) {dirty.insert(window);}
+                        if !self.resume.as_ref().is_some_and(|pass| pass.covers(&window, revision)) {
+                            dirty.insert(window);
+                        }
                     }
                 }
             }
@@ -591,6 +615,7 @@ impl State {
         if cursor != end {
             return Err(Error::Corrupt("distillation cursor mismatch".into()));
         }
+        drop(layout);
         let mut dirty = dirty.into_iter();
         // Publish the first four windows while the rest of the journal catches up.
         let mut commit_size = if self.resume.is_none() {
@@ -1131,6 +1156,52 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn opening_upgrades_both_legacy_cursors_before_a_compaction() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = Store::open(dir.path(), Options::default())?.into_shared();
+        let open = || State::open(dir.path(), &source, crate::engine::MODEL_MARKER, 1024, None);
+        let mut state = open()?;
+        let mut changes = Vec::new();
+        for (i, key) in [PROGRESS, TARGET].into_iter().enumerate() {
+            let id = format!("D1:{i}");
+            source.apply_with_embeddings(
+                &[Mutation::Put(Memory {
+                    id: id.clone(),
+                    key: id.clone(),
+                    body: "Original turn".into(),
+                    ..Default::default()
+                })],
+                &[Some(&[1.; 256])],
+            )?;
+            let mut old = serde_json::to_value(Pass {
+                cursor: source.journal_end()?,
+                after: (key == TARGET).then(|| Window::of(&id).0),
+                inventory: true,
+                canonical_turns: true,
+            })
+            .unwrap();
+            old.as_object_mut()
+                .unwrap()
+                .remove("mutation_hash")
+                .unwrap();
+            changes.push(upsert(&mut state.db, key, 1, encode(&old)?, String::new())?);
+        }
+        state.db.apply_derived(&changes, None)?;
+        drop(state);
+        let check = |state: State| {
+            assert_eq!(state.snapshot.through_revision, 1);
+            assert_eq!(state.cursor.revision(), 1);
+            let pass = state.resume.unwrap();
+            assert_eq!(pass.cursor.revision(), 2);
+            assert!(pass.after.is_some());
+        };
+        check(open()?);
+        assert_eq!(source.compact_vectors()?.compacted_vectors, 2);
+        check(open()?);
+        Ok(())
     }
 
     #[test]

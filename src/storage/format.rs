@@ -240,10 +240,42 @@ pub(crate) fn encode_batch_with_storage(
     Ok(payload)
 }
 
+/// Hash the operation stream exactly as a mutation-only consumer sees it.
+/// Spans include the original serialized metadata but exclude vector bytes.
+/// Normalize only the embedding tags, preserving the metadata bit and the
+/// distinction between indexed and internal rows.
+pub(super) fn mutation_hash(previous: u32, payload: &[u8], entries: &[Entry<'_>]) -> u32 {
+    let mut hash = crc32fast::Hasher::new_with_initial(previous);
+    if entries.iter().all(|e| e.embedding.is_empty()) {
+        hash.update(payload);
+    } else {
+        hash.update(&payload[..entries[0].span.start]); // revision and count
+        for entry in entries {
+            let bytes = &payload[entry.span.clone()];
+            let tag = match bytes[0] & 0x7f {
+                4 | 8 => 1,
+                5 | 9 => 2,
+                other => other,
+            };
+            hash.update(&[(bytes[0] & 0x80) | tag]);
+            hash.update(&bytes[1..]);
+        }
+    }
+    hash.finalize()
+}
+
 /// Rewrite a WAL frame payload, stripping any raw FP32 embeddings (tags 4/5)
 /// into compact SQ8 embeddings (tags 8/9) while preserving exact revisions and operations.
-pub(crate) fn compact_payload_to_sq8(payload: &[u8]) -> Result<(Vec<u8>, usize)> {
+pub(crate) fn compact_payload_to_sq8(
+    payload: &[u8],
+) -> Result<(std::borrow::Cow<'_, [u8]>, usize)> {
     let (revision, entries) = decode_batch(payload)?;
+    if !entries
+        .iter()
+        .any(|e| matches!(e.embedding, StoredEmbedding::Fp32(_)))
+    {
+        return Ok((payload.into(), 0));
+    }
     let mut compacted = 0usize;
     let mut out = Vec::with_capacity(payload.len());
     out.extend_from_slice(&revision.to_le_bytes());
@@ -280,7 +312,11 @@ pub(crate) fn compact_payload_to_sq8(payload: &[u8]) -> Result<(Vec<u8>, usize)>
             }
         }
     }
-    Ok((out, compacted))
+    // Very small embeddings can grow when the SQ8 scale header is added.
+    if out.len() > MAX_BATCH_BYTES {
+        return Err(Error::BatchTooLarge);
+    }
+    Ok((out.into(), compacted))
 }
 
 fn encode_str(payload: &mut Vec<u8>, text: &str) -> Result<()> {

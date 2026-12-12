@@ -24,8 +24,8 @@ Rust Crate (`memoryh`) · Python Bindings (`memoryh_store`) · Built-in MCP Serv
 
 Giving AI agents reliable long-term memory usually means operating **Postgres + a vector DB + a graph store** — or leaking stale facts whenever a user updates their mind. **MemoryH** packs versioned storage, hybrid retrieval, temporal reasoning, and an MCP server into a **single-directory embedded Rust engine**:
 
-- **Zero external services, SQLite-style**: Embeds directly in your process (`.mhl` WAL + `MHIDX006` mmap). No database cluster, no sidecar daemon.
-- **True MVCC corrections, zero stale-fact leakage**: Mutate memories atomically with `Put / Replace / Retract`. Superseded facts disappear from active search immediately while staying auditable by revision or immutable ID, with native `namespace / tags` multi-tenant bitmap filtering.
+- **Embedded storage** keeps the `.mhl` write-ahead log and `MHIDX007` memory-mapped indexes in one directory. The store runs inside your process without a separate database service.
+- **MVCC corrections** apply `Put`, `Replace` and `Retract` atomically. Active search excludes superseded versions. You can audit them by revision or immutable ID and filter live records by namespace and tags.
 - **473/500 correct on LongMemEval-S (94.6%).** MemoryH retrieves verbatim evidence locally. The GPT-5.6 Terra reader received 4,908 input tokens per question on average.
 - **Small footprint, fast kernels**: `CompactSq8` cuts pure vector disk usage by **74.6%** with zero Recall@20 loss; **0.33 µs** hot reads (**9.5×** faster than SQLite); **0.28 s / 135 MiB** cold open on 1M rows; **28.6 ms** exact SQ8 scan across 1M × 1024-dim vectors.
 - **Adopt incrementally**: Start zero-model in milliseconds (storage + entity-inherited BM25 + MCP), or enable the full semantic, reranking, temporal, and multi-hop engine on local Metal / CUDA / ONNX or any OpenAI-compatible API.
@@ -219,9 +219,11 @@ finally:
 
 ## Architecture & Docs
 
+**Upgrading an existing directory** may take longer on first open while MemoryH rebuilds older indexes from the WAL. If you persist `RevisionCursor` as JSON, resume and save it with this version before the first vector compaction. Legacy cursors can require a full replay if the underlying frames have already been rewritten. Schedule compaction during low traffic because it holds the writer lock and can pause record reads during file replacement and index reload.
+
 ```mermaid
 flowchart LR
-    W["Put / Replace / Retract"] --> Core["MVCC Storage Core<br/>.mhl WAL + MHIDX006 mmap"]
+    W["Put / Replace / Retract"] --> Core["MVCC Storage Core<br/>.mhl WAL + MHIDX007 mmap"]
     Core --> Recall["Hybrid Recall<br/>Entity BM25 + SQ8 / ScaNN"]
     Core -. "RevisionCursor" .-> Views["Background Derived Views<br/>L1 Summaries + Atoms"]
     Views --> Recall
