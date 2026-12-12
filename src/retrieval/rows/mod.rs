@@ -19,6 +19,9 @@ pub(crate) enum WalVectorSource {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecomputeOptions {
     /// Maximum unique compact-SQ8 documents recomputed per retrieval call.
+    /// Up to a quarter (rounded up, capped at four) can be prioritized for
+    /// changed context among keyword hits and leading vector candidates.
+    /// Unused slots remain available to ordinary SQ8 near-ties.
     /// Zero disables neural recomputation (pure asymmetric SQ8).
     pub max_recompute: usize,
     /// Statistical uncertainty multiplier in units of `residual / sqrt(dim)`,
@@ -555,6 +558,14 @@ impl VectorRows {
         values.extend_from_slice(vector);
     }
 
+    #[cfg(feature = "engine")]
+    pub(super) fn is_compact(&self, generation: u64) -> bool {
+        let (key, row) = slot(generation);
+        self.blocks
+            .get(&key)
+            .is_some_and(|b| b.values.is_compact_row(row))
+    }
+
     pub fn remove(&mut self, generation: u64) {
         let (key, row) = slot(generation);
         let block = self.blocks.get_mut(&key).expect("indexed vector block");
@@ -715,7 +726,7 @@ impl VectorRows {
             .collect()
     }
 
-    #[cfg(feature = "engine")]
+    #[cfg(all(feature = "engine", test))]
     pub fn scores_batch_with_recompute<'a>(
         &self,
         queries: &[&[f32]],
@@ -725,20 +736,27 @@ impl VectorRows {
         name: impl Fn(u64) -> &'a str,
         recompute: impl FnMut(&[&str]) -> crate::Result<std::collections::HashMap<String, Arc<Vec<f32>>>>,
     ) -> crate::Result<(Vec<Vec<super::RecallHit>>, RecomputeStats)> {
-        self.scores_selected_with_recompute(queries, limit, cache, None, opts, name, recompute)
+        let plan = super::refine::Refinement {
+            limit,
+            options: opts,
+            changed: &Default::default(),
+        };
+        let batch = self.score_for_refinement(queries, cache, None, plan, name);
+        plan.finish(batch, queries, &[], recompute)
     }
 
     #[cfg(feature = "engine")]
-    pub fn scores_selected_with_recompute<'a>(
+    pub(super) fn score_for_refinement<'a>(
         &self,
         queries: &[&[f32]],
-        limit: usize,
         cache: bool,
         pages: Option<&std::collections::BTreeMap<u64, u128>>,
-        opts: RecomputeOptions,
+        plan: super::refine::Refinement<'_>,
         name: impl Fn(u64) -> &'a str,
-        mut recompute: impl FnMut(&[&str]) -> crate::Result<std::collections::HashMap<String, Arc<Vec<f32>>>>,
-    ) -> crate::Result<(Vec<Vec<super::RecallHit>>, RecomputeStats)> {
+    ) -> super::refine::ScoredBatch<'a> {
+        use super::refine::ScoredBatch;
+        let opts = plan.options;
+        let limit = plan.scan_limit();
         let any_compact = match pages {
             Some(pages) => pages
                 .keys()
@@ -747,15 +765,18 @@ impl VectorRows {
             None => self.blocks.values().any(|b| b.values.has_compact()),
         };
         if !any_compact || opts.max_recompute == 0 {
-            return Ok((
-                self.scores_selected(queries, limit, cache, name, pages),
-                RecomputeStats::default(),
-            ));
+            return ScoredBatch {
+                hits: self.scores_selected(queries, limit, cache, name, pages),
+                ..Default::default()
+            };
         }
         use std::collections::BinaryHeap;
         let count = queries.len();
         if count == 0 || self.blocks.is_empty() || limit == 0 {
-            return Ok((vec![Vec::new(); count], RecomputeStats::default()));
+            return ScoredBatch {
+                hits: vec![Vec::new(); count],
+                ..Default::default()
+            };
         }
         let dim = queries[0].len();
         let approx_queries: Vec<_> = queries.iter().map(|q| sq8::Query::new(q)).collect();
@@ -841,19 +862,14 @@ impl VectorRows {
             }
             pool.sort_unstable_by(sq8::Candidate::cmp_rank);
         }
-        let mut stats = RecomputeStats::default();
-        let uncertain = sq8::select_uncertain_ids(&candidates, limit, opts);
-        if !uncertain.is_empty() {
-            let started = std::time::Instant::now();
-            let exact_vectors = recompute(&uncertain)?;
-            stats.elapsed = started.elapsed();
-            stats.recomputed = exact_vectors.len();
-            sq8::apply_recomputed(&mut candidates, queries, &exact_vectors);
-        }
+        let uncertain = sq8::select_uncertain_ids(&candidates, plan.limit, opts);
+        // Keep enough runners-up to refill K even if every selected vector
+        // drops. Exact scores may also promote IDs outside this short list.
+        let keep = limit.saturating_add(uncertain.len());
         let hits = candidates
             .into_iter()
             .map(|mut pool| {
-                pool.truncate(limit);
+                pool.truncate(keep);
                 pool.into_iter()
                     .map(|c| super::RecallHit {
                         id: c.id.to_owned(),
@@ -862,7 +878,7 @@ impl VectorRows {
                     .collect()
             })
             .collect();
-        Ok((hits, stats))
+        ScoredBatch { hits, uncertain }
     }
 }
 

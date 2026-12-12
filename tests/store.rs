@@ -674,6 +674,52 @@ fn legacy_and_explicit_turns_share_context_and_coordinate_validation() {
 }
 
 #[test]
+fn tag_filtered_keywords_only_inherit_entities_from_matching_turns() -> memoryh::Result<()> {
+    use memoryh::{MemoryFilter, MemoryMeta};
+    let dir = tempdir()?;
+    let options = Options {
+        segment_bytes: 64,
+        ..Default::default()
+    };
+    let mut store = Store::open(dir.path(), options.clone())?;
+    for (n, tag, entity) in [
+        (1, "public", "Orchid"),
+        (2, "private", "Redwoods"),
+        (3, "public", ""),
+    ] {
+        let id = format!("D:{n}");
+        let m = memory(&id, &id, "a walk").with_metadata(MemoryMeta {
+            tags: vec![tag.into()],
+            entities: vec![entity.into()],
+            ..Default::default()
+        });
+        store.apply(&[Mutation::Put(m)])?;
+    }
+    drop(store);
+    let shared = Store::open(dir.path(), options)?.into_shared();
+    let visible = MemoryFilter {
+        tags: vec!["public".into()],
+        ..Default::default()
+    };
+    let matches = |text, filter| -> memoryh::Result<bool> {
+        let hits = shared.retrieve_filtered(
+            &[Query {
+                text,
+                embedding: None,
+            }],
+            &SearchOptions::default(),
+            SearchMethod::Keywords,
+            filter,
+        )?;
+        Ok(hits.iter().any(|r| r.memory.id == "D:3"))
+    };
+    assert!(!matches("Redwoods", &visible)?);
+    assert!(matches("Orchid", &visible)?);
+    assert!(matches("Redwoods", &MemoryFilter::default())?);
+    Ok(())
+}
+
+#[test]
 fn scoped_turns_survive_compaction_archival_and_wal_recovery() {
     use memoryh::{MemoryFilter, MemoryMeta, PrefixLeaf, TreeLayout};
     let temp = tempdir().unwrap();

@@ -5,6 +5,8 @@ pub(crate) mod forward;
 mod fusion;
 pub use filter::MemoryFilter;
 mod numbers;
+#[cfg(feature = "engine")]
+mod refine;
 mod rows;
 #[cfg(feature = "engine")]
 pub(crate) mod scann;
@@ -122,6 +124,8 @@ pub(crate) struct RetrievalIndex {
     vector_ids: numbers::VectorIds,
     #[cfg(feature = "engine")]
     user_turns: filter::Bitmap,
+    #[cfg(feature = "engine")]
+    changed_context: im::HashSet<Arc<str>>,
     lexicon: im::HashMap<Arc<str>, u64>,
     postings: im::HashMap<u64, PostingList>,
     names: numbers::DocNames,
@@ -195,7 +199,7 @@ impl RetrievalIndex {
             embedding,
             None,
             None,
-            PreparedText::new(key, body),
+            PreparedText::new(key, body, None),
         )
     }
 
@@ -298,6 +302,8 @@ impl RetrievalIndex {
     }
 
     pub(crate) fn document_key(&self, id: &str) -> Option<&str> {
+        #[cfg(test)]
+        tests::KEY_LOOKUPS.set(tests::KEY_LOOKUPS.get() + 1);
         self.document(id).map(|d| d.key)
     }
     pub(crate) fn set_facets(
@@ -389,18 +395,34 @@ impl RetrievalIndex {
     }
 
     fn set_context(&mut self, key: &str, doc: u64, entry: Option<Vec<String>>) {
-        self.context.set(key, doc, entry, |n, term| {
-            let doc = Self::find_document(
-                &self.documents,
-                &self.frozen_docs,
-                &self.names,
-                &self.names[&n],
-            )
-            .expect("live context document");
+        for (n, names) in self.context.set(key, doc, entry) {
+            self.refresh_context(n, &names);
+        }
+    }
+
+    fn refresh_context(&mut self, n: u64, names: &[String]) {
+        let doc = Self::find_document(
+            &self.documents,
+            &self.frozen_docs,
+            &self.names,
+            &self.names[&n],
+        )
+        .expect("live context document");
+        #[cfg(feature = "engine")]
+        if let Some(row) = doc.vector
+            && self.vectors.is_compact(row)
+        {
+            if doc.context_signature != context::signature(names) {
+                self.changed_context
+                    .insert(self.names.shared(n).unwrap().clone());
+            } else {
+                self.changed_context.remove(&self.names[&n]);
+            }
+        }
+        self.context.refresh(n, names, doc.len, |term| {
             self.lexicon
                 .get(term)
                 .is_none_or(|id| doc.terms.binary_search(id).is_err())
-                .then_some(doc.len)
         });
     }
 
@@ -422,6 +444,8 @@ impl RetrievalIndex {
             self.user_turns.set(number, false);
             if let Some(row) = vector {
                 self.vector_ids.remove(&row);
+                #[cfg(feature = "engine")]
+                self.changed_context.remove(id);
                 self.vectors.remove(row);
                 self.vector_generation += 1;
             }
@@ -477,8 +501,9 @@ impl RetrievalIndex {
         filter: &MemoryFilter,
     ) -> Result<Vec<String>> {
         let restricted = self.facets.restricts(filter);
+        let selected = self.facets.sparse_docs(filter, self.count);
         Ok(self
-            .lexical_scores_matching(text, limit, |n| {
+            .lexical_scores_matching(text, limit, selected.as_deref(), |n| {
                 !restricted || self.facets.contains(n, filter)
             })?
             .into_iter()
@@ -488,16 +513,17 @@ impl RetrievalIndex {
 
     #[cfg(test)]
     fn lexical_scores(&self, text: &str, limit: usize) -> Result<Vec<(&str, f64)>> {
-        self.lexical_scores_matching(text, limit, |_| true)
+        self.lexical_scores_matching(text, limit, None, |_| true)
     }
 
     fn lexical_scores_matching(
         &self,
         text: &str,
         limit: usize,
+        selected: Option<&[u64]>,
         include: impl Fn(u64) -> bool,
     ) -> Result<Vec<(&str, f64)>> {
-        if self.total_terms == 0 || limit == 0 {
+        if self.total_terms == 0 || limit == 0 || selected.is_some_and(<[u64]>::is_empty) {
             return Ok(Vec::new());
         }
         let count = self.count as f64;
@@ -528,7 +554,15 @@ impl RetrievalIndex {
                 idf,
             });
         }
-        let scores = if query_terms.iter().any(|t| {
+        let scores = if let Some(docs) = selected.filter(|docs| {
+            // A handful of binary searches beats scanning a large posting.
+            // For short terms keep the ordinary sequential path.
+            query_terms.iter().any(|t| {
+                t.body.map_or(0, |p| p.live) + t.inherited.map_or(0, |p| p.len()) > docs.len() * 32
+            })
+        }) {
+            block_max::score_selected(&query_terms, docs, average_len, include)
+        } else if query_terms.iter().any(|t| {
             t.body
                 .and_then(|p| p.frozen.as_ref())
                 .is_some_and(|r| r.total >= 2048)
@@ -544,9 +578,8 @@ impl RetrievalIndex {
             {
                 for (&number, &len) in inherited.into_iter().flatten() {
                     if include(number) {
-                        let len = len as f64;
                         *scores.entry(number).or_insert(0.0) +=
-                            0.25 * idf * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * len / average_len));
+                            block_max::inherited_score(idf, len, average_len);
                     }
                 }
                 let Some(postings) = postings else { continue };
@@ -561,10 +594,8 @@ impl RetrievalIndex {
                     if !include(posting.doc) {
                         continue;
                     }
-                    let frequency = f64::from(posting.frequency);
-                    let len = f64::from(posting.length);
-                    let score = idf * (frequency * 2.2)
-                        / (frequency + 1.2 * (0.25 + 0.75 * len / average_len));
+                    let score =
+                        block_max::bm25(idf, posting.frequency, posting.length, average_len);
                     *scores.entry(posting.doc).or_insert(0.0) += score;
                 }
             }
@@ -657,7 +688,7 @@ impl RetrievalIndex {
         base: &ScannBase,
         filter: &MemoryFilter,
         recompute_opts: RecomputeOptions,
-        mut recompute: impl FnMut(&[&str]) -> Result<HashMap<String, Arc<Vec<f32>>>> + Send,
+        recompute: impl FnMut(&[&str]) -> Result<HashMap<String, Arc<Vec<f32>>>>,
     ) -> Result<RecallPool> {
         use std::collections::BTreeSet;
         use std::time::Instant;
@@ -671,15 +702,24 @@ impl RetrievalIndex {
             ));
         }
         let restricted = self.facets.restricts(filter);
+        let selected = self.facets.sparse_docs(filter, self.count);
+        let plan = refine::Refinement {
+            limit: lib.options.vector_limit,
+            options: recompute_opts,
+            changed: &self.changed_context,
+        };
         let (keywords, semantic) = rayon::join(
             || {
                 queries
                     .par_iter()
                     .map(|q| {
                         Ok(self
-                            .lexical_scores_matching(q.text, lib.options.keyword_limit, |n| {
-                                !restricted || self.facets.contains(n, filter)
-                            })?
+                            .lexical_scores_matching(
+                                q.text,
+                                lib.options.keyword_limit,
+                                selected.as_deref(),
+                                |n| !restricted || self.facets.contains(n, filter),
+                            )?
                             .into_iter()
                             .map(|(id, score)| RecallHit {
                                 id: id.to_owned(),
@@ -691,44 +731,24 @@ impl RetrievalIndex {
             },
             || {
                 let now = Instant::now();
-                let (scored, stats) = if vectors.is_empty() {
-                    (Vec::new(), rows::RecomputeStats::default())
-                } else if restricted {
-                    self.filtered_vector_hits(
-                        &vectors,
-                        lib.options,
-                        base,
-                        filter,
-                        recompute_opts,
-                        &mut recompute,
-                    )?
-                } else {
-                    base.search_batch_with_recompute(
-                        self,
-                        &vectors,
-                        lib.options,
-                        recompute_opts,
-                        &mut recompute,
-                    )?
-                };
-                let mut scored = scored.into_iter();
-                let hits: Vec<_> = queries
-                    .iter()
-                    .map(|q| {
-                        if q.embedding.is_some() {
-                            scored.next().unwrap()
-                        } else {
-                            Vec::new()
-                        }
-                    })
-                    .collect();
-                Ok::<_, Error>((hits, stats, now.elapsed()))
+                let batch = self.vector_hits(&vectors, lib.options, base, filter, plan)?;
+                Ok::<_, Error>((batch, now.elapsed()))
             },
         );
-        let (semantic, stats, vector_time) = semantic?;
+        let keywords = keywords?;
+        let (batch, scan_time) = semantic?;
+        let now = Instant::now();
+        let (scored, stats) = plan.finish(batch, &vectors, &keywords, recompute)?;
+        let vector_time = scan_time + now.elapsed();
+        let mut scored = scored.into_iter();
+        let semantic = queries.iter().map(|q| {
+            q.embedding
+                .map(|_| scored.next().expect("one lane per vector"))
+                .unwrap_or_default()
+        });
         let mut ids = BTreeSet::new();
         let mut lanes = Vec::with_capacity(queries.len());
-        for (vector, keyword) in semantic.into_iter().zip(keywords?) {
+        for (vector, keyword) in semantic.zip(keywords) {
             let lane = VariantRecall { vector, keyword };
             ids.extend(
                 lane.vector
@@ -748,34 +768,42 @@ impl RetrievalIndex {
     }
 
     #[cfg(feature = "engine")]
-    fn filtered_vector_hits(
+    fn vector_hits(
         &self,
         queries: &[&[f32]],
         opts: scann::RecallOptions,
         base: &ScannBase,
         filter: &MemoryFilter,
-        recompute_opts: RecomputeOptions,
-        mut recompute: impl FnMut(&[&str]) -> Result<HashMap<String, Arc<Vec<f32>>>>,
-    ) -> Result<(Vec<Vec<RecallHit>>, rows::RecomputeStats)> {
-        let mut scan = |queries: &[&[f32]]| -> Result<_> {
-            let pages = self.facets.vector_pages(self, filter);
-            self.vectors.verify_selected(Some(&pages))?;
-            self.vectors.scores_selected_with_recompute(
-                queries,
-                opts.vector_limit,
-                true,
-                Some(&pages),
-                recompute_opts,
-                |g| self.vector_name(g),
-                &mut recompute,
-            )
+        plan: refine::Refinement<'_>,
+    ) -> Result<refine::ScoredBatch<'_>> {
+        use refine::ScoredBatch;
+        if queries.is_empty() {
+            return Ok(ScoredBatch::default());
+        }
+        let restricted = self.facets.restricts(filter);
+        let scan = |queries: &[&[f32]]| -> Result<_> {
+            let pages = restricted.then(|| self.facets.vector_pages(self, filter));
+            self.vectors.verify_selected(pages.as_ref())?;
+            Ok(self
+                .vectors
+                .score_for_refinement(queries, true, pages.as_ref(), plan, |g| self.vector_name(g)))
         };
         if !base.partitioned_for(self, opts) {
             return scan(queries);
         }
+        let opts = scann::RecallOptions {
+            vector_limit: plan.scan_limit(),
+            ..opts
+        };
+        if !restricted {
+            return Ok(ScoredBatch {
+                hits: base.search_batch(self, queries, opts)?,
+                ..Default::default()
+            });
+        }
         let live = self.vector_ids.len();
         let matches = self.facets.matching_vectors(self, filter);
-        if matches < live.div_ceil(4) {
+        if matches == 0 || matches < live.div_ceil(4) {
             return scan(queries);
         }
         let target = opts.vector_limit.min(matches);
@@ -797,16 +825,16 @@ impl RetrievalIndex {
             }
         }
         // Only queries whose probed partitions missed the tenant need a bitmap scan.
-        let mut stats = rows::RecomputeStats::default();
+        let mut uncertain = Vec::new();
         if !underfilled.is_empty() {
             let missing: Vec<_> = underfilled.iter().map(|&i| queries[i]).collect();
-            let (rescanned, scan_stats) = scan(&missing)?;
-            stats = scan_stats;
-            for (i, full) in underfilled.into_iter().zip(rescanned) {
+            let rescanned = scan(&missing)?;
+            uncertain = rescanned.uncertain;
+            for (i, full) in underfilled.into_iter().zip(rescanned.hits) {
                 hits[i] = full;
             }
         }
-        Ok((hits, stats))
+        Ok(ScoredBatch { hits, uncertain })
     }
 
     fn tree(&self, layout: &TreeLayout, filter: &MemoryFilter) -> Arc<Tree> {
@@ -864,8 +892,12 @@ impl RetrievalIndex {
         let question = queries
             .first()
             .ok_or_else(|| Error::InvalidQuery("missing question".into()))?;
+        let mut lexical = std::borrow::Cow::Borrowed(self);
+        if !filter.tags.is_empty() && queries.iter().any(|q| !q.text.is_empty()) {
+            lexical = Self::visible_context(lexical, filter);
+        }
         if method == SearchMethod::Keywords {
-            return self.lexical_filtered(question.text, options.top_k, filter);
+            return lexical.lexical_filtered(question.text, options.top_k, filter);
         }
         if options.beam_width == 0 {
             return Err(Error::InvalidQuery("beam width must be positive".into()));
@@ -913,7 +945,7 @@ impl RetrievalIndex {
             };
             parts.push((
                 fuse(
-                    &self.lexical_filtered(query.text, limit, filter)?,
+                    &lexical.lexical_filtered(query.text, limit, filter)?,
                     &hits,
                     limit,
                 ),

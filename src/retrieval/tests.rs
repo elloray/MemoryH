@@ -2,9 +2,143 @@
 use super::scann::ScannVectors;
 use super::*;
 
+thread_local! {
+    pub(super) static KEY_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 mod context_tests {
     use super::*;
     use crate::{Memory, Mutation, Options, Store};
+
+    #[test]
+    fn sparse_context_filters_only_resolve_nearby_turns() {
+        let mut index = RetrievalIndex::default();
+        for n in 0..1024 {
+            let id = format!("D:{n}");
+            let picked = matches!(n, 1 | 500 | 1000);
+            index.insert(&id, &id, if picked { "bread" } else { "Barbara" }, None);
+            index.set_facets(
+                &id,
+                &id,
+                "",
+                Some(&crate::MemoryMeta {
+                    tags: if picked {
+                        vec!["rare".into(), "all".into()]
+                    } else {
+                        vec!["all".into()]
+                    },
+                    timestamp_ms: Some(if picked { 1 } else { 2 }),
+                    ..Default::default()
+                }),
+            );
+        }
+        let mut filter = MemoryFilter {
+            tags: vec!["all".into(), "absent".into()],
+            ..Default::default()
+        };
+        KEY_LOOKUPS.set(0);
+        let empty = RetrievalIndex::visible_context(std::borrow::Cow::Borrowed(&index), &filter);
+        assert!(matches!(empty, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(KEY_LOOKUPS.get(), 0);
+        filter.tags[1] = "rare".into();
+        let check = |view: &RetrievalIndex| {
+            let count = KEY_LOOKUPS.get();
+            assert!(
+                count <= 3 * (context::MAX_DISTANCE + 2) as usize,
+                "resolved {count} keys"
+            );
+            for id in ["D:1", "D:500", "D:1000"] {
+                assert!(view.context.sessions.context(id).is_empty());
+                assert!(!index.context.sessions.context(id).is_empty());
+            }
+        };
+        KEY_LOOKUPS.set(0);
+        check(&RetrievalIndex::visible_context(
+            std::borrow::Cow::Borrowed(&index),
+            &filter,
+        ));
+        #[cfg(feature = "engine")]
+        {
+            KEY_LOOKUPS.set(0);
+            check(&index.for_query(&crate::engine::QueryContext {
+                as_of_ms: Some(1),
+                ..Default::default()
+            }));
+        }
+    }
+
+    #[test]
+    fn dense_postings_can_have_a_sparse_intersection_of_session_turns() {
+        let mut index = RetrievalIndex::default();
+        for n in 0..1024 {
+            let id = format!("D:{n}");
+            let picked = matches!(n, 1 | 501 | 1001);
+            let mut tags = vec![if n % 2 == 0 { "even" } else { "odd" }.to_owned()];
+            if picked {
+                tags.push("even".into());
+            } else {
+                tags.push("ordinary".into());
+            }
+            let body = if n % 4 == 0 { "Barbara" } else { "bread" };
+            index.insert(&id, &id, body, None);
+            index.set_facets(
+                &id,
+                &id,
+                "",
+                Some(&crate::MemoryMeta {
+                    tags,
+                    timestamp_ms: Some(if picked { 1 } else { 2 }),
+                    ..Default::default()
+                }),
+            );
+            // Undated, non-session records keep the overall visible count high.
+            let note = format!("note{n}");
+            index.insert(&note, &note, "bread", None);
+        }
+        let check = |view: &RetrievalIndex| {
+            let count = KEY_LOOKUPS.get();
+            assert!(count <= 6, "resolved {count} keys for three visible turns");
+            for id in ["D:1", "D:501", "D:1001"] {
+                assert!(view.context.sessions.context(id).is_empty());
+                assert!(!index.context.sessions.context(id).is_empty());
+            }
+        };
+        let mut filter = MemoryFilter {
+            tags: vec!["even".into(), "odd".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            index
+                .facets
+                .sparse_docs(&filter, index.count)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            index.lexical_filtered("bread", 10, &filter).unwrap().len(),
+            3
+        );
+        KEY_LOOKUPS.set(0);
+        check(&RetrievalIndex::visible_context(
+            std::borrow::Cow::Borrowed(&index),
+            &filter,
+        ));
+        filter.tags.push("ordinary".into());
+        assert_eq!(index.facets.sparse_docs(&filter, index.count), Some(vec![]));
+        KEY_LOOKUPS.set(0);
+        let empty = RetrievalIndex::visible_context(std::borrow::Cow::Borrowed(&index), &filter);
+        assert!(matches!(empty, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(KEY_LOOKUPS.get(), 0);
+        #[cfg(feature = "engine")]
+        {
+            KEY_LOOKUPS.set(0);
+            check(&index.for_query(&crate::engine::QueryContext {
+                as_of_ms: Some(1),
+                ..Default::default()
+            }));
+        }
+    }
 
     fn put(id: &str, key: &str, body: &str) -> Mutation {
         Mutation::Put(Memory {
@@ -14,6 +148,117 @@ mod context_tests {
             body: body.into(),
             source: "2023-06-01".into(),
         })
+    }
+
+    #[test]
+    #[cfg(feature = "engine")]
+    fn scoped_sessions_and_vector_masks_match_a_visible_only_rebuild() {
+        use crate::engine::{QueryContext, session_date};
+        let day = session_date("2025-01-02").unwrap();
+        let start = day.midnight().assume_utc().unix_timestamp() * 1000;
+        let mut index = RetrievalIndex::default();
+        let mut rows = Vec::new();
+        for n in 0..320 {
+            let id = format!("D:{n}");
+            let mut tags = vec![];
+            if n % 79 == 11 {
+                tags.push("rare".into());
+            }
+            if n % 13 != 0 {
+                tags.push("common".into());
+            }
+            let meta = crate::MemoryMeta {
+                namespace: (n % 5 == 0).then(|| "blue".into()),
+                tags,
+                timestamp_ms: (n % 11 != 0).then_some(start + n),
+                ..Default::default()
+            };
+            let key = crate::metadata::index_key(&id, Some(&meta)).into_owned();
+            let body = if n % 3 == 0 {
+                format!("Name{n}")
+            } else {
+                "bread".into()
+            };
+            index.insert(&id, &key, &body, (n % 7 != 0).then(|| vec![1., 0.]));
+            index.set_facets(&id, &id, "", Some(&meta));
+            rows.push((id, key, meta));
+        }
+        for n in [1, 21, 100, 301] {
+            index.remove(&format!("D:{n}"));
+        }
+        for offset in [-1, 1, 153, 318, 321] {
+            for tags in [vec![], vec!["common"], vec!["rare"], vec!["common", "rare"]] {
+                for namespace in [None, Some("blue".to_owned())] {
+                    let mut q = QueryContext {
+                        as_of_ms: Some(start + offset),
+                        filter: MemoryFilter {
+                            namespace,
+                            tags: tags.iter().map(|t| t.to_string()).collect(),
+                        },
+                        ..Default::default()
+                    };
+                    q.session_dates
+                        .insert("D:11".into(), day.next_day().unwrap());
+                    let view = index.for_query(&q);
+                    let mut expected = context::SessionAnchors::default();
+                    let mut visible_keys = Vec::new();
+                    let mut count = 0;
+                    let pages = view.facets.vector_pages(&view, &q.filter);
+                    for (id, key, meta) in &rows {
+                        let Some(doc) = index.document(id) else {
+                            continue;
+                        };
+                        let visible = q.filter.matches(Some(meta))
+                            && q.visible_time(id, index.record_time(id));
+                        assert_eq!(view.matches_filter(id, &q.filter), visible);
+                        if let Some(row) = doc.vector {
+                            let row = row - 1;
+                            assert_eq!(
+                                pages
+                                    .get(&(row / 128))
+                                    .is_some_and(|p| p & (1 << (row % 128)) != 0),
+                                visible
+                            );
+                            count += usize::from(visible);
+                        }
+                        if visible {
+                            expected.set(
+                                key,
+                                doc.number,
+                                Some(index.context.sessions.anchors(key, doc.number).to_vec()),
+                            );
+                            visible_keys.push(key);
+                        }
+                    }
+                    assert_eq!(view.facets.matching_vectors(&view, &q.filter), count);
+                    for key in visible_keys {
+                        assert_eq!(
+                            view.context.sessions.context(key),
+                            expected.context(key),
+                            "{key} at {offset} with {:?}",
+                            q.filter
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn host_dictionaries_keep_order_and_only_session_anchors_are_retained() {
+        let mut meta = crate::MemoryMeta {
+            entities: (0..256).map(|i| format!("name{i}")).collect(),
+            ..Default::default()
+        };
+        meta.entities.extend([" ".into(), "name0".into()]);
+        let expected = (244..256)
+            .rev()
+            .map(|i| format!("name{i}"))
+            .collect::<Vec<_>>();
+        let turn = PreparedText::new("A:1", "I met Alice", Some(&meta));
+        assert_eq!(turn.anchors, expected);
+        let note = PreparedText::new("profile", "I met Alice", Some(&meta));
+        assert!(note.anchors.is_empty());
     }
 
     #[test]
@@ -163,7 +408,7 @@ mod lexical_tests {
         );
         let personal = |index: &RetrievalIndex| {
             index
-                .lexical_scores_matching("studio", 1, |n| index.user_turns.has(n))
+                .lexical_scores_matching("studio", 1, None, |n| index.user_turns.has(n))
                 .unwrap()
                 .into_iter()
                 .map(|(id, _)| id.to_owned())
@@ -189,6 +434,198 @@ mod lexical_tests {
 #[cfg(all(test, feature = "engine"))]
 mod candidate_tests {
     use super::*;
+
+    #[test]
+    fn stale_context_competes_by_relevance_without_displacing_the_sq8_boundary() -> Result<()> {
+        use crate::{Memory, Mutation, Options, Store, VectorStorage};
+        let dir = tempfile::tempdir()?;
+        let options = Options {
+            vector_storage: VectorStorage::CompactSq8,
+            segment_bytes: 64,
+            ..Default::default()
+        };
+        let mut store = Store::open(dir.path(), options.clone())?;
+        let put = |id: &str, body: &str| {
+            Mutation::Put(Memory {
+                id: id.into(),
+                key: id.into(),
+                body: body.into(),
+                ..Default::default()
+            })
+        };
+        let old = [0., 1.];
+        let near = [0.8, 0.6];
+        let mut edits = Vec::new();
+        for session in ["A", "B"] {
+            let first = format!("{session}:1");
+            let mut turns = vec![put(&first, "Barbara")];
+            for n in 2..=17 {
+                let id = format!("{session}:{n}");
+                turns.push(put(
+                    &id,
+                    if id == "A:2" {
+                        "unique bakery"
+                    } else {
+                        "bakery"
+                    },
+                ));
+            }
+            store.apply_with_embeddings(&turns, &vec![Some(&old[..]); turns.len()])?;
+            edits.push(Mutation::Retract {
+                key: first.clone(),
+                expected_id: first,
+            });
+        }
+        let stable = (0..20)
+            .map(|i| put(&format!("v{i:02}"), "music"))
+            .collect::<Vec<_>>();
+        store.apply_with_embeddings(&stable, &vec![Some(&near[..]); stable.len()])?;
+        store.apply(&edits)?;
+        drop(store);
+
+        let store = Store::open(dir.path(), options)?;
+        let index = &store.index.retrieval;
+        assert_eq!(index.changed_context.len(), 32);
+        let lib = ScannLibrary::load(
+            &ScannLibrary::default_path(),
+            scann::RecallOptions {
+                vector_limit: 2,
+                ..Default::default()
+            },
+        )?;
+        let base = ScannBase::build(&lib, index)?;
+        let run = |text, max_recompute| -> Result<_> {
+            let mut requested = Vec::new();
+            let pool = index.candidates_with_recompute(
+                &[
+                    Query {
+                        text,
+                        embedding: Some(&[1., 0.]),
+                    },
+                    Query {
+                        text,
+                        embedding: Some(&[1., 0.]),
+                    },
+                ],
+                &lib,
+                &base,
+                &MemoryFilter::default(),
+                RecomputeOptions {
+                    max_recompute,
+                    ..Default::default()
+                },
+                |ids| {
+                    requested.extend(ids.iter().map(|s| s.to_string()));
+                    Ok(ids
+                        .iter()
+                        .map(|&id| {
+                            let v = if id == "A:2" {
+                                [1., 0.]
+                            } else if id.starts_with('v') {
+                                near
+                            } else {
+                                old
+                            };
+                            (id.to_owned(), Arc::new(v.to_vec()))
+                        })
+                        .collect())
+                },
+            )?;
+            assert_eq!(pool.recomputed_vectors, requested.len());
+            assert_eq!(
+                requested.iter().collect::<HashSet<_>>().len(),
+                requested.len()
+            );
+            assert!(requested.len() <= max_recompute);
+            Ok((pool, requested))
+        };
+        let (_, unrelated) = run("music", 16)?;
+        assert_eq!(unrelated.len(), 16);
+        assert!(
+            unrelated.iter().all(|id| id.starts_with('v')),
+            "{unrelated:?}"
+        );
+        let (mixed, requested) = run("unique bakery", 16)?;
+        assert!(requested.iter().filter(|id| id.starts_with('v')).count() >= 12);
+        assert!(mixed.lanes.iter().all(|lane| lane.vector[0].id == "A:2"));
+        assert_eq!(run("unique", 1)?.1, ["A:2"]);
+        assert!(run("unique", 0)?.1.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the native ScaNN shared library"]
+    fn partitioned_context_refinement_refills_a_demoted_top_hit() -> Result<()> {
+        use crate::{Memory, Mutation, Options, Store, VectorStorage};
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(
+            dir.path(),
+            Options::default().with_vector_storage(VectorStorage::CompactSq8),
+        )?;
+        let put = |id: &str, body: &str| {
+            Mutation::Put(Memory {
+                id: id.into(),
+                key: id.into(),
+                body: body.into(),
+                ..Default::default()
+            })
+        };
+        store.apply_with_embeddings(
+            &[
+                put("D:1", "Barbara"),
+                put("D:2", "bread"),
+                put("rival", "music"),
+            ],
+            &[None, Some(&[1., 0.]), Some(&[0.8, 0.6])],
+        )?;
+        let ops: Vec<_> = (0..19998).map(|i| put(&format!("v{i}"), "note")).collect();
+        let rows: Vec<_> = (0..ops.len())
+            .map(|i| {
+                let angle = 1.0 + 4.0 * i as f32 / ops.len() as f32;
+                [angle.cos(), angle.sin()]
+            })
+            .collect();
+        store.apply_with_embeddings(
+            &ops,
+            &rows.iter().map(|v| Some(v.as_slice())).collect::<Vec<_>>(),
+        )?;
+        store.apply(&[Mutation::Retract {
+            key: "D:1".into(),
+            expected_id: "D:1".into(),
+        }])?;
+        let index = &store.index.retrieval;
+        let lib = ScannLibrary::load(
+            &ScannLibrary::default_path(),
+            scann::RecallOptions {
+                vector_limit: 1,
+                partitions_to_search: Some(1000),
+                ..Default::default()
+            },
+        )?;
+        let base = ScannBase::build(&lib, index)?;
+        assert!(base.partitioned_for(index, lib.options));
+        let query = Query {
+            text: "",
+            embedding: Some(&[1., 0.]),
+        };
+        let hits = index.candidates_with_recompute(
+            &[query],
+            &lib,
+            &base,
+            &MemoryFilter::default(),
+            RecomputeOptions {
+                max_recompute: 1,
+                ..Default::default()
+            },
+            |ids| {
+                assert_eq!(ids, ["D:2"]);
+                Ok(HashMap::from([("D:2".into(), Arc::new(vec![-1., 0.]))]))
+            },
+        )?;
+        assert_eq!(hits.recomputed_vectors, 1);
+        assert_eq!(hits.lanes[0].vector[0].id, "rival");
+        Ok(())
+    }
 
     #[test]
     #[ignore = "hot exact-search comparison with the native ScaNN library"]

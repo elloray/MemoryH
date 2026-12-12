@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use super::{SEGMENTER, normalized_text, tokenize};
 
-const MAX_DISTANCE: u64 = 16;
+pub(super) const MAX_DISTANCE: u64 = 16;
 const WINDOW: usize = 8;
-const LIMIT: usize = 12;
+pub(super) const LIMIT: usize = 12;
 
 pub(crate) struct ParsedTurn<'a> {
     pub session: &'a str,
@@ -210,14 +210,19 @@ impl SessionAnchors {
     pub(crate) fn format_envelope<'a>(
         &self,
         m: &'a crate::Memory,
-        index_body: impl FnOnce(&'a str) -> crate::Result<std::borrow::Cow<'a, str>>,
+        index_body: impl for<'b> FnOnce(&'b str) -> crate::Result<std::borrow::Cow<'b, str>>,
     ) -> crate::Result<std::borrow::Cow<'a, str>> {
-        let body = index_body(&m.body)?;
-        if turn(&m.key).is_none() {
+        use std::borrow::Cow;
+        let body = match m.evidence_body() {
+            Cow::Borrowed(text) => index_body(text)?,
+            Cow::Owned(text) => Cow::Owned(index_body(&text)?.into_owned()),
+        };
+        let key = m.index_key();
+        if turn(&key).is_none() {
             return Ok(body);
         }
-        let names = self.context(&m.key);
-        let date = crate::engine::session_date(&m.source);
+        let names = self.context(&key);
+        let date = m.session_day();
         let mut header = Vec::new();
         if let Some(date) = date {
             header.push(format!("Date: {date}"));
@@ -243,30 +248,13 @@ impl SessionAnchors {
             Mutation::Put(m) | Mutation::Replace { memory: m, .. } => m,
             Mutation::Retract { .. } => return Ok(None),
         };
-        let body = if let Some(role) = m.meta.as_ref().and_then(|meta| meta.role.as_deref()) {
-            let decorated = format!("{role}: {}", crate::engine::role_body(&m.body).1);
-            std::borrow::Cow::Owned(index_body(&decorated)?.into_owned())
-        } else {
-            index_body(&m.body)?
-        };
+        // Publish this turn only after constructing its input from earlier turns.
+        let input = self.format_envelope(m, index_body)?;
         let key = m.index_key();
-        if turn(&key).is_none() {
-            return Ok(Some(body));
+        if turn(&key).is_some() {
+            self.set(&key, u64::MAX, Some(anchors.to_vec()));
         }
-        let names = self.context(&key);
-        let date = m.session_day();
-        self.set(&key, u64::MAX, Some(anchors.to_vec()));
-        let mut header = Vec::new();
-        if let Some(date) = date {
-            header.push(format!("Date: {date}"));
-        }
-        if !names.is_empty() {
-            header.push(format!("Session context: {}", names.join(", ")));
-        }
-        if header.is_empty() {
-            return Ok(Some(body));
-        }
-        Ok(Some(format!("[{}]\n{body}", header.join(" | ")).into()))
+        Ok(Some(input))
     }
 
     pub(crate) fn context(&self, key: &str) -> Vec<String> {
@@ -282,35 +270,33 @@ impl SessionAnchors {
         let Some((session, n, _)) = turn(key) else {
             return;
         };
-        let rows = self.0.entry(session.to_owned()).or_default();
-        let pos = (n, doc);
-        match entry {
-            Some(names) => {
-                rows.insert(pos, Arc::new(names));
-            }
-            None => {
-                rows.remove(&pos);
-            }
-        }
-        if rows.is_empty() {
-            self.0.remove(session);
+        if let Some(names) = entry {
+            self.0
+                .entry(session.to_owned())
+                .or_default()
+                .insert((n, doc), Arc::new(names));
+        } else {
+            self.remove(session, n, doc);
         }
     }
 
-    fn affected(&self, session: &str, n: u64) -> Vec<(u64, BTreeSet<String>)> {
+    pub(super) fn remove(&mut self, session: &str, n: u64, doc: u64) {
+        if let Some(rows) = self.0.get_mut(session) {
+            rows.remove(&(n, doc));
+            if rows.is_empty() {
+                self.0.remove(session);
+            }
+        }
+    }
+
+    fn affected(&self, session: &str, n: u64) -> Vec<(u64, Vec<String>)> {
         self.0
             .get(session)
             .into_iter()
             .flat_map(|rows| {
                 rows.range((n, 0)..)
                     .take_while(move |((seq, _), _)| seq.saturating_sub(n) <= MAX_DISTANCE)
-                    .map(|((seq, doc), _)| {
-                        let text = normalized_text(&preceding(rows, *seq).join(" ")).into_owned();
-                        (
-                            *doc,
-                            tokenize(&text).into_iter().map(str::to_owned).collect(),
-                        )
-                    })
+                    .map(|((seq, doc), _)| (*doc, preceding(rows, *seq)))
             })
             .collect()
     }
@@ -352,45 +338,65 @@ fn preceding(rows: &Session, n: u64) -> Vec<String> {
 #[derive(Clone, Default)]
 pub(crate) struct ContextIndex {
     pub(crate) sessions: SessionAnchors,
+    pub(super) turns: super::filter::Bitmap,
+    pub(super) producers: super::filter::Bitmap,
     pub(crate) postings: im::HashMap<String, im::OrdMap<u64, usize>>,
     inherited: im::HashMap<u64, Vec<String>>,
 }
 
 impl ContextIndex {
-    pub(crate) fn set(
+    pub(super) fn set(
         &mut self,
         key: &str,
         doc: u64,
         entry: Option<Vec<String>>,
-        weight: impl Fn(u64, &str) -> Option<usize>,
-    ) {
+    ) -> Vec<(u64, Vec<String>)> {
         let Some((session, n, _)) = turn(key) else {
-            return;
+            return Vec::new();
         };
-        // Only a short forward range can change when an anchor is corrected,
-        // withdrawn, or inserted out of chronological order.
-        if let Some(rows) = self.sessions.0.get(session) {
-            for ((_, number), _) in rows
-                .range((n, 0)..)
-                .take_while(|((seq, _), _)| seq.saturating_sub(n) <= MAX_DISTANCE)
-            {
-                for term in self.inherited.remove(number).unwrap_or_default() {
-                    let list = self.postings.get_mut(&term).expect("inherited posting");
-                    list.remove(number);
-                    if list.is_empty() {
-                        self.postings.remove(&term);
-                    }
-                }
-            }
+        self.turns.set(doc, entry.is_some());
+        self.producers
+            .set(doc, entry.as_ref().is_some_and(|names| !names.is_empty()));
+        if entry.is_none() {
+            self.clear(doc);
         }
         self.sessions.set(key, doc, entry);
-        for (doc, terms) in self.sessions.affected(session, n) {
-            for term in terms {
-                if let Some(len) = weight(doc, &term) {
-                    self.inherited.entry(doc).or_default().push(term.clone());
-                    self.postings.entry(term).or_default().insert(doc, len);
-                }
+        self.sessions.affected(session, n)
+    }
+
+    fn clear(&mut self, doc: u64) {
+        for term in self.inherited.remove(&doc).unwrap_or_default() {
+            let list = self.postings.get_mut(&term).expect("inherited posting");
+            list.remove(&doc);
+            if list.is_empty() {
+                self.postings.remove(&term);
             }
+        }
+    }
+
+    pub(super) fn refresh(
+        &mut self,
+        doc: u64,
+        names: &[String],
+        len: usize,
+        keep: impl Fn(&str) -> bool,
+    ) {
+        self.clear(doc);
+        if names.is_empty() {
+            return;
+        }
+        let text = names.join(" ");
+        let normalized = normalized_text(&text);
+        let terms: BTreeSet<_> = tokenize(&normalized)
+            .into_iter()
+            .filter(|s| keep(s))
+            .collect();
+        for term in terms {
+            self.inherited.entry(doc).or_default().push(term.to_owned());
+            self.postings
+                .entry(term.to_owned())
+                .or_default()
+                .insert(doc, len);
         }
     }
 }

@@ -36,6 +36,93 @@ fn derived_namespace_is_reserved_for_all_original_write_forms() {
 }
 
 #[test]
+fn source_cutoff_precedes_summary_top_k_and_does_not_change_other_queries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path(), Options::default())?;
+    let mut side = Snapshot::default();
+    let mut originals = Vec::new();
+    let today = session_date("2025-01-02").unwrap();
+    let end = today.midnight().assume_utc().unix_timestamp() * 1000;
+    for (name, day, timestamp_ms, vector) in [
+        ("old", "2025-01-01", None, vec![0., 1.]),
+        ("later", "2025-01-02", Some(end + 1), vec![0.8, 0.6]),
+        ("future", "2025-01-03", None, vec![1., 0.]),
+    ] {
+        let id = format!("summary-{name}");
+        let meta = crate::MemoryMeta {
+            timestamp_ms,
+            ..Default::default()
+        };
+        originals.push(Mutation::Put(
+            memory(name, name, day, "coffee").with_metadata(meta.clone()),
+        ));
+        Arc::make_mut(&mut side.index).insert(&id, &id, "coffee", Some(vector));
+        side.insert(Summary {
+            row_bound: None,
+            record: Record {
+                revision: 1,
+                supersedes: None,
+                memory: memory(&id, &id, "", "coffee").with_metadata(meta),
+            },
+            meta: DistilledMeta {
+                entities: vec![],
+                kind: DistilledKind::Preference,
+                domain: FacetDomain::Diet,
+                event_date: None,
+                valid_window: None,
+                topics: vec![],
+                source_ids: vec![(name.into(), name.into())],
+                source_days: vec![Some(session_date(day).unwrap().to_julian_day())],
+                through_revision: 1,
+            },
+        });
+    }
+    store.apply(&originals)?;
+    let lib = ScannLibrary::load(
+        &ScannLibrary::default_path(),
+        crate::retrieval::scann::RecallOptions {
+            vector_limit: 1,
+            keyword_limit: 1,
+            ..Default::default()
+        },
+    )?;
+    let search = |context: QueryContext| -> Result<_> {
+        let mut view = side.clone();
+        let raw = store.index.retrieval.for_query(&context);
+        view.restrict_time(&context, &raw);
+        let q = Query {
+            text: "",
+            embedding: Some(&[1., 0.]),
+        };
+        Ok(view
+            .recall(&[q], &lib, QueryIntent::Lookup, &context, Stage::First)?
+            .top)
+    };
+    assert_eq!(
+        search(QueryContext {
+            as_of_ms: Some(end),
+            ..Default::default()
+        })?,
+        ["summary-old"]
+    );
+    assert_eq!(
+        search(QueryContext {
+            as_of_ms: Some(end + 1),
+            ..Default::default()
+        })?,
+        ["summary-later"]
+    );
+    let mut context = QueryContext {
+        as_of_ms: Some(end),
+        ..Default::default()
+    };
+    context.session_dates.insert("future".into(), today);
+    assert_eq!(search(context)?, ["summary-future"]);
+    assert_eq!(search(QueryContext::default())?, ["summary-future"]);
+    Ok(())
+}
+
+#[test]
 fn grounding_checks_every_quote_version_date_and_window() {
     let rows = vec![
         Record {
@@ -248,7 +335,7 @@ fn calendar_lookup_includes_boundaries_limits_the_extra_lane_and_removes_replace
     }
     for (index, d) in dates.iter().enumerate() {
         let mut ids = vec!["plan-0".into()];
-        calendar.supplement(session_date(d).unwrap(), &mut ids);
+        calendar.supplement(session_date(d).unwrap(), &mut ids, |_| true);
         assert_eq!(ids.len(), if index == 1 || index == 2 { 5 } else { 1 });
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
     }
@@ -256,6 +343,64 @@ fn calendar_lookup_includes_boundaries_limits_the_extra_lane_and_removes_replace
         calendar.update(&format!("plan-{n}"), dates[1], dates[2], false);
     }
     assert!(calendar.0.is_empty());
+}
+
+#[test]
+fn calendar_fills_all_four_places_after_scope_and_time_filters() -> Result<()> {
+    let mut snapshot = Snapshot::default();
+    let day = "2025-01-02";
+    let today = session_date(day).unwrap();
+    for n in 0..10 {
+        let id = format!("p{n}");
+        let meta = crate::MemoryMeta {
+            namespace: Some(if n < 2 { "red" } else { "blue" }.into()),
+            tags: if n == 2 {
+                Vec::new()
+            } else {
+                vec!["music".into()]
+            },
+            ..Default::default()
+        };
+        let index = Arc::make_mut(&mut snapshot.index);
+        index.insert(&id, &id, "piano", None);
+        index.set_facets(&id, &id, "", Some(&meta));
+        snapshot.insert(Summary {
+            row_bound: None,
+            record: Record {
+                revision: 1,
+                supersedes: None,
+                memory: memory(&id, &id, "", "piano").with_metadata(meta),
+            },
+            meta: DistilledMeta {
+                kind: DistilledKind::Foresight,
+                domain: FacetDomain::Other,
+                valid_window: Some((day.into(), day.into())),
+                source_ids: vec![(id.clone(), id)],
+                source_days: vec![Some(today.to_julian_day() + i32::from(n == 3 || n == 4))],
+                through_revision: 1,
+                event_date: None,
+                topics: vec![],
+                entities: vec![],
+            },
+        });
+    }
+    let context = QueryContext {
+        question_date: Some(today),
+        filter: crate::MemoryFilter {
+            namespace: Some("blue".into()),
+            tags: vec!["music".into()],
+        },
+        ..Default::default()
+    };
+    snapshot.restrict_time(&context, &RetrievalIndex::default());
+    let lib = ScannLibrary::load(&ScannLibrary::default_path(), Default::default())?;
+    let query = Query {
+        text: "today",
+        embedding: None,
+    };
+    let plans = snapshot.recall(&[query], &lib, QueryIntent::Lookup, &context, Stage::First)?;
+    assert_eq!(plans.top, ["p5", "p6", "p7", "p8"]);
+    Ok(())
 }
 
 #[test]

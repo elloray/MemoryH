@@ -11,8 +11,6 @@ use std::cmp::Ordering;
 #[cfg(feature = "engine")]
 use std::collections::HashMap;
 use std::collections::BinaryHeap;
-#[cfg(feature = "engine")]
-use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 struct Scale {
@@ -464,31 +462,6 @@ pub(super) fn select_uncertain_ids<'a>(
         .take(opts.max_recompute)
         .map(|(id, _)| id)
         .collect()
-}
-
-#[cfg(feature = "engine")]
-pub(super) fn apply_recomputed(
-    candidates: &mut [Vec<Candidate<'_>>],
-    queries: &[&[f32]],
-    exact_vectors: &HashMap<String, Arc<Vec<f32>>>,
-) {
-    if exact_vectors.is_empty() {
-        return;
-    }
-    for (pool, query) in candidates.iter_mut().zip(queries) {
-        let mut changed = false;
-        for c in pool.iter_mut() {
-            if let Some(vec) = exact_vectors.get(c.id) {
-                c.score = crate::retrieval::dot(query, vec);
-                c.band = 0.0;
-                c.exact = true;
-                changed = true;
-            }
-        }
-        if changed {
-            pool.sort_unstable_by(Candidate::cmp_rank);
-        }
-    }
 }
 
 #[cfg(test)]

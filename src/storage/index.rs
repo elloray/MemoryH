@@ -234,11 +234,9 @@ impl Index {
                         if index_key != key && self.query_heads.is_none() {
                             self.query_heads = Some(self.heads.clone());
                         }
-                        let mut prepared =
-                            text.unwrap_or_else(|| retrieval::PreparedText::new(&index_key, body));
-                        if let Some(meta) = meta {
-                            prepared.add_entities(&meta.entities);
-                        }
+                        let prepared = text.unwrap_or_else(|| {
+                            retrieval::PreparedText::new(&index_key, body, meta.as_deref())
+                        });
                         let (embedding, compact_dim, original) = match entry.embedding {
                             StoredEmbedding::None => (None, None, None),
                             StoredEmbedding::Fp32(raw) => {

@@ -33,7 +33,7 @@ Giving AI agents reliable long-term memory usually means operating **Postgres + 
 | Dimension | Plain Vector DB / Naive RAG | Heavy Cloud Memory Stacks | **MemoryH** |
 | --- | --- | --- | --- |
 | **Deployment** | Separate vector server | Postgres + vector + graph clusters | **Single embedded directory** + built-in `memoryh-mcp` |
-| **Updates & Scope** | Append duplicates or overwrite | Online LLM rewrites lose verbatim text | **Native MVCC** + `namespace / tags` isolation |
+| **Updates & Scope** | Append duplicates or overwrite | Online LLM rewrites lose verbatim text | **Native MVCC** + `namespace / tags` filters |
 | **Recall** | Pure vectors miss names/IDs/pronouns | Summaries drop fine detail | **Entity-inherited BM25 + SQ8/ScaNN + evidence-window rerank** |
 | **Context Cost** | `14K–50K+` tokens of full sessions | Lossy summaries | **4K-budget verbatim `DeliveryBlock`s** with turn provenance |
 
@@ -213,7 +213,7 @@ finally:
     engine.close()
 ```
 
-> **Tip**: Use `<session_id>:<turn_no>` keys (or structured `MemoryMeta`) and `YYYY-MM-DD` source prefixes to automatically enable entity inheritance, temporal cutoffs, neighbor turn expansion, and multi-tenant isolation.
+> Use `<session_id>:<turn_no>` keys or structured session coordinates for entity inheritance and neighboring turns. Engine applies `question_date` (inclusive day) and `as_of_ms` (inclusive instant) to live originals and summary sources. Date-only sources use midnight UTC. To read a superseded or retracted version, use `get_at` with a revision.
 
 ---
 

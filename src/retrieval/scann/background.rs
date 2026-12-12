@@ -100,45 +100,21 @@ impl ScannBase {
         queries: &[&[f32]],
         opts: RecallOptions,
     ) -> Result<Vec<Vec<RecallHit>>> {
-        Ok(self
-            .search_batch_with_recompute(
-                snapshot,
-                queries,
-                opts,
-                crate::retrieval::RecomputeOptions {
-                    max_recompute: 0,
-                    ..Default::default()
-                },
-                |_| Ok(std::collections::HashMap::new()),
-            )?
-            .0)
-    }
-
-    pub(in crate::retrieval) fn search_batch_with_recompute(
-        &self,
-        snapshot: &RetrievalIndex,
-        queries: &[&[f32]],
-        opts: RecallOptions,
-        recompute_opts: crate::retrieval::RecomputeOptions,
-        recompute: impl FnMut(&[&str]) -> Result<std::collections::HashMap<String, Arc<Vec<f32>>>>,
-    ) -> Result<(Vec<Vec<RecallHit>>, crate::retrieval::rows::RecomputeStats)> {
         snapshot.vectors.verify()?;
         if !self.partitioned_for(snapshot, opts) {
-            return snapshot.vectors.scores_batch_with_recompute(
+            return Ok(snapshot.vectors.scores_selected(
                 queries,
                 opts.vector_limit,
                 true,
-                recompute_opts,
                 |g| snapshot.vector_name(g),
-                recompute,
-            );
+                None,
+            ));
         }
         use rayon::prelude::*;
-        let hits = queries
+        queries
             .par_iter()
             .map(|query| self.partitioned(snapshot, query, opts))
-            .collect::<Result<Vec<_>>>()?;
-        Ok((hits, crate::retrieval::rows::RecomputeStats::default()))
+            .collect()
     }
 
     fn partitioned(

@@ -38,11 +38,14 @@ impl DocNames {
         }
     }
     pub(super) fn get(&self, doc: u64) -> Option<&str> {
+        self.shared(doc).map(AsRef::as_ref)
+    }
+    pub(super) fn shared(&self, doc: u64) -> Option<&Arc<str>> {
         self.0
             .get(&(doc / PAGE))?
             .slots
             .get((doc % PAGE) as usize)?
-            .as_deref()
+            .as_ref()
     }
     pub fn contains_key(&self, doc: &u64) -> bool {
         self.get(*doc).is_some()

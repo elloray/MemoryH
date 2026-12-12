@@ -85,9 +85,11 @@ impl Delivery<'_> {
     ) -> Result<Vec<DeliveryBlock>> {
         let mut known: HashMap<_, _> = records.iter().map(|r| (r.memory.id.as_str(), r)).collect();
         let live = |r: &Record| {
-            self.context.visible(r)
-                && (self.sources.contains_key(&r.memory.id)
-                    || self.source_heads.get(&r.memory.key) == Some(&r.memory.id))
+            // Derived cards already passed per-source checks, including date
+            // overrides keyed by original IDs rather than by the card's ID.
+            self.sources.contains_key(&r.memory.id)
+                || (self.context.visible(r)
+                    && self.source_heads.get(&r.memory.key) == Some(&r.memory.id))
         };
         let selected: Vec<_> = selected
             .iter()
@@ -133,7 +135,7 @@ impl Delivery<'_> {
             .flatten()
             .copied()
             .chain(openers.iter().flatten().copied())
-            .chain(opener_gaps.into_iter())
+            .chain(opener_gaps)
             .filter(|id| !known.contains_key(*id))
             .map(str::to_owned)
             .collect();
@@ -157,7 +159,7 @@ impl Delivery<'_> {
             for id in std::iter::once(records[index].memory.id.as_str())
                 .chain(neighborhoods[rank].iter().copied())
             {
-                if !known.get(id).is_some_and(|r| self.context.visible(r)) {
+                if !known.get(id).is_some_and(|r| live(r)) {
                     continue;
                 }
                 if let Some(other) = owners.insert(id, rank) {

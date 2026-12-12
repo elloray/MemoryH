@@ -340,7 +340,7 @@ impl Atom {
         let iso = day.map(|d| d.to_string());
         if (matches!(self.state, State::Completed | State::Purchased)
             && context
-                .question_date
+                .cutoff_date()
                 .zip(day)
                 .is_some_and(|(asked, event)| event > asked))
             || !filters.iter().any(|f| {
@@ -797,7 +797,13 @@ mod tests {
         assert!(matches(&context, &filters, TopicSupport::StrongSingle));
         context.question_date = crate::engine::session_date("2025-03-08");
         assert!(!matches(&context, &filters, TopicSupport::StrongSingle));
+        let day = context.question_date.unwrap().midnight().assume_utc();
         context.question_date = None;
+        context.as_of_ms = Some(day.unix_timestamp() * 1000);
+        assert!(!matches(&context, &filters, TopicSupport::StrongSingle));
+        context.as_of_ms = Some((day.unix_timestamp() + 86400) * 1000);
+        assert!(matches(&context, &filters, TopicSupport::StrongSingle));
+        context.as_of_ms = None;
         filters[0].subject = "Asha".into();
         assert!(!matches(&context, &filters, TopicSupport::StrongSingle));
         filters[0].subject = "*".into();
