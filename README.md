@@ -114,7 +114,7 @@ After building with `cargo build --release --locked --features mcp,engine --bin 
 }
 ```
 
-Flags: `--dir` (`MEMORYH_DIR`), `--compact-vectors` (`MEMORYH_VECTOR_STORAGE=compact_sq8`), `--namespace` (`MEMORYH_NAMESPACE` default scope), `--segment-mb`, `--cache-mb`. Each directory holds an exclusive single-process file lock — give independent processes separate `--dir` paths, or isolate projects inside one server via `namespace` and `tags`.
+Use `--dir` (`MEMORYH_DIR`) to select the directory, `--compact-vectors` (`MEMORYH_VECTOR_STORAGE=compact_sq8`) for compact writes and `--namespace` (`MEMORYH_NAMESPACE`) to set the default namespace. Set segment and cache sizes with `--segment-mb` and `--cache-mb`. Each process needs its own directory because the file lock is exclusive.
 
 </details>
 
@@ -123,10 +123,12 @@ Flags: `--dir` (`MEMORYH_DIR`), `--compact-vectors` (`MEMORYH_VECTOR_STORAGE=com
 | `memory_put` | Write a new memory (fails on active key conflict) | `key`, `body`, optional `id`, `source`, `namespace`, `tags`, `session_id`, `turn_index`, `role`, `timestamp_ms`, `entities` |
 | `memory_replace` | Atomically supersede a key via MVCC `expected_id` | `key`, `expected_id`, `body` + optional metadata |
 | `memory_retract` | Hide a key from search while preserving audit history | `key`, `expected_id` |
-| `memory_search` | BM25 (Store) or hybrid recall + `DeliveryBlock` (Engine) | `query`, optional `top_k`, `namespace`, `tags`, `question_date`, `as_of_ms`, `hybrid` |
+| `memory_search` | BM25 (Store) or hybrid recall + evidence blocks (Engine) | `query`, optional `top_k`, `namespace`, `tags`. Engine also supports `question_date`, `as_of_ms`, `hybrid` |
 | `memory_get` | Read latest version, historical `revision`, or immutable `id` | `key` (+ optional `revision`) or `id` |
 | `memory_audit` | Inspect MVCC timeline for a `key`, or store status | optional `key`, `include_records` |
 | `memory_compact` | Strip cold FP32 vectors to `CompactSq8` / archive retired segments | optional `keep_recent_fp32`, `rotate_active`, `archive_keep_recent` |
+
+`tools/list` describes the running backend. Store treats `null` for `question_date`, `as_of_ms` and `hybrid` as omitted. Supplying a value for any of these Engine-only options, including `hybrid=false`, returns `isError: true` in Store mode. `--namespace` supplies an overridable default for writing and searching. Reads by key or ID, audits and maintenance cover the entire directory. Use separate directories or enforce access in the host for tenant isolation.
 
 ### Zero-Model Rust Core (`Store`)
 
@@ -171,6 +173,34 @@ fn main() -> memoryh::Result<()> {
     Ok(())
 }
 ```
+
+### Model-free Python retrieval (`Store`)
+
+Run `uv pip install .` in a virtual environment at the repository root. `Store.retrieve` searches the default namespace. `retrieve_filtered` selects a namespace and requires all listed tags.
+
+```python
+from tempfile import TemporaryDirectory
+from memoryh_store import Store
+
+with TemporaryDirectory() as path:
+    store = Store(path)
+    try:
+        store.apply(
+            [("v1", "coffee", "", "I prefer oat milk.", None)],
+            metadata=[{"namespace": "home", "tags": ["food"]}],
+        )
+        rows = store.retrieve_filtered(
+            [("oat", None)], top_k=5, method="keywords",
+            namespace="home", tags=["food"],
+        )
+        print(rows[0]["body"], rows[0]["revision"])
+    finally:
+        store.close()
+```
+
+Supply `(text, vector_or_None)` pairs. Choose `method="keywords"`, `"flat"` (default) or `"tree"`. Each call returns up to `top_k` record dictionaries (default 5), including body, metadata, revision and superseded ID. Use `Store.search` for diagnostics that include the entire flat vector ranking.
+
+Both Python classes accept `vector_storage="compact_sq8"` for new writes. The default is `"fp32"`. To convert existing vectors, call `compact_sealed_vectors(keep_recent_fp32=1)` to retain the active segment and newest sealed segment, or `compact_vectors()` to rotate the active segment and convert all FP32 vectors. Both return counts and byte totals for the changed segments.
 
 ### Full Python Engine (`MemoryEngine`)
 

@@ -181,6 +181,15 @@ history = engine.history("team-a:release")
 
 构造函数接受 `cache_bytes` 与 `segment_bytes`。自定义 embedding 回调用 `embedding_space` 和 `embedding_dimension` 声明空间及维度。重排回调可指定 `rerank_family="probability"` 或 `"log_odds"`，通过 `rerank_concurrency` 声明可同时处理的请求数。Rust 适配器可用 `ScoreCalibration::Linear` 配置原始分数的中心与尺度。查询参数 `as_of_ms` 可以区分同一天的不同时刻。
 
+### 4.4 Python 向量存储和压缩
+
+`MemoryEngine` 与基础 `Store` 的构造函数都接受关键字参数 `vector_storage="fp32"`（默认）或 `vector_storage="compact_sq8"`。这个选项只决定新写入的向量格式，重开时可以读取两种格式混合的库。已有库可按需要选择一种维护操作。
+
+- `engine.compact_sealed_vectors(keep_recent_fp32=1)` 保留活跃段和最新一个封段。默认值 `0` 表示只保留活跃段。
+- `engine.compact_vectors()` 先轮换非空活跃段，再转换所有封段内的 FP32 向量。
+
+两个方法都会释放 Python GIL，返回含 `compacted_segments`、`compacted_vectors`、`bytes_before`、`bytes_after` 的字典。字节统计涵盖被替换的完整段。压缩不调用编码器，已是 SQ8 的向量不会再次量化。操作期间写入会等待，请为待替换段预留临时空间。
+
 ## 5. 检索预算调优与跨精度迁移
 
 ### 检索与并发调优环境变量
@@ -195,7 +204,7 @@ history = engine.history("team-a:release")
 | `MEMORYH_ASPECT_CANDIDATES` | `16`（MiniLM 为 `40`） | 每个子问从向量与关键词榜交替保留的最大重排候选数 |
 | `MEMORYH_MAX_HOPS` | `2` | 串行多跳最大轮数（含首跳，可设为 `3`） |
 | `MEMORYH_DELIVERY_TOKENS` | `4096` | `DeliveryBlock` 阅读器交付块总 token 预算（含日期与分隔标记） |
-| `MEMORYH_DERIVED_VIEWS` | `1` | 设为 `0` 关闭后台 `.memoryh-views-v2/` 蒸馏旁库 |
+| `MEMORYH_DERIVED_VIEWS` | `1` | 设为 `0` 关闭后台 `.memoryh-views-v2/` 蒸馏旁库。Rust 可用 `EngineModels::with_derived_views(bool)` 为单个实例覆盖环境变量 |
 | `MEMORYH_INVENTORY_WINDOW` / `_BUDGET_SECS` | `40` / `30` | 清点题检查候选窗口大小及单题在线补抽总秒数上限 |
 | `MEMORYH_ENCODER_INSTANCES` / `MEMORYH_RERANKER_INSTANCES` | `2` / `2` | 本机并发编码 / 重排模型槽位上限 |
 | `MEMORYH_DISTILL_CONCURRENCY` / `MEMORYH_INVENTORY_CONCURRENCY` | `2` / 本地 `2`（远程 `8`） | 远程蒸馏与清点角色并发请求配额（范围 `1–64`） |

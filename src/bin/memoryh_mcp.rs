@@ -148,13 +148,11 @@ fn next_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 }
 
 fn parse_vector_storage(raw: &str) -> Result<VectorStorage, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "fp32" => Ok(VectorStorage::Fp32),
-        "compact_sq8" | "compact-sq8" | "sq8" => Ok(VectorStorage::CompactSq8),
-        other => Err(format!(
-            "invalid MEMORYH_VECTOR_STORAGE {other:?} (expected 'fp32' or 'compact_sq8')"
-        )),
+    if raw.trim().is_empty() {
+        return Ok(VectorStorage::Fp32);
     }
+    raw.parse()
+        .map_err(|e| format!("MEMORYH_VECTOR_STORAGE: {e}"))
 }
 
 fn print_help() {
@@ -300,13 +298,17 @@ impl Backend {
         query: &str,
         top_k: usize,
         filter: &MemoryFilter,
-        question_date: Option<&str>,
-        as_of_ms: Option<i64>,
-        hybrid: bool,
+        args: &Map<String, Value>,
     ) -> Result<Value, String> {
         match self {
             Self::Store(s) => {
-                let _ = (question_date, as_of_ms, hybrid);
+                for name in ["question_date", "as_of_ms", "hybrid"] {
+                    if args.get(name).is_some_and(|v| !v.is_null()) {
+                        return Err(format!(
+                            "`{name}` requires Engine mode and is unsupported in Store mode"
+                        ));
+                    }
+                }
                 let records = s
                     .retrieve_filtered(
                         &[Query {
@@ -329,12 +331,15 @@ impl Backend {
             }
             #[cfg(feature = "engine")]
             Self::Engine(e) => {
+                let question_date = opt_str(args, "question_date")?;
+                let as_of_ms = opt_i64(args, "as_of_ms")?;
+                let hybrid = opt_bool(args, "hybrid")?.unwrap_or(false);
                 let mut context = memoryh::engine::QueryContext {
                     filter: filter.clone(),
                     as_of_ms,
                     ..Default::default()
                 };
-                if let Some(raw_date) = question_date {
+                if let Some(raw_date) = question_date.as_deref() {
                     let parsed = memoryh::engine::session_date(raw_date).ok_or_else(|| {
                         format!("invalid question_date {raw_date:?}, expected YYYY-MM-DD")
                     })?;
@@ -352,11 +357,15 @@ impl Backend {
                     .delivery_blocks
                     .iter()
                     .map(|b| {
-                        json!({
+                        let mut block = json!({
                             "anchor_ids": b.anchor_ids,
                             "source_ids": b.source_ids,
                             "text": b.text,
-                        })
+                        });
+                        if let Some(lines) = &b.line_sources {
+                            block["line_sources"] = json!(lines);
+                        }
+                        block
                     })
                     .collect();
                 Ok(json!({
@@ -427,7 +436,9 @@ impl Server {
         let response = match method {
             "initialize" => self.handle_initialize(params),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/list" => {
+                Ok(json!({ "tools": tool_definitions(!matches!(self.backend, Backend::Store(_))) }))
+            }
             "tools/call" => self.handle_tool_call(params),
             _ => Err((-32601, format!("method not found: {method}"))),
         };
@@ -600,18 +611,8 @@ impl Server {
         let top_k = opt_u64(args, "top_k")?.unwrap_or(5).clamp(1, 50) as usize;
         let namespace = resolve_namespace(args, self.default_namespace.as_deref())?;
         let tags = opt_str_vec(args, "tags")?;
-        let question_date = opt_str(args, "question_date")?;
-        let as_of_ms = opt_i64(args, "as_of_ms")?;
-        let hybrid = opt_bool(args, "hybrid")?.unwrap_or(false);
-        let filter = MemoryFilter { namespace, tags };
-        self.backend.search(
-            &query,
-            top_k,
-            &filter,
-            question_date.as_deref(),
-            as_of_ms,
-            hybrid,
-        )
+        self.backend
+            .search(&query, top_k, &MemoryFilter { namespace, tags }, args)
     }
 
     fn tool_get(&self, args: &Map<String, Value>) -> Result<Value, String> {
@@ -850,7 +851,7 @@ fn metadata_schema_properties() -> Map<String, Value> {
     map
 }
 
-fn tool_definitions() -> Vec<Value> {
+fn tool_definitions(engine: bool) -> Vec<Value> {
     let mut put_props = Map::new();
     put_props.insert(
         "key".into(),
@@ -885,6 +886,20 @@ fn tool_definitions() -> Vec<Value> {
     );
     replace_props.extend(metadata_schema_properties());
 
+    let mut search_props = json!({
+        "query": { "type": "string", "description": "Search query or question." },
+        "top_k": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5, "description": "Maximum number of results to return." },
+        "namespace": { "type": ["string", "null"], "description": "Search one namespace. Defaults to --namespace if set. Null selects the unnamed namespace." },
+        "tags": { "type": "array", "items": { "type": "string" }, "description": "Require all specified tags." }
+    });
+    if engine {
+        search_props["question_date"] =
+            json!({ "type": "string", "description": "Inclusive YYYY-MM-DD cutoff." });
+        search_props["as_of_ms"] =
+            json!({ "type": "integer", "description": "Inclusive UTC Unix millisecond cutoff." });
+        search_props["hybrid"] = json!({ "type": "boolean", "default": false, "description": "Allow distilled summary and rollup cards alongside originals." });
+    }
+
     vec![
         json!({
             "name": "memory_put",
@@ -918,18 +933,14 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "memory_search",
-            "description": "Search active memories with entity-inherited BM25 (Store mode) or full hybrid semantic recall, reranking, and 4K verbatim DeliveryBlocks (Engine mode), optionally scoped by namespace and tags.",
+            "description": if engine {
+                "Search active memories with hybrid semantic recall, reranking and source-backed delivery blocks."
+            } else {
+                "Search active memories with entity-inherited BM25, optionally scoped by namespace and tags."
+            },
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Search query or question." },
-                    "top_k": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5, "description": "Maximum number of results to return." },
-                    "namespace": { "type": ["string", "null"], "description": "Filter by namespace (defaults to server --namespace if set, or unscoped)." },
-                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Require all specified tags." },
-                    "question_date": { "type": "string", "description": "Optional YYYY-MM-DD As-Of date cutoff (Engine mode)." },
-                    "as_of_ms": { "type": "integer", "description": "Optional UTC Unix ms As-Of cutoff (Engine mode)." },
-                    "hybrid": { "type": "boolean", "default": false, "description": "Allow distilled summary/rollup cards alongside verbatim originals (Engine mode)." }
-                },
+                "properties": search_props,
                 "required": ["query"]
             }
         }),
@@ -1047,6 +1058,59 @@ mod tests {
         server
             .handle_line(&req.to_string())
             .expect("expected JSON-RPC response")
+    }
+
+    #[test]
+    fn search_schema_and_validation_follow_the_open_backend() {
+        let (_dir, server) = test_server(None);
+        let list = call(
+            &server,
+            json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"}),
+        );
+        let properties = |tools: &[Value]| {
+            tools.iter().find(|t| t["name"] == "memory_search").unwrap()["inputSchema"]["properties"].clone()
+        };
+        let store = properties(list["result"]["tools"].as_array().unwrap());
+        let engine = properties(&tool_definitions(true));
+        let search = |params| {
+            call(
+                &server,
+                json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": { "name": "memory_search", "arguments": params }
+                }),
+            )
+        };
+        let omitted = search(json!({"query":"needle"}));
+        assert!(omitted["result"]["structuredContent"].is_object());
+        assert_eq!(
+            search(json!({
+                "query":"needle", "as_of_ms":null, "question_date":null, "hybrid":null
+            })),
+            omitted
+        );
+        for (field, value) in [
+            ("as_of_ms", json!(2000)),
+            ("question_date", json!("2025-01-02")),
+            ("hybrid", json!(false)),
+        ] {
+            assert!(store.get(field).is_none());
+            assert!(engine.get(field).is_some());
+            let response = call(
+                &server,
+                json!({
+                    "jsonrpc":"2.0", "id":2, "method":"tools/call",
+                    "params":{"name":"memory_search", "arguments":{"query":"needle", (field):value}}
+                }),
+            );
+            assert_eq!(response["result"]["isError"], true);
+            assert!(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(field)
+            );
+        }
     }
 
     #[test]

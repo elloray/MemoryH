@@ -114,7 +114,7 @@ claude mcp add memoryh -- \
 }
 ```
 
-常用参数：`--dir`（`MEMORYH_DIR`）、`--compact-vectors`（`MEMORYH_VECTOR_STORAGE=compact_sq8`）、`--namespace`（`MEMORYH_NAMESPACE` 默认命名空间）、`--segment-mb`、`--cache-mb`。单目录由单进程独占文件锁，多独立进程请使用不同 `--dir`（同进程内通过 `namespace` / `tags` 隔离）。
+用 `--dir`（`MEMORYH_DIR`）选择目录，`--compact-vectors`（`MEMORYH_VECTOR_STORAGE=compact_sq8`）启用紧凑写入，`--namespace`（`MEMORYH_NAMESPACE`）指定默认命名空间。`--segment-mb` 和 `--cache-mb` 分别设置段大小和缓存预算。单个目录由一个进程独占文件锁，多个独立进程请使用不同目录。
 
 </details>
 
@@ -123,10 +123,12 @@ claude mcp add memoryh -- \
 | `memory_put` | 写入新记忆（已存在则报 MVCC 冲突） | `key`, `body`, 可选 `id`, `source`, `namespace`, `tags`, `session_id`, `turn_index`, `role`, `timestamp_ms`, `entities` |
 | `memory_replace` | 乐观并发原子更正，自动隐藏旧版 | `key`, `expected_id`, `body` + 可选元数据 |
 | `memory_retract` | 撤回活跃记忆并保留审计历史 | `key`, `expected_id` |
-| `memory_search` | BM25 / 全链路语义与 `DeliveryBlock` 检索 | `query`, 可选 `top_k`, `namespace`, `tags`, `question_date`, `as_of_ms`, `hybrid` |
+| `memory_search` | BM25（Store）或混合召回与证据块（Engine） | `query`，可选 `top_k`、`namespace`、`tags`。仅 Engine 支持 `question_date`、`as_of_ms`、`hybrid` |
 | `memory_get` | 读当前版、历史快照或不可变版本 ID | `key`（+ 可选 `revision`）或 `id` |
 | `memory_audit` | 查指定 `key` 演进时间线或库状态 | 可选 `key`, `include_records` |
 | `memory_compact` | 冷段向量转 `CompactSq8` 或归档退役段 | 可选 `keep_recent_fp32`, `rotate_active`, `archive_keep_recent` |
+
+`tools/list` 按当前后端返回参数定义。Store 会把 `question_date`、`as_of_ms` 和 `hybrid` 的 `null` 值视为省略。为这些仅限 Engine 的选项提供具体值时，即使是 `hybrid=false`，Store 也会返回 `isError: true`。`--namespace` 仅为写入和检索提供默认值，调用方可以覆盖。按 key 或 ID 读取、审计和维护的范围是整个目录。需要强制隔离时，请分目录部署或在宿主侧校验权限。
 
 ### Rust 零模型内核（`Store`）
 
@@ -171,6 +173,34 @@ fn main() -> memoryh::Result<()> {
     Ok(())
 }
 ```
+
+### Python 基础检索（`Store`）
+
+在仓库根目录的虚拟环境中运行 `uv pip install .`。`Store.retrieve` 默认检索未指定命名空间的记录。`retrieve_filtered` 可以选择命名空间，并要求记录同时拥有给定的所有标签。
+
+```python
+from tempfile import TemporaryDirectory
+from memoryh_store import Store
+
+with TemporaryDirectory() as path:
+    store = Store(path)
+    try:
+        store.apply(
+            [("v1", "coffee", "", "I prefer oat milk.", None)],
+            metadata=[{"namespace": "home", "tags": ["food"]}],
+        )
+        rows = store.retrieve_filtered(
+            [("oat", None)], top_k=5, method="keywords",
+            namespace="home", tags=["food"],
+        )
+        print(rows[0]["body"], rows[0]["revision"])
+    finally:
+        store.close()
+```
+
+每条查询传入 `(文本, 向量或 None)`。`method` 可选 `"keywords"`、`"flat"`（默认）和 `"tree"`。返回最多 `top_k` 条记录字典，默认 5 条，包含正文、元数据、版本和被替代的 ID。离线评测可继续用 `Store.search` 获取包括完整平面向量排名在内的多组榜单。
+
+Python 的 `Store` 和 `MemoryEngine` 都可以传入 `vector_storage="compact_sq8"`，默认按 `"fp32"` 写入。转换已有向量时，`compact_sealed_vectors(keep_recent_fp32=1)` 会保留活跃段和最新一个封段，`compact_vectors()` 会轮换活跃段并转换全部 FP32 向量。两个方法都返回变化段的数量、向量数和压缩前后字节数。
 
 ### Python 全链路引擎（`MemoryEngine`）
 

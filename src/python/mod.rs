@@ -4,11 +4,14 @@ use std::path::PathBuf;
 
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use crate::{
-    Error, Memory, Mutation, Options, PrefixLeaf, Query, Ranking, SearchOptions, Store, TreeLayout,
+    Error, Memory, MemoryFilter, Mutation, Options, PrefixLeaf, Query, Ranking, Record,
+    SearchMethod, SearchOptions, Store, TreeLayout,
 };
 
+type QueryInput = (String, Option<Vec<f32>>);
 type Write = (String, String, String, String, Option<String>);
 type PrefixLayout = Vec<Vec<(String, String)>>;
 type PyRanking = (
@@ -28,20 +31,31 @@ type PySearch = (
     Vec<String>,
 );
 
+fn compaction_stats(py: Python<'_>, stats: crate::CompactionStats) -> PyResult<Py<PyDict>> {
+    let result = PyDict::new(py);
+    result.set_item("compacted_segments", stats.compacted_segments)?;
+    result.set_item("compacted_vectors", stats.compacted_vectors)?;
+    result.set_item("bytes_before", stats.bytes_before)?;
+    result.set_item("bytes_after", stats.bytes_after)?;
+    Ok(result.unbind())
+}
+
 #[pyclass(name = "Store")]
 struct PyStore(Option<Store>);
 
 #[pymethods]
 impl PyStore {
     #[new]
-    #[pyo3(signature = (path, cache_bytes=None, *, uncached_disk=false, block_cache_bytes=0))]
+    #[pyo3(signature = (path, cache_bytes=None, *, uncached_disk=false, block_cache_bytes=0, vector_storage="fp32"))]
     fn new(
         path: PathBuf,
         cache_bytes: Option<usize>,
         uncached_disk: bool,
         block_cache_bytes: usize,
+        vector_storage: &str,
     ) -> PyResult<Self> {
-        let mut options = Options::default();
+        let mut options = Options::default()
+            .with_vector_storage(vector_storage.parse().map_err(PyValueError::new_err)?);
         if let Some(bytes) = cache_bytes {
             options.cache_bytes = bytes;
         }
@@ -55,6 +69,31 @@ impl PyStore {
 
     fn close(&mut self) {
         self.0 = None;
+    }
+
+    /// Rotate the active segment and compact all FP32 vectors into SQ8.
+    fn compact_vectors(&mut self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let store = self.store()?;
+        compaction_stats(
+            py,
+            py.detach(|| store.compact_vectors())
+                .map_err(python_error)?,
+        )
+    }
+
+    /// Compact sealed segments except for the most recent keep_recent_fp32.
+    #[pyo3(signature = (keep_recent_fp32=0))]
+    fn compact_sealed_vectors(
+        &mut self,
+        py: Python<'_>,
+        keep_recent_fp32: usize,
+    ) -> PyResult<Py<PyDict>> {
+        let store = self.store()?;
+        compaction_stats(
+            py,
+            py.detach(|| store.compact_sealed_vectors(keep_recent_fp32))
+                .map_err(python_error)?,
+        )
     }
 
     #[pyo3(signature = (records, embeddings=None, *, metadata=None))]
@@ -76,35 +115,75 @@ impl PyStore {
         .map_err(python_error)
     }
 
+    /// Return up to top_k live records using a single retrieval method.
+    #[pyo3(signature = (queries, top_k=5, *, method="flat", beam_width=2, prefixes=None))]
+    fn retrieve(
+        &mut self,
+        py: Python<'_>,
+        queries: Vec<QueryInput>,
+        top_k: usize,
+        method: &str,
+        beam_width: usize,
+        prefixes: Option<PrefixLayout>,
+    ) -> PyResult<Vec<Py<PyDict>>> {
+        self.retrieve_filtered(py, queries, top_k, method, beam_width, prefixes, None, None)
+    }
+
+    /// Require one namespace (None selects the default) and all supplied tags.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Named parameters of the Python API"
+    )]
+    #[pyo3(signature = (queries, top_k=5, *, method="flat", beam_width=2, prefixes=None, namespace=None, tags=None))]
+    fn retrieve_filtered(
+        &mut self,
+        py: Python<'_>,
+        queries: Vec<QueryInput>,
+        top_k: usize,
+        method: &str,
+        beam_width: usize,
+        prefixes: Option<PrefixLayout>,
+        namespace: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> PyResult<Vec<Py<PyDict>>> {
+        let method = match method {
+            "keywords" => SearchMethod::Keywords,
+            "flat" => SearchMethod::Flat,
+            "tree" => SearchMethod::Tree,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "method must be keywords, flat or tree",
+                ));
+            }
+        };
+        let options = SearchOptions {
+            top_k,
+            beam_width,
+            tree: tree_layout(prefixes),
+        };
+        let filter = MemoryFilter {
+            namespace,
+            tags: tags.unwrap_or_default(),
+        };
+        let store = self.store()?;
+        py.detach(|| store.retrieve_filtered(&borrow_queries(&queries), &options, method, &filter))
+            .map_err(python_error)?
+            .into_iter()
+            .map(|r| record_dict(py, r))
+            .collect()
+    }
+
+    /// Diagnostic rankings, including the complete flat vector order.
     #[pyo3(signature = (queries, top_k, beam_width, prefixes=None))]
     fn search(
         &mut self,
-        queries: Vec<(String, Option<Vec<f32>>)>,
+        queries: Vec<QueryInput>,
         top_k: usize,
         beam_width: usize,
         prefixes: Option<PrefixLayout>,
     ) -> PyResult<PySearch> {
-        let queries: Vec<_> = queries
-            .iter()
-            .map(|(text, vector)| Query {
-                text,
-                embedding: vector.as_deref(),
-            })
-            .collect();
-        let tree = match prefixes {
-            Some(branches) => TreeLayout::Prefixes(
-                branches
-                    .into_iter()
-                    .map(|leaves| {
-                        leaves
-                            .into_iter()
-                            .map(|(label, key_prefix)| PrefixLeaf { label, key_prefix })
-                            .collect()
-                    })
-                    .collect(),
-            ),
-            None => TreeLayout::Semantic,
-        };
+        let queries = borrow_queries(&queries);
+        let tree = tree_layout(prefixes);
         let result = self
             .store()?
             .search(
@@ -152,6 +231,45 @@ impl PyStore {
         let stats = self.store()?.cache_stats();
         Ok((stats.block_hits, stats.block_reads))
     }
+}
+
+fn borrow_queries(queries: &[QueryInput]) -> Vec<Query<'_>> {
+    queries
+        .iter()
+        .map(|(text, vector)| Query {
+            text,
+            embedding: vector.as_deref(),
+        })
+        .collect()
+}
+
+fn tree_layout(prefixes: Option<PrefixLayout>) -> TreeLayout {
+    match prefixes {
+        Some(branches) => TreeLayout::Prefixes(
+            branches
+                .into_iter()
+                .map(|leaves| {
+                    leaves
+                        .into_iter()
+                        .map(|(label, key_prefix)| PrefixLeaf { label, key_prefix })
+                        .collect()
+                })
+                .collect(),
+        ),
+        None => TreeLayout::Semantic,
+    }
+}
+
+fn record_dict(py: Python<'_>, r: Record) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("id", r.memory.id)?;
+    d.set_item("key", r.memory.key)?;
+    d.set_item("source", r.memory.source)?;
+    d.set_item("metadata", pythonize::pythonize(py, &r.memory.meta)?)?;
+    d.set_item("body", r.memory.body)?;
+    d.set_item("revision", r.revision)?;
+    d.set_item("supersedes", r.supersedes)?;
+    Ok(d.unbind())
 }
 
 fn annotated(
