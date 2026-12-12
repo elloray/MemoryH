@@ -66,6 +66,47 @@ class GenerationRoutingTest(unittest.TestCase):
 
 
 class HostInferenceTest(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("MEMORYH_TEST_GGML_DIR"), "requires the Python extension and tokenizers")
+    def test_engine_compacts_existing_vectors_and_reopens_with_compact_writes(self):
+        from memoryh_store import MemoryEngine
+
+        assets = Path(os.environ["MEMORYH_TEST_GGML_DIR"])
+        callbacks = {
+            "embedding": ("remote_api", lambda req: [[1.] + [0.] * 1023 for _ in req["texts"]]),
+            "rerank": ("remote_api", lambda req: [1.] * len(req["pairs"])),
+            "plan": ("remote_api", lambda req: {
+                "intent": "lookup", "keywords": ["needle"], "subquestions": [], "bridge_needed": False
+            }),
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"MEMORYH_DERIVED_VIEWS": "0"}):
+            def open_engine(**kwargs):
+                return MemoryEngine(tmp, assets / "qwen", assets / "yuanbao", Path(tmp) / "absent-ort",
+                                    callbacks=callbacks, segment_bytes=64, **kwargs)
+
+            with self.assertRaisesRegex(ValueError, "vector_storage"):
+                open_engine(vector_storage="int4")
+            engine = open_engine()
+            try:
+                for i in range(3):
+                    engine.apply([(str(i), f"note.{i}", "", f"needle {i}", None)])
+                sealed = engine.compact_sealed_vectors(keep_recent_fp32=1)
+                self.assertEqual(sealed["compacted_segments"], 1)
+                self.assertEqual(sealed["compacted_vectors"], 1)
+                self.assertLess(sealed["bytes_after"], sealed["bytes_before"])
+                self.assertEqual(engine.compact_vectors()["compacted_vectors"], 2)
+            finally:
+                engine.close()
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                engine.compact_vectors()
+            engine = open_engine(vector_storage="compact_sq8")
+            try:
+                engine.apply([("3", "note.3", "", "needle 3", None)])
+                self.assertEqual(engine.compact_vectors()["compacted_vectors"], 0)
+                self.assertEqual(engine.get_at("note.0", 1)["body"], "needle 0")
+                self.assertEqual({r[0] for r in engine.search("needle", 4)}, {"0", "1", "2", "3"})
+            finally:
+                engine.close()
+
     @unittest.skipUnless(os.environ.get("MEMORYH_TEST_GGML_DIR"), "requires the Python extension, ScaNN and tokenizers")
     def test_host_inference_with_only_tokenizers(self):
         from memoryh_store import MemoryEngine

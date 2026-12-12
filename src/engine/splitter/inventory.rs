@@ -7,7 +7,11 @@ use crate::engine::evidence::{Date, session_date};
 use crate::engine::llm::{CompletionError, LlmRole, SchemaSpec};
 
 macro_rules! inventory_protocol {
-    () => { r#"Answer the inventory question by extracting concrete names that literally appear in the supplied sentences. Sources start at zero. Output {"facts":[[source,["name","another name"],"confirmed","event_day"]]} in compact JSON. Example: "I bought an oak dining table and a reading chair yesterday." for purchased furniture yields {"facts":[[0,["oak dining table","reading chair"],"confirmed",""]]}. A specific identified model answers a 'what' question. For errands still to do, include items that remain outstanding and exclude items already collected. For a single-day activity copy its occurrence day verbatim; for possessions always use "". Use "excluded" for a named item that fails the question's inclusion conditions. If no sentence matches, return {"facts":[]}. Never invent names or dates."# };
+    () => { r#"Answer the inventory question by extracting concrete names that literally appear in the supplied sentences. Sources start at zero. Output {"facts":[[source,["name","another name"],"confirmed","event_day"]]} in compact JSON.
+Use "confirmed" when the item matches the question's requested state. Use "excluded" when the state conflicts with the question. For a question about unfinished tasks, pending items are confirmed and finished items are excluded.
+For purchased furniture, "I bought an oak dining table and a reading chair yesterday." yields {"facts":[[0,["oak dining table","reading chair"],"confirmed",""]]}.
+For parcels still to send, "I still need to send the book. I already sent the vase." yields {"facts":[[0,["book"],"confirmed",""],[1,["vase"],"excluded",""]]}.
+A specific identified model answers a 'what' question. For a single-day activity copy its occurrence day verbatim. For possessions always use "". If no sentence matches, return {"facts":[]}. Never invent names or dates."# };
 }
 pub(super) const FACT_INSTRUCTION: &str = inventory_protocol!();
 pub(super) const SHORT_FACT_INSTRUCTION: &str = concat!(

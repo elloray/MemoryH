@@ -24,8 +24,8 @@ Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (
 
 给 AI Agent 做长期记忆，通常绕不开 **Postgres + 向量库 + 图库** 的重型运维，或者在信息更新后反复召回过时记忆。**MemoryH** 把版本化存储、混合检索、时间推理与 MCP 服务收进一个**单目录嵌入式 Rust 引擎**：
 
-- **零外部服务，单目录即数据库**：像 SQLite 一样内嵌进进程（`.mhl` WAL + `MHIDX006` mmap），无需部署任何数据库或向量服务。
-- **真·MVCC 版本更正，旧事实零泄露**：用 `Put / Replace / Retract` 原子演进记忆，旧版本立刻从活跃检索隐藏，同时随时可按修订号或版本 ID 追溯审计；原生支持 `namespace / tags` 多租户位图隔离。
+- **嵌入式存储**将 `.mhl` 日志与 `MHIDX007` 内存映射索引放在一个目录内，直接在应用进程中运行，无需另行部署数据库或向量服务。
+- **MVCC 版本管理**支持原子执行 `Put`、`Replace` 和 `Retract`。检索只返回活跃版本，可按命名空间和标签筛选。旧版本仍可按修订号或版本 ID 追溯。
 - **LongMemEval-S 答对 473/500 题（94.6%）**。本地检索交付带出处的原文证据块，GPT-5.6 Terra 每题平均读入 4,908 tokens。
 - **省磁盘、省内存、微秒级响应**：`CompactSq8` 省 **74.6%** 纯向量体积且 Recall@20 零掉点；热读 **0.33 µs**（快于 SQLite **9.5×**）；百万行冷启动 **0.28 s / 135 MiB**，百万向量 SQ8 精确扫描 **28.6 ms**。
 - **按需渐进接入**：可零模型秒启（纯存储 + BM25 + MCP），也可开启完整语义召回、证据窗重排、时间线与多跳追索，支持 Metal / CUDA / ONNX 及任意 OpenAI 兼容 API。
@@ -33,7 +33,7 @@ Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (
 | 维度 | 传统向量库 / 朴素 RAG | 重型云端记忆服务 | **MemoryH** |
 | --- | --- | --- | --- |
 | **部署** | 需维护独立向量服务 | Postgres + 向量库 + 图库多集群 | **单目录嵌入式** + 内置 `memoryh-mcp` |
-| **更新与隔离** | 覆盖或重复追加，旧事实易泄露 | 在线改写合并，原话易失真 | **原生 MVCC** + `namespace / tags` 隔离 |
+| **更新与隔离** | 覆盖或重复追加，旧事实易泄露 | 在线改写合并，原话易失真 | **原生 MVCC** + `namespace / tags` 筛选 |
 | **召回与精度** | 纯向量易漏专名/型号/指代 | 摘要丢失细节 | **实体继承 BM25 + SQ8/ScaNN + 证据窗重排** |
 | **交付上下文** | Top-K 整段会话 `14K–50K+` tokens | 归纳摘要可能失真 | **4K 预算逐字证据块**，附原句与邻轮出处 |
 
@@ -114,7 +114,7 @@ claude mcp add memoryh -- \
 }
 ```
 
-常用参数：`--dir`（`MEMORYH_DIR`）、`--compact-vectors`（`MEMORYH_VECTOR_STORAGE=compact_sq8`）、`--namespace`（`MEMORYH_NAMESPACE` 默认命名空间）、`--segment-mb`、`--cache-mb`。单目录由单进程独占文件锁，多独立进程请使用不同 `--dir`（同进程内通过 `namespace` / `tags` 隔离）。
+用 `--dir`（`MEMORYH_DIR`）选择目录，`--compact-vectors`（`MEMORYH_VECTOR_STORAGE=compact_sq8`）启用紧凑写入，`--namespace`（`MEMORYH_NAMESPACE`）指定默认命名空间。`--segment-mb` 和 `--cache-mb` 分别设置段大小和缓存预算。单个目录由一个进程独占文件锁，多个独立进程请使用不同目录。
 
 </details>
 
@@ -123,10 +123,12 @@ claude mcp add memoryh -- \
 | `memory_put` | 写入新记忆（已存在则报 MVCC 冲突） | `key`, `body`, 可选 `id`, `source`, `namespace`, `tags`, `session_id`, `turn_index`, `role`, `timestamp_ms`, `entities` |
 | `memory_replace` | 乐观并发原子更正，自动隐藏旧版 | `key`, `expected_id`, `body` + 可选元数据 |
 | `memory_retract` | 撤回活跃记忆并保留审计历史 | `key`, `expected_id` |
-| `memory_search` | BM25 / 全链路语义与 `DeliveryBlock` 检索 | `query`, 可选 `top_k`, `namespace`, `tags`, `question_date`, `as_of_ms`, `hybrid` |
+| `memory_search` | BM25（Store）或混合召回与证据块（Engine） | `query`，可选 `top_k`、`namespace`、`tags`。仅 Engine 支持 `question_date`、`as_of_ms`、`hybrid` |
 | `memory_get` | 读当前版、历史快照或不可变版本 ID | `key`（+ 可选 `revision`）或 `id` |
 | `memory_audit` | 查指定 `key` 演进时间线或库状态 | 可选 `key`, `include_records` |
 | `memory_compact` | 冷段向量转 `CompactSq8` 或归档退役段 | 可选 `keep_recent_fp32`, `rotate_active`, `archive_keep_recent` |
+
+`tools/list` 按当前后端返回参数定义。Store 会把 `question_date`、`as_of_ms` 和 `hybrid` 的 `null` 值视为省略。为这些仅限 Engine 的选项提供具体值时，即使是 `hybrid=false`，Store 也会返回 `isError: true`。`--namespace` 仅为写入和检索提供默认值，调用方可以覆盖。按 key 或 ID 读取、审计和维护的范围是整个目录。需要强制隔离时，请分目录部署或在宿主侧校验权限。
 
 ### Rust 零模型内核（`Store`）
 
@@ -172,6 +174,34 @@ fn main() -> memoryh::Result<()> {
 }
 ```
 
+### Python 基础检索（`Store`）
+
+在仓库根目录的虚拟环境中运行 `uv pip install .`。`Store.retrieve` 默认检索未指定命名空间的记录。`retrieve_filtered` 可以选择命名空间，并要求记录同时拥有给定的所有标签。
+
+```python
+from tempfile import TemporaryDirectory
+from memoryh_store import Store
+
+with TemporaryDirectory() as path:
+    store = Store(path)
+    try:
+        store.apply(
+            [("v1", "coffee", "", "I prefer oat milk.", None)],
+            metadata=[{"namespace": "home", "tags": ["food"]}],
+        )
+        rows = store.retrieve_filtered(
+            [("oat", None)], top_k=5, method="keywords",
+            namespace="home", tags=["food"],
+        )
+        print(rows[0]["body"], rows[0]["revision"])
+    finally:
+        store.close()
+```
+
+每条查询传入 `(文本, 向量或 None)`。`method` 可选 `"keywords"`、`"flat"`（默认）和 `"tree"`。返回最多 `top_k` 条记录字典，默认 5 条，包含正文、元数据、版本和被替代的 ID。离线评测可继续用 `Store.search` 获取包括完整平面向量排名在内的多组榜单。
+
+Python 的 `Store` 和 `MemoryEngine` 都可以传入 `vector_storage="compact_sq8"`，默认按 `"fp32"` 写入。转换已有向量时，`compact_sealed_vectors(keep_recent_fp32=1)` 会保留活跃段和最新一个封段，`compact_vectors()` 会轮换活跃段并转换全部 FP32 向量。两个方法都返回变化段的数量、向量数和压缩前后字节数。
+
 ### Python 全链路引擎（`MemoryEngine`）
 
 ```sh
@@ -213,15 +243,17 @@ finally:
     engine.close()
 ```
 
-> **提示**：对话轮次使用 `<session_id>:<turn_no>`（或 `MemoryMeta`），`source` 以 `YYYY-MM-DD` 开头，即可自动激活实体继承、时间过滤、邻轮展开与多租户隔离。
+> 使用 `<session_id>:<turn_no>` 或结构化会话坐标启用实体继承和邻轮展开。Engine 在当前活跃版本上按 `question_date`（含当天）或 `as_of_ms`（含该毫秒）筛选原文与摘要来源。只有日期的来源按 UTC 零时计算。查看已更正或撤回的历史版本请用 `get_at`。
 
 ---
 
 ## 架构与文档
 
+**升级已有目录**时，首次打开可能需要从 WAL 重建旧索引。外部消费者若以 JSON 保存 `RevisionCursor`，请在首次压缩向量前用新版续读并保存游标。若旧帧已被改写，旧游标可能需要从头重放。压缩全程持有写入锁，替换文件和重载索引时会暂停依赖文件偏移的读取，建议安排在低峰期。详见[升级说明](docs/architecture.md#升级已有目录)。
+
 ```mermaid
 flowchart LR
-    W["Put / Replace / Retract"] --> Core["MVCC 存储内核<br/>.mhl WAL + MHIDX006 mmap"]
+    W["Put / Replace / Retract"] --> Core["MVCC 存储内核<br/>.mhl WAL + MHIDX007 mmap"]
     Core --> Recall["双路召回<br/>实体继承 BM25 + SQ8 / ScaNN"]
     Core -. "RevisionCursor" .-> Views["后台派生旁库<br/>L1 摘要 + 清点原子"]
     Views --> Recall

@@ -340,7 +340,7 @@ impl Atom {
         let iso = day.map(|d| d.to_string());
         if (matches!(self.state, State::Completed | State::Purchased)
             && context
-                .question_date
+                .cutoff_date()
                 .zip(day)
                 .is_some_and(|(asked, event)| event > asked))
             || !filters.iter().any(|f| {
@@ -414,7 +414,7 @@ impl Passage<'_> {
     }
 }
 
-const INSTRUCTION: &str = r#"Extract inventory facts. Each numbered sentence is independent, possibly from another conversation. Return {"atoms":[]} if there are no facts. Include actual possessions and purchases, completed events, and specific pending or planned tasks. Ignore suggestions, instructions, hypothetical or negated choices, and generic descriptions. Require a literal item name or short event phrase and evidence linking it to its subject in the same source. A user's question may state a qualifying fact as background. Use "user" for the user and copy a named person's name for another actor. Use one or two English category nouns. For events copy the occurrence date phrase if present, otherwise use an empty string. Write each supported item once, in source order, as [source,subject,state,name,topics,day].
+const INSTRUCTION: &str = r#"Extract inventory facts. Each numbered sentence is independent, possibly from another conversation. Return {"atoms":[]} if there are no facts. Include actual possessions and purchases, completed events, and specific pending or planned tasks. Ignore suggestions, instructions, hypothetical or negated choices, and generic descriptions. A habit or preference alone does not establish a purchase, ownership, a completed event, or a task. For example, "I usually ride the train" yields {"atoms":[]}. Require a literal item name or short event phrase and evidence linking it to its subject in the same source. A user's question may state a qualifying fact as background. Use "user" for the user and copy a named person's name for another actor. Use one or two English category nouns. For events copy the occurrence date phrase if present, otherwise use an empty string. Write each supported item once, in source order, as [source,subject,state,name,topics,day].
 Input: 0 user: I picked up a red oak desk at the flea market. 1 assistant: Consider a standing desk. 2 user: My colleague Asha won the relay on Tuesday.
 Output: {"atoms":[[0,"user","purchased","red oak desk",["desk","furniture"],""],[2,"Asha","completed","won the relay",["race","sport"],"Tuesday"]]}"#;
 
@@ -604,7 +604,7 @@ impl Splitter {
             outcome => outcome,
         };
         let value = response?.ok_or_else(|| split_error("distiller stopped"))?;
-        let mut emitted = vec![0; batch.len()];
+        let mut accepted = vec![0; batch.len()];
         for row in value["atoms"]
             .as_array()
             .ok_or_else(|| split_error("missing inventory atoms"))?
@@ -629,7 +629,6 @@ impl Splitter {
                 day,
             } = serde_json::from_value(row.clone()).map_err(split_error)?;
             let Some(p) = batch.get(source) else { continue };
-            emitted[source] += 1;
             if name.trim().is_empty()
                 || name.len() > 512
                 || !p.text.contains(&name)
@@ -655,11 +654,14 @@ impl Splitter {
                 let rows = result.entry(p.id.to_owned()).or_default();
                 if !rows.contains(&atom) {
                     rows.push(atom);
+                    accepted[source] += 1;
                 }
             }
         }
         if batch.len() > 1 {
-            for (p, count) in batch.iter().zip(emitted) {
+            // A repeated or ungrounded answer can fill the grammar's quota.
+            // Revisit only when the source yielded a full run of new facts.
+            for (p, count) in batch.iter().zip(accepted) {
                 if count == ROWS_PER_SOURCE {
                     self.atom_batch(std::slice::from_ref(p), stop, result)?;
                 }
@@ -797,7 +799,13 @@ mod tests {
         assert!(matches(&context, &filters, TopicSupport::StrongSingle));
         context.question_date = crate::engine::session_date("2025-03-08");
         assert!(!matches(&context, &filters, TopicSupport::StrongSingle));
+        let day = context.question_date.unwrap().midnight().assume_utc();
         context.question_date = None;
+        context.as_of_ms = Some(day.unix_timestamp() * 1000);
+        assert!(!matches(&context, &filters, TopicSupport::StrongSingle));
+        context.as_of_ms = Some((day.unix_timestamp() + 86400) * 1000);
+        assert!(matches(&context, &filters, TopicSupport::StrongSingle));
+        context.as_of_ms = None;
         filters[0].subject = "Asha".into();
         assert!(!matches(&context, &filters, TopicSupport::StrongSingle));
         filters[0].subject = "*".into();

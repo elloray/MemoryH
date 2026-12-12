@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 
 use jieba_rs::Jieba;
@@ -17,7 +17,7 @@ impl PreparedText {
     pub(crate) fn batch(mutations: &[crate::Mutation]) -> Vec<Option<Self>> {
         let prepare = |mutation: &crate::Mutation| match mutation {
             crate::Mutation::Put(m) | crate::Mutation::Replace { memory: m, .. } => {
-                Some(Self::new(&m.index_key(), &m.body))
+                Some(Self::new(&m.index_key(), &m.body, m.meta.as_deref()))
             }
             crate::Mutation::Retract { .. } => None,
         };
@@ -29,15 +29,35 @@ impl PreparedText {
         mutations.iter().map(prepare).collect()
     }
 
-    pub(crate) fn add_entities(&mut self, names: &[String]) {
-        for name in names {
-            if !name.trim().is_empty() && !self.anchors.contains(name) {
-                self.anchors.insert(0, name.clone());
+    fn session_anchors(key: &str, body: &str, meta: Option<&crate::MemoryMeta>) -> Vec<String> {
+        if context::turn(key).is_none() {
+            return Vec::new();
+        }
+        let extracted = context::entities(body);
+        let Some(meta) = meta.filter(|m| !m.entities.is_empty()) else {
+            return extracted;
+        };
+        // Preserve the host's prepend order without cloning every name or
+        // repeatedly shifting a potentially large dictionary at the front.
+        let mut seen: HashSet<_> = extracted.iter().map(String::as_str).collect();
+        let mut extra = VecDeque::with_capacity(context::LIMIT);
+        for name in &meta.entities {
+            if !name.trim().is_empty() && seen.insert(name.as_str()) {
+                if extra.len() == context::LIMIT {
+                    extra.pop_back();
+                }
+                extra.push_front(name);
             }
         }
-        self.anchors.truncate(12);
+        extra
+            .into_iter()
+            .cloned()
+            .chain(extracted)
+            .take(context::LIMIT)
+            .collect()
     }
-    pub(crate) fn new(key: &str, body: &str) -> Self {
+
+    pub(crate) fn new(key: &str, body: &str, meta: Option<&crate::MemoryMeta>) -> Self {
         let normalized = normalized_text(body);
         let mut terms = BTreeMap::new();
         let mut len = 0;
@@ -50,11 +70,7 @@ impl PreparedText {
                 .into_iter()
                 .map(|(term, count)| (term.to_owned(), count))
                 .collect(),
-            anchors: if context::turn(key).is_some() {
-                context::entities(body)
-            } else {
-                Vec::new()
-            },
+            anchors: Self::session_anchors(key, body, meta),
             len,
         }
     }

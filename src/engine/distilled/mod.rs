@@ -119,10 +119,24 @@ fn source_day(context: &QueryContext, id: &str, stored: Option<i32>) -> Option<i
         .or(stored)
 }
 
-fn visible_day(context: &QueryContext, id: &str, stored: Option<i32>) -> bool {
-    context
-        .question_date
-        .is_none_or(|q| source_day(context, id, stored).is_none_or(|d| d <= q.to_julian_day()))
+fn visible_source(
+    context: &QueryContext,
+    raw: &RetrievalIndex,
+    id: &str,
+    stored: Option<i32>,
+) -> bool {
+    if !raw.matches_filter(id, &context.filter) {
+        return false;
+    }
+    let time = raw.record_time(id).or_else(|| {
+        let day = super::Date::from_julian_day(stored?).ok()?;
+        Some(crate::metadata::RecordTime::Day(
+            day.year(),
+            u8::from(day.month()),
+            day.day(),
+        ))
+    });
+    context.visible_time(id, time)
 }
 
 impl DistilledMeta {
@@ -290,6 +304,28 @@ struct Summary {
     meta: DistilledMeta,
 }
 
+impl Summary {
+    // The sidecar stores the maximum explicit timestamp. Other sources may
+    // only carry dates, including summaries created by earlier versions.
+    fn latest_source_ms(&self) -> Option<i64> {
+        let timestamp = self
+            .record
+            .memory
+            .meta
+            .as_ref()
+            .and_then(|m| m.timestamp_ms);
+        let day = self
+            .meta
+            .source_days
+            .iter()
+            .flatten()
+            .max()
+            .and_then(|&d| super::Date::from_julian_day(d).ok())
+            .map(|d| d.midnight().assume_utc().unix_timestamp() * 1000);
+        timestamp.max(day)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Snapshot {
     tokenizer: Option<super::yuanbao::CardTokenizer>,
@@ -298,6 +334,7 @@ pub(super) struct Snapshot {
     index: Arc<RetrievalIndex>,
     base: Arc<ScannBase>,
     entries: im::HashMap<String, Arc<Summary>>,
+    latest_sources: im::OrdSet<(i64, String)>,
     calendar: Calendar,
     by_domain: im::HashMap<FacetDomain, im::OrdSet<String>>,
     by_topic: im::HashMap<String, im::OrdSet<String>>,
@@ -342,13 +379,13 @@ impl Calendar {
             right /= 2;
         }
     }
-    fn supplement(&self, date: super::Date, ids: &mut Vec<String>) {
+    fn supplement(&self, date: super::Date, ids: &mut Vec<String>, visible: impl Fn(&str) -> bool) {
         let limit = ids.len() + 4;
         let mut node = Self::leaf(date);
         while node > 0 {
             if let Some(active) = self.0.get(&node) {
                 for id in active {
-                    if !ids.contains(id) {
+                    if !ids.contains(id) && visible(id) {
                         ids.push(id.clone());
                     }
                     if ids.len() == limit {
@@ -379,6 +416,9 @@ impl Snapshot {
             summary.row_bound = tok.row_bound(&summary.record.memory.body);
         }
         let id = summary.record.memory.id.clone();
+        if let Some(ms) = summary.latest_source_ms() {
+            self.latest_sources.insert((ms, id.clone()));
+        }
         if summary.meta.kind == DistilledKind::Foresight
             && let Some((start, until)) = &summary.meta.valid_window
         {
@@ -390,12 +430,44 @@ impl Snapshot {
 
     fn remove(&mut self, id: &str) {
         if let Some(s) = self.entries.remove(id) {
+            if let Some(ms) = s.latest_source_ms() {
+                self.latest_sources.remove(&(ms, id.to_owned()));
+            }
             if s.meta.kind == DistilledKind::Foresight
                 && let Some((start, until)) = &s.meta.valid_window
             {
                 self.calendar.update(id, start, until, false);
             }
             self.index_facets(&s, false);
+        }
+    }
+
+    /// Mask future summaries once on this query's private snapshot, before
+    /// either recall channel or the first/follow-up stage spends its quota.
+    pub(super) fn restrict_time(&mut self, context: &QueryContext, raw: &RetrievalIndex) {
+        let Some(end) = context.cutoff_ms() else {
+            return;
+        };
+        if context.session_dates.is_empty() {
+            let Some(first) = end.checked_add(1) else {
+                return;
+            };
+            for (_, id) in self.latest_sources.range((first, String::new())..) {
+                Arc::make_mut(&mut self.index).hide(id);
+            }
+        } else {
+            // Host overrides can move even undated or earlier sources past the
+            // cutoff, or bring a future source back into the visible set.
+            for (id, s) in &self.entries {
+                if s.meta
+                    .source_ids
+                    .iter()
+                    .zip(&s.meta.source_days)
+                    .any(|((_, source), day)| !visible_source(context, raw, source, *day))
+                {
+                    Arc::make_mut(&mut self.index).hide(id);
+                }
+            }
         }
     }
 
@@ -424,7 +496,7 @@ impl Snapshot {
             .collect();
         let question = q[0].text.to_lowercase();
         if stage == Stage::First
-            && let Some(date) = context.question_date.filter(|_| {
+            && let Some(date) = context.cutoff_date().filter(|_| {
                 intent == QueryIntent::Recommendation
                     || [
                         "current",
@@ -450,7 +522,9 @@ impl Snapshot {
                     .any(|s| question.contains(s))
             })
         {
-            self.calendar.supplement(date, &mut ids);
+            self.calendar.supplement(date, &mut ids, |id| {
+                self.index.matches_filter(id, &context.filter)
+            });
         }
         let aspects = pool
             .lanes
@@ -485,11 +559,11 @@ impl Snapshot {
         context: &QueryContext,
     ) -> Expansion {
         let mut expansion = Expansion::default();
-        let date = context.question_date.map(|d| d.to_string());
+        let date = context.cutoff_date().map(|d| d.to_string());
         let mut routes = Vec::new();
         for id in ids {
             let s = &self.entries[id];
-            if !context.visible(&s.record) {
+            if !context.filter.matches(s.record.memory.meta.as_deref()) {
                 continue;
             }
             if s.meta.through_revision > revision {
@@ -501,7 +575,7 @@ impl Snapshot {
                 .iter()
                 .zip(&s.meta.source_days)
                 .filter(|((key, id), day)| {
-                    heads.get(key) == Some(id) && visible_day(context, id, **day)
+                    heads.get(key) == Some(id) && visible_source(context, raw, id, **day)
                 })
                 .map(|((_, id), _)| id.clone())
                 .collect();
@@ -555,10 +629,20 @@ pub(super) struct Expansion {
     pub groups: HashMap<String, Vec<String>>,
 }
 
+// A model is bound to the engine and a record ID fixes the body, role and day.
+// Only the preceding anchors can change between snapshots of the same record.
+#[derive(Hash, PartialEq, Eq)]
+pub(super) struct RecomputeKey {
+    id: String,
+    anchors: Vec<String>,
+}
+
+pub(super) type RecomputeCache = std::sync::Mutex<lru::LruCache<RecomputeKey, Arc<Vec<f32>>>>;
+
 pub(super) struct Recomputer<'a> {
     pub encoder: &'a super::DenseEncoder,
     pub options: super::RecomputeOptions,
-    pub cache: Option<&'a std::sync::Mutex<lru::LruCache<String, Arc<Vec<f32>>>>>,
+    pub cache: Option<&'a RecomputeCache>,
 }
 
 impl Recomputer<'_> {
@@ -570,13 +654,27 @@ impl Recomputer<'_> {
     ) -> Result<HashMap<String, Arc<Vec<f32>>>> {
         let mut found = HashMap::with_capacity(ids.len());
         let mut missing = Vec::new();
+        let mut keys = Vec::new();
         if let Some(cache) = self.cache {
+            // Derive keys before locking. A late fill from an old snapshot can
+            // coexist with, but never satisfy, a query against corrected turns.
+            let requested = ids
+                .iter()
+                .map(|&id| RecomputeKey {
+                    id: id.to_owned(),
+                    anchors: raw
+                        .context
+                        .sessions
+                        .context(raw.document_key(id).expect("live vector")),
+                })
+                .collect::<Vec<_>>();
             let mut guard = cache.lock().unwrap();
-            for &id in ids {
-                if let Some(vec) = guard.get(id) {
-                    found.insert(id.to_owned(), Arc::clone(vec));
+            for key in requested {
+                if let Some(vec) = guard.get(&key) {
+                    found.insert(key.id, Arc::clone(vec));
                 } else {
-                    missing.push(id.to_owned());
+                    missing.push(key.id.clone());
+                    keys.push(key);
                 }
             }
         } else {
@@ -617,16 +715,15 @@ impl Recomputer<'_> {
                 )
             })
             .collect();
+        for (r, pos) in records.iter().zip(positions) {
+            found.insert(r.memory.id.clone(), Arc::clone(&normalized[pos]));
+        }
         if let Some(cache) = self.cache {
             let mut guard = cache.lock().unwrap();
-            for (r, pos) in records.iter().zip(&positions) {
-                let vec = Arc::clone(&normalized[*pos]);
-                guard.put(r.memory.id.clone(), Arc::clone(&vec));
-                found.insert(r.memory.id.clone(), vec);
-            }
-        } else {
-            for (r, pos) in records.iter().zip(&positions) {
-                found.insert(r.memory.id.clone(), Arc::clone(&normalized[*pos]));
+            for key in keys {
+                if let Some(vector) = found.get(&key.id) {
+                    guard.put(key, Arc::clone(vector));
+                }
             }
         }
         Ok(found)
@@ -741,6 +838,31 @@ impl ReadSnapshot<'_> {
             d.repair(self.revision, &keys);
         }
         Ok((raw?, expansion))
+    }
+
+    pub(super) fn neighbors<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
+        super::evidence::neighbor_keys(self.raw.key_of(id))
+            .filter_map(|key| self.heads.get(&key))
+            .filter(|id| self.raw.matches_filter(id, &self.context.filter))
+    }
+
+    /// Keep the ID array, record rows and per-channel hits aligned on both
+    /// the planned and planner-fallback paths without reordering either.
+    pub(super) fn materialize(
+        &self,
+        pool: &mut crate::retrieval::RecallPool,
+        expansion: &Expansion,
+    ) -> Result<Vec<Record>> {
+        let records = self.records(&pool.ids, expansion)?;
+        if records.len() != pool.ids.len() {
+            let live: HashSet<_> = records.iter().map(|r| r.memory.id.as_str()).collect();
+            pool.ids.retain(|id| live.contains(id.as_str()));
+            for lane in &mut pool.lanes {
+                lane.vector.retain(|hit| live.contains(hit.id.as_str()));
+                lane.keyword.retain(|hit| live.contains(hit.id.as_str()));
+            }
+        }
+        Ok(records)
     }
 
     /// Resolve immutable IDs at the pinned snapshot and exclude future sessions from every lane.

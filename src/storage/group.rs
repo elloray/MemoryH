@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use super::format::encode_batch_with_storage;
-use super::{CompactionStats, Locations, RecordReader, Store};
+use super::{CompactionScope, CompactionStats, Locations, RecordReader, Store};
 use crate::{Error, Mutation, Query, Record, Result, SearchMethod, SearchOptions, VectorStorage};
 
 const MAX_REQUESTS: usize = 64;
@@ -20,6 +20,9 @@ pub struct SharedStore {
 struct Shared {
     store: Mutex<Store>,
     queue: Mutex<Queue>,
+    // Lock order: writer (when needed), layout, committed. Ordinary commits
+    // never take the layout lock, so record I/O cannot stall group publication.
+    layout: RwLock<()>,
     committed: RwLock<Option<Committed>>,
     reader: Arc<RecordReader>,
     vector_storage: VectorStorage,
@@ -28,7 +31,7 @@ struct Shared {
 struct Committed {
     revision: u64,
     #[cfg(feature = "engine")]
-    cursor: crate::RevisionCursor,
+    journal: super::journal::Journal,
     heads: super::Heads,
     #[cfg(feature = "engine")]
     query_heads: super::Heads,
@@ -41,11 +44,7 @@ impl Committed {
         (!store.recovery_required).then(|| Self {
             revision: store.revision(),
             #[cfg(feature = "engine")]
-            cursor: crate::RevisionCursor {
-                position: store.log.end(),
-                revision: store.revision(),
-                hash: store.index.history_hash,
-            },
+            journal: store.journal(),
             heads: store.index.heads.clone(),
             #[cfg(feature = "engine")]
             query_heads: store
@@ -82,6 +81,7 @@ impl SharedStore {
         let vector_storage = store.vector_storage;
         Self {
             inner: Arc::new(Shared {
+                layout: RwLock::new(()),
                 committed: RwLock::new(Committed::from_store(&store)),
                 reader: store.reader.clone(),
                 store: Mutex::new(store),
@@ -96,23 +96,34 @@ impl SharedStore {
     }
 
     pub fn compact_sealed_vectors(&self, keep_recent_fp32: usize) -> Result<CompactionStats> {
-        let mut store = self.inner.store.lock().unwrap();
-        self.publish_pending(&mut store)?;
-        let stats = store.compact_sealed_vectors(keep_recent_fp32)?;
-        if stats.compacted_segments > 0 {
-            *self.inner.committed.write().unwrap() = Committed::from_store(&store);
-        }
-        Ok(stats)
+        self.compact(CompactionScope::Sealed { keep_recent_fp32 })
     }
 
     pub fn compact_vectors(&self) -> Result<CompactionStats> {
+        self.compact(CompactionScope::All)
+    }
+
+    fn compact(&self, scope: CompactionScope) -> Result<CompactionStats> {
         let mut store = self.inner.store.lock().unwrap();
         self.publish_pending(&mut store)?;
-        let stats = store.compact_vectors()?;
-        if stats.compacted_segments > 0 {
-            *self.inner.committed.write().unwrap() = Committed::from_store(&store);
+        // Rotation and staging leave every published offset valid. Drain
+        // in-flight reads only if and when a segment is about to be replaced.
+        let mut layout = None;
+        let result = store.compact(scope, || {
+            layout = Some(self.inner.layout.write().unwrap());
+        });
+        // Rotation can move the journal end even when no FP32 row changed.
+        // On an interrupted rewrite, withdraw the old locations before unlocking.
+        *self.inner.committed.write().unwrap() = Committed::from_store(&store);
+        drop(layout);
+        result
+    }
+
+    pub(crate) fn pin_layout(&self) -> Layout<'_> {
+        Layout {
+            _guard: self.inner.layout.read().unwrap(),
+            shared: &self.inner,
         }
-        Ok(stats)
     }
 
     pub fn apply(&self, mutations: &[Mutation]) -> Result<u64> {
@@ -257,35 +268,11 @@ impl SharedStore {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
-        let (heads, locations) = {
-            let committed = self.inner.committed.read().unwrap();
-            let snapshot = committed.as_ref().ok_or(Error::RecoveryRequired)?;
-            (snapshot.heads.clone(), snapshot.locations.clone())
-        };
-        heads
-            .get(key)
-            .map(|id| {
-                self.inner
-                    .reader
-                    .load(id, locations.get(id).expect("indexed head"))
-            })
-            .transpose()
+        self.pin_layout().get(key)
     }
 
     pub fn get_by_id(&self, id: &str) -> Result<Option<Record>> {
-        let locations = self
-            .inner
-            .committed
-            .read()
-            .unwrap()
-            .as_ref()
-            .ok_or(Error::RecoveryRequired)?
-            .locations
-            .clone();
-        locations
-            .get(id)
-            .map(|at| self.inner.reader.load(id, at))
-            .transpose()
+        self.pin_layout().get_by_id(id)
     }
 
     pub fn retrieve(
@@ -347,7 +334,24 @@ impl SharedStore {
             snapshot.retrieval.clone(),
             snapshot.query_heads.clone(),
             snapshot.heads.clone(),
-            snapshot.cursor,
+            snapshot.journal.end,
+        ))
+    }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn journal_snapshot(
+        &self,
+    ) -> Result<(
+        Arc<crate::retrieval::RetrievalIndex>,
+        super::Heads,
+        super::journal::Journal,
+    )> {
+        let guard = self.inner.committed.read().unwrap();
+        let snapshot = guard.as_ref().ok_or(Error::RecoveryRequired)?;
+        Ok((
+            snapshot.retrieval.clone(),
+            snapshot.query_heads.clone(),
+            snapshot.journal.clone(),
         ))
     }
 
@@ -358,38 +362,12 @@ impl SharedStore {
             .read()
             .unwrap()
             .as_ref()
-            .map(|s| s.cursor)
+            .map(|s| s.journal.end)
             .ok_or(Error::RecoveryRequired)
     }
 
     pub(crate) fn recalled_records(&self, ids: &[String]) -> Result<Vec<Record>> {
-        let locations = self
-            .inner
-            .committed
-            .read()
-            .unwrap()
-            .as_ref()
-            .ok_or(Error::RecoveryRequired)?
-            .locations
-            .clone();
-        let reader = &self.inner.reader;
-        let mut records = vec![None; ids.len()];
-        let mut misses = Vec::new();
-        for (i, id) in ids.iter().enumerate() {
-            let at = locations
-                .get(id)
-                .ok_or_else(|| Error::Corrupt(format!("missing recalled record {id}")))?;
-            if let Some(record) = reader.cache.shard(id).lock().unwrap().get(id) {
-                records[i] = Some(record);
-            } else {
-                misses.push((i, at));
-            }
-        }
-        misses.sort_unstable_by_key(|(_, at)| at.location);
-        for (i, at) in misses {
-            records[i] = Some(reader.load_miss(&ids[i], at)?);
-        }
-        Ok(records.into_iter().map(Option::unwrap).collect())
+        self.pin_layout().recalled_records(ids)
     }
 
     #[cfg(feature = "engine")]
@@ -416,6 +394,77 @@ impl SharedStore {
 
     pub fn data_syncs(&self) -> Result<u64> {
         self.read(|store| Ok(store.data_syncs()))
+    }
+}
+
+/// Keep the physical segment layout fixed from location lookup through I/O.
+/// Do not take the writer lock or recursively pin the layout under this guard.
+pub(crate) struct Layout<'a> {
+    _guard: std::sync::RwLockReadGuard<'a, ()>,
+    shared: &'a Shared,
+}
+
+impl Layout<'_> {
+    fn get(&self, key: &str) -> Result<Option<Record>> {
+        let (heads, locations) = {
+            let committed = self.shared.committed.read().unwrap();
+            let snapshot = committed.as_ref().ok_or(Error::RecoveryRequired)?;
+            (snapshot.heads.clone(), snapshot.locations.clone())
+        };
+        heads
+            .get(key)
+            .map(|id| {
+                self.shared
+                    .reader
+                    .load(id, locations.get(id).expect("indexed head"))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn get_by_id(&self, id: &str) -> Result<Option<Record>> {
+        let locations = self
+            .shared
+            .committed
+            .read()
+            .unwrap()
+            .as_ref()
+            .ok_or(Error::RecoveryRequired)?
+            .locations
+            .clone();
+        locations
+            .get(id)
+            .map(|at| self.shared.reader.load(id, at))
+            .transpose()
+    }
+
+    fn recalled_records(&self, ids: &[String]) -> Result<Vec<Record>> {
+        let locations = self
+            .shared
+            .committed
+            .read()
+            .unwrap()
+            .as_ref()
+            .ok_or(Error::RecoveryRequired)?
+            .locations
+            .clone();
+        let reader = &self.shared.reader;
+        let mut records = vec![None; ids.len()];
+        let mut misses = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            let at = locations
+                .get(id)
+                .ok_or_else(|| Error::Corrupt(format!("missing recalled record {id}")))?;
+            if let Some(record) = reader.cache.shard(id).lock().unwrap().get(id) {
+                records[i] = Some(record);
+            } else {
+                misses.push((i, at));
+            }
+        }
+        misses.sort_unstable_by_key(|(_, at)| at.location);
+        for (i, at) in misses {
+            records[i] = Some(reader.load_miss(&ids[i], at)?);
+        }
+        Ok(records.into_iter().map(Option::unwrap).collect())
     }
 }
 
@@ -542,6 +591,103 @@ mod tests {
         drop(guard);
         reader.join().unwrap();
         assert_eq!(originals.unwrap()[0].memory.id, "a");
+    }
+
+    #[test]
+    fn already_compact_segments_can_be_scanned_while_readers_pin_the_layout() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Store::open(
+            dir.path(),
+            Options::default().with_vector_storage(VectorStorage::CompactSq8),
+        )?
+        .into_shared();
+        db.apply_with_embeddings(&[put("a", "a")], &[Some(&[1.; 256])])?;
+        let pinned = db.pin_layout();
+        let peer = db.clone();
+        let (send, receive) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let result = peer.compact_vectors();
+            send.send(()).unwrap();
+            result
+        });
+        let done = receive.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(pinned.get_by_id("a")?.unwrap().memory.id, "a");
+        drop(pinned);
+        assert_eq!(writer.join().unwrap()?, CompactionStats::default());
+        done.expect("a compaction without a file replacement must not wait for readers");
+        Ok(())
+    }
+
+    #[test]
+    fn in_flight_record_read_pins_offsets_until_compaction_can_publish() -> Result<()> {
+        let dir = tempdir()?;
+        let shared = Store::open_with_block_cache(
+            dir.path(),
+            Options {
+                cache_bytes: 8192,
+                ..Default::default()
+            },
+            8192,
+        )?
+        .into_shared();
+        for id in ["a", "b"] {
+            shared.apply_with_embeddings(&[put(id, id)], &[Some(&[1.; 2048])])?;
+        }
+        let pinned = shared.pin_layout();
+        // Pin before taking locations, then allow the compactor to take the
+        // append lock. The old layout must remain readable without that lock.
+        let peer = shared.clone();
+        let writer = std::thread::spawn(move || peer.compact_vectors());
+        let start = std::time::Instant::now();
+        while shared.inner.store.try_lock().is_ok() && !writer.is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        assert!(!writer.is_finished());
+        assert_eq!(pinned.get_by_id("b")?.unwrap().memory.id, "b");
+        drop(pinned);
+        assert_eq!(writer.join().unwrap()?.compacted_vectors, 2);
+        assert_eq!(shared.get("b")?.unwrap().memory.id, "b");
+        let ids = ["b".to_owned(), "a".to_owned()];
+        let rows = shared.recalled_records(&ids)?;
+        assert_eq!(
+            rows.into_iter().map(|r| r.memory.id).collect::<Vec<_>>(),
+            ids
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_compaction_withdraws_all_shared_read_paths_until_reopen() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Store::open(dir.path(), Options::default())?.into_shared();
+        for id in ["a", "b"] {
+            db.apply_with_embeddings(&[put(id, id)], &[Some(&[1.; 256])])?;
+        }
+        assert!(db.get("b")?.is_some()); // prime the decoded cache
+        let bad = super::super::checkpoint::path_for(dir.path(), 1);
+        std::fs::create_dir(&bad)?;
+        assert!(db.compact_vectors().is_err());
+        assert!(matches!(db.get("b"), Err(Error::RecoveryRequired)));
+        assert!(matches!(db.get_by_id("a"), Err(Error::RecoveryRequired)));
+        assert!(matches!(
+            db.recalled_records(&["b".into()]),
+            Err(Error::RecoveryRequired)
+        ));
+        assert!(matches!(
+            db.retrieval_snapshot(),
+            Err(Error::RecoveryRequired)
+        ));
+        assert!(matches!(
+            db.apply(&[put("c", "c")]),
+            Err(Error::RecoveryRequired)
+        ));
+        drop(db);
+        std::fs::remove_dir(&bad)?;
+        let mut db = Store::open(dir.path(), Options::default())?;
+        assert_eq!(db.get("b")?.unwrap().memory.id, "b");
+        assert_eq!(db.apply(&[put("c", "c")])?, 3);
+        Ok(())
     }
 
     #[test]

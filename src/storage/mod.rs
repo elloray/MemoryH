@@ -36,6 +36,11 @@ pub struct Store {
     pub(super) vector_storage: VectorStorage,
 }
 
+enum CompactionScope {
+    All,
+    Sealed { keep_recent_fp32: usize },
+}
+
 pub(super) struct RecordReader {
     pub(super) log: LogReader,
     pub(super) cache: RecordCache,
@@ -104,29 +109,50 @@ impl Store {
     /// format, keeping the most recent `keep_recent_fp32` sealed segments (and
     /// the active tail) untouched.
     pub fn compact_sealed_vectors(&mut self, keep_recent_fp32: usize) -> Result<CompactionStats> {
-        self.ensure_available()?;
-        let stats = self
-            .log
-            .compact_sealed_segments(keep_recent_fp32, &mut self.index)?;
-        if stats.compacted_segments > 0 {
-            self.reader.log.clear_handles();
-            if let Some(blocks) = &self.reader.blocks {
-                blocks.clear();
-            }
-        }
-        Ok(stats)
+        self.compact(CompactionScope::Sealed { keep_recent_fp32 }, || {})
     }
 
     /// Rotate the active segment if non-empty and strip raw FP32 vectors from
     /// all sealed segments into compact SQ8 format.
     pub fn compact_vectors(&mut self) -> Result<CompactionStats> {
+        self.compact(CompactionScope::All, || {})
+    }
+
+    fn compact(
+        &mut self,
+        scope: CompactionScope,
+        before_first_replace: impl FnOnce(),
+    ) -> Result<CompactionStats> {
         self.ensure_available()?;
-        self.log.rotate_for_compaction(&mut self.index)?;
-        self.compact_sealed_vectors(0)
+        let keep_recent_fp32 = match scope {
+            CompactionScope::Sealed { keep_recent_fp32 } => keep_recent_fp32,
+            CompactionScope::All => {
+                if let Err(error) = self.log.rotate_for_compaction(&mut self.index) {
+                    self.recovery_required = true;
+                    return Err(error);
+                }
+                0
+            }
+        };
+        let stats = self.log.compact_sealed_segments(
+            keep_recent_fp32,
+            &mut self.index,
+            &mut self.recovery_required,
+            before_first_replace,
+        )?;
+        if stats.compacted_segments > 0 {
+            self.reader.log.clear_handles();
+            if let Some(blocks) = &self.reader.blocks {
+                blocks.clear();
+            }
+            self.recovery_required = false;
+        }
+        Ok(stats)
     }
 
     #[cfg(feature = "engine")]
     pub(crate) fn pin_record(&self, id: &str) -> Result<PinnedRecord> {
+        self.ensure_available()?;
         let at = self
             .index
             .by_id
@@ -362,7 +388,7 @@ impl Store {
         visit: impl FnMut(u64, &[Mutation]) -> Result<()>,
     ) -> Result<()> {
         self.ensure_available()?;
-        cursor.visit(self.log.directory(), self.log.end(), visit)
+        cursor.visit(self.log.directory(), &self.journal(), visit)
     }
 
     /// Enumerate visible keys and their record IDs for a retrieval index.

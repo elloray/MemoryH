@@ -19,6 +19,8 @@ pub(crate) struct RecordLocation {
 pub(crate) struct Index {
     pub(super) delta: Option<checkpoint::Delta>,
     pub(super) history_hash: u32,
+    pub(super) mutation_hash: u32,
+    pub(super) prefixes: super::journal::Prefixes,
     pub(super) revision: u64,
     pub(super) versions: BTreeMap<String, Vec<Version>>,
     pub(super) heads: super::Heads,
@@ -194,6 +196,7 @@ impl Index {
         map: Option<(&Arc<memmap2::Mmap>, usize)>,
     ) {
         self.audits = Default::default();
+        self.mutation_hash = super::format::mutation_hash(self.mutation_hash, payload, &entries);
         for entry in entries {
             let text = prepared.next().and_then(Option::take);
             let key = entry.operation.key();
@@ -218,6 +221,7 @@ impl Index {
                 Operation::Write {
                     id,
                     body,
+                    source,
                     ref meta,
                     supersedes,
                     ..
@@ -230,11 +234,9 @@ impl Index {
                         if index_key != key && self.query_heads.is_none() {
                             self.query_heads = Some(self.heads.clone());
                         }
-                        let mut prepared =
-                            text.unwrap_or_else(|| retrieval::PreparedText::new(&index_key, body));
-                        if let Some(meta) = meta {
-                            prepared.add_entities(&meta.entities);
-                        }
+                        let prepared = text.unwrap_or_else(|| {
+                            retrieval::PreparedText::new(&index_key, body, meta.as_deref())
+                        });
                         let (embedding, compact_dim, original) = match entry.embedding {
                             StoredEmbedding::None => (None, None, None),
                             StoredEmbedding::Fp32(raw) => {
@@ -268,7 +270,7 @@ impl Index {
                             original,
                             prepared,
                         );
-                        index.set_facets(id, key, meta.as_deref());
+                        index.set_facets(id, key, source, meta.as_deref());
                     }
                     let span = entry.span;
                     let record = RecordLocation {
@@ -327,12 +329,21 @@ impl Index {
         history.update(payload);
         self.history_hash = history.finalize();
         self.revision = revision;
+        self.prefixes.record(
+            location,
+            payload.len(),
+            (revision, self.history_hash, self.mutation_hash),
+        );
     }
 }
 
 pub(crate) fn owned_mutations(payload: &[u8]) -> Result<(u64, Vec<Mutation>)> {
     let (revision, entries) = decode_batch(payload)?;
-    let batch: Vec<_> = entries
+    Ok((revision, owned_entries(entries)))
+}
+
+pub(super) fn owned_entries(entries: Vec<Entry<'_>>) -> Vec<Mutation> {
+    entries
         .into_iter()
         .map(|entry| match entry.operation {
             Operation::Write {
@@ -363,8 +374,7 @@ pub(crate) fn owned_mutations(payload: &[u8]) -> Result<(u64, Vec<Mutation>)> {
                 expected_id: expected_id.into(),
             },
         })
-        .collect();
-    Ok((revision, batch))
+        .collect()
 }
 
 pub(crate) fn embedding_values(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {

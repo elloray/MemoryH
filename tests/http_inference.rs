@@ -198,7 +198,6 @@ fn bad_shapes_indices_or_missing_logits_fail_the_entire_batch() {
 }
 
 #[test]
-#[ignore = "requires the ScaNN shared library and MEMORYH_DERIVED_VIEWS=0"]
 fn two_stores_share_an_http_adapter_with_overlapping_queries() {
     use memoryh::engine::{
         EngineModels, MemoryEngine,
@@ -206,7 +205,6 @@ fn two_stores_share_an_http_adapter_with_overlapping_queries() {
     };
     use memoryh::{Memory, Mutation, Options};
     use std::sync::{Condvar, Mutex};
-    assert_eq!(std::env::var("MEMORYH_DERIVED_VIEWS").as_deref(), Ok("0"));
     let dir = tempfile::tempdir().unwrap();
     tokenizer(dir.path());
     let overlap = (Mutex::new(0), Condvar::new());
@@ -250,6 +248,7 @@ fn two_stores_share_an_http_adapter_with_overlapping_queries() {
         Some(Arc::new(rerank)),
     )
     .unwrap()
+    .with_derived_views(false)
     .with_llm_router(ModelRouter::new(planner));
     let stores: Vec<_> = ["one", "two"]
         .iter()
@@ -281,7 +280,6 @@ fn two_stores_share_an_http_adapter_with_overlapping_queries() {
 }
 
 #[test]
-#[ignore = "requires the ScaNN shared library and MEMORYH_DERIVED_VIEWS=0"]
 fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
     use memoryh::engine::{
         EngineModels, FP16_MARKER, MemoryEngine,
@@ -330,9 +328,9 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
                     if q == "needle shop" && d.contains("needle shop") {
                         return 8.;
                     }
-                    let hit = if q.contains("Known clue: Zhou") {
+                    let hit = if q.contains("Zhou") {
                         d.contains("cousin")
-                    } else if q.contains("Known clue: Ming") {
+                    } else if q.contains("Ming") {
                         d.contains("Suzhou")
                     } else {
                         q == "all positive"
@@ -344,7 +342,6 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
                 .collect())
         }
     }
-    assert_eq!(std::env::var("MEMORYH_DERIVED_VIEWS").as_deref(), Ok("0"));
     let dir = tempfile::tempdir().unwrap();
     tokenizer(dir.path());
     let shared = Arc::new(Mutex::new(Vec::new()));
@@ -397,6 +394,7 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
         Some(Arc::new(Adapter(ResourceKind::RemoteApi))),
     )
     .unwrap()
+    .with_derived_views(false)
     .with_llm_router(ModelRouter::new(planner));
     let make = |i: usize, body: &str| {
         Mutation::Put(Memory {

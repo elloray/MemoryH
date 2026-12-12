@@ -1,4 +1,4 @@
-use super::{Write, annotated, python_error};
+use super::{Write, annotated, compaction_stats, python_error};
 use crate::engine::{
     EmbeddingAdapter, EngineModels, EvidenceMode, FP16_MARKER, MemoryEngine, QueryContext,
     RerankAdapter,
@@ -119,7 +119,7 @@ impl PyMemoryEngine {
 #[pymethods]
 impl PyMemoryEngine {
     #[new]
-    #[pyo3(signature=(path,encoder,reranker,runtime,threads=4,*,callbacks=None,cache_bytes=None,segment_bytes=None,embedding_space=None,embedding_dimension=1024,rerank_family="yuanbao",rerank_concurrency=1))]
+    #[pyo3(signature=(path,encoder,reranker,runtime,threads=4,*,callbacks=None,cache_bytes=None,segment_bytes=None,embedding_space=None,embedding_dimension=1024,rerank_family="yuanbao",rerank_concurrency=1,vector_storage="fp32"))]
     fn new(
         py: Python<'_>,
         path: PathBuf,
@@ -134,8 +134,10 @@ impl PyMemoryEngine {
         embedding_dimension: usize,
         rerank_family: &str,
         rerank_concurrency: usize,
+        vector_storage: &str,
     ) -> PyResult<Self> {
-        let mut options = Options::default();
+        let mut options = Options::default()
+            .with_vector_storage(vector_storage.parse().map_err(PyValueError::new_err)?);
         if let Some(size) = cache_bytes {
             options.cache_bytes = size;
         }
@@ -215,6 +217,30 @@ impl PyMemoryEngine {
         })
         .map_err(python_error)
     }
+    /// Rotate the active segment and compact all FP32 vectors into SQ8.
+    fn compact_vectors(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let store = self.store()?;
+        compaction_stats(
+            py,
+            py.detach(|| store.compact_vectors())
+                .map_err(python_error)?,
+        )
+    }
+
+    /// Compact sealed segments except for the most recent keep_recent_fp32.
+    #[pyo3(signature = (keep_recent_fp32=0))]
+    fn compact_sealed_vectors(
+        &self,
+        py: Python<'_>,
+        keep_recent_fp32: usize,
+    ) -> PyResult<Py<PyDict>> {
+        let store = self.store()?;
+        compaction_stats(
+            py,
+            py.detach(|| store.compact_sealed_vectors(keep_recent_fp32))
+                .map_err(python_error)?,
+        )
+    }
     #[pyo3(signature=(records,*,metadata=None))]
     fn apply(
         &self,
@@ -242,17 +268,7 @@ impl PyMemoryEngine {
         let store = self.store()?;
         py.detach(|| store.get_at(key, revision))
             .map_err(python_error)?
-            .map(|r| {
-                let d = PyDict::new(py);
-                d.set_item("id", r.memory.id)?;
-                d.set_item("key", r.memory.key)?;
-                d.set_item("source", r.memory.source)?;
-                d.set_item("metadata", pythonize::pythonize(py, &r.memory.meta)?)?;
-                d.set_item("body", r.memory.body)?;
-                d.set_item("revision", r.revision)?;
-                d.set_item("supersedes", r.supersedes)?;
-                Ok(d.unbind())
-            })
+            .map(|r| super::record_dict(py, r))
             .transpose()
     }
 

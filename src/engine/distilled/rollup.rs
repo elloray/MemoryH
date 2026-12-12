@@ -688,7 +688,7 @@ impl Snapshot {
                 std::cmp::Reverse(s.len()),
             )
         });
-        let as_of = view.context.question_date.map(|d| d.to_string());
+        let as_of = view.context.cutoff_date().map(|d| d.to_string());
         let mut per_domain = Vec::new();
         let mut seen_pages = HashSet::new();
         for (bucket, seeds) in buckets {
@@ -718,7 +718,7 @@ impl Snapshot {
             let mut atoms = Vec::new();
             for id in ids {
                 let s = &self.entries[id];
-                if !view.context.visible(&s.record)
+                if !view.context.filter.matches(s.record.memory.meta.as_deref())
                     || s.meta.through_revision > view.revision
                     || !s.meta.valid_on(as_of.as_deref())
                     || view.raw.contains_id(id)
@@ -731,7 +731,8 @@ impl Snapshot {
                     .iter()
                     .zip(&s.meta.source_days)
                     .all(|((k, id), day)| {
-                        view.heads.get(k) == Some(id) && visible_day(view.context, id, *day)
+                        view.heads.get(k) == Some(id)
+                            && visible_source(view.context, view.raw, id, *day)
                     })
                 {
                     continue;

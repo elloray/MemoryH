@@ -9,6 +9,7 @@ use std::sync::Arc;
 struct Row {
     number: u64,
     vector: u64,
+    context_signature: u64,
     id: [u32; 2],
     key: [u32; 2],
     terms: [u32; 2],
@@ -33,6 +34,7 @@ pub(super) struct View<'a> {
     pub key: &'a str,
     pub number: u64,
     pub vector: Option<u64>,
+    pub context_signature: u64,
     pub terms: &'a [u64],
     pub len: usize,
     pub user: bool,
@@ -43,6 +45,7 @@ impl<'a> From<&'a Document> for View<'a> {
             key: &d.key,
             number: d.number,
             vector: d.vector,
+            context_signature: d.context_signature,
             terms: &d.terms,
             len: d.len,
             user: d.user,
@@ -76,6 +79,7 @@ impl Directory {
                 user: u32::from(d.user),
                 number: d.number,
                 vector: d.vector.unwrap_or(0),
+                context_signature: d.context_signature,
             });
         }
         Ok(Self {
@@ -121,6 +125,7 @@ impl Table {
             key: self.text(r.key),
             number: r.number,
             vector: (r.vector != 0).then_some(r.vector),
+            context_signature: r.context_signature,
             terms: &self.terms.as_slice()[range(r.terms)],
             len: r.length as usize,
             user: r.user != 0,

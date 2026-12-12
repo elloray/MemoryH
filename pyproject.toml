@@ -12,6 +12,9 @@ requires-python = ">=3.12"
 [tool.maturin]
 module-name = "memoryh_store"
 features = ["python", "pyo3/extension-module"]
+# Post-link stripping can misalign the Mach-O string table on Apple Silicon.
+# Keep the linker's layout for the extension, without changing Rust binaries.
+rustc-args = ["-C", "strip=none"]
 
 [tool.uv]
 cache-keys = [

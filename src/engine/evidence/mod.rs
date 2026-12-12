@@ -30,22 +30,12 @@ pub struct QueryContext {
 
 /// Accept ISO and LongMemEval date prefixes, including a following time or weekday.
 pub fn session_date(source: &str) -> Option<Date> {
-    let source = source.trim_start();
-    let prefix = source.get(..10)?;
-    let separator = prefix.as_bytes()[4];
-    if !matches!(separator, b'/' | b'-')
-        || prefix.as_bytes()[7] != separator
-        || source
-            .as_bytes()
-            .get(10)
-            .is_some_and(|b| !matches!(b, b' ' | b'T' | b'(' | b'\t'))
-    {
-        return None;
-    }
-    let year = prefix.get(..4)?.parse().ok()?;
-    let month: u8 = prefix.get(5..7)?.parse().ok()?;
-    let day = prefix.get(8..)?.parse().ok()?;
+    let (year, month, day) = crate::metadata::date_prefix(source)?;
     Date::from_calendar_date(year, month.try_into().ok()?, day).ok()
+}
+
+fn midnight_ms(day: Date) -> i64 {
+    day.midnight().assume_utc().unix_timestamp() * 1000
 }
 
 fn weekday(date: Date) -> &'static str {
@@ -71,31 +61,47 @@ impl QueryContext {
             .or_else(|| record.memory.session_day())
     }
 
+    pub(super) fn cutoff_date(&self) -> Option<Date> {
+        let as_of = self.as_of_ms.and_then(crate::metadata::utc_day);
+        self.question_date.into_iter().chain(as_of).min()
+    }
+
+    /// The end of a question day is inclusive. A simultaneous millisecond
+    /// constraint can only narrow it. Used for the ordered recall index.
+    pub(crate) fn cutoff_ms(&self) -> Option<i64> {
+        self.question_date
+            .map(|d| midnight_ms(d) + 86_399_999)
+            .into_iter()
+            .chain(self.as_of_ms)
+            .min()
+    }
+
+    pub(crate) fn visible_time(&self, id: &str, time: Option<crate::metadata::RecordTime>) -> bool {
+        let override_day = self.session_dates.get(id).copied();
+        let instant = time.and_then(|t| t.instant());
+        let Some(day) = override_day else {
+            return self
+                .cutoff_ms()
+                .zip(instant)
+                .is_none_or(|(end, ms)| ms <= end);
+        };
+        // A host override replaces the calendar date, but never erases a
+        // precise source timestamp from a millisecond cutoff.
+        let ms = match time {
+            Some(crate::metadata::RecordTime::Millis(ms)) => ms,
+            _ => midnight_ms(day),
+        };
+        self.as_of_ms.is_none_or(|end| ms <= end) && self.question_date.is_none_or(|end| day <= end)
+    }
+
     pub(super) fn visible(&self, record: &Record) -> bool {
-        self.filter.matches(record.memory.meta.as_deref())
-            && self.as_of_ms.is_none_or(|cutoff| {
-                record
-                    .memory
-                    .meta
-                    .as_ref()
-                    .and_then(|m| m.timestamp_ms)
-                    .map_or_else(
-                        || {
-                            self.date_of(record)
-                                .zip(
-                                    time::OffsetDateTime::from_unix_timestamp_nanos(
-                                        i128::from(cutoff) * 1_000_000,
-                                    )
-                                    .ok(),
-                                )
-                                .is_none_or(|(date, time)| date <= time.date())
-                        },
-                        |ms| ms <= cutoff,
-                    )
-            })
-            && self
-                .question_date
-                .is_none_or(|q| self.date_of(record).is_none_or(|d| d <= q))
+        let m = &record.memory;
+        self.filter.matches(m.meta.as_deref())
+            && (self.cutoff_ms().is_none()
+                || self.visible_time(
+                    &m.id,
+                    crate::metadata::RecordTime::new(&m.source, m.meta.as_deref()),
+                ))
     }
 
     pub(super) fn header(&self, record: &Record) -> String {

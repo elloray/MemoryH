@@ -674,6 +674,52 @@ fn legacy_and_explicit_turns_share_context_and_coordinate_validation() {
 }
 
 #[test]
+fn tag_filtered_keywords_only_inherit_entities_from_matching_turns() -> memoryh::Result<()> {
+    use memoryh::{MemoryFilter, MemoryMeta};
+    let dir = tempdir()?;
+    let options = Options {
+        segment_bytes: 64,
+        ..Default::default()
+    };
+    let mut store = Store::open(dir.path(), options.clone())?;
+    for (n, tag, entity) in [
+        (1, "public", "Orchid"),
+        (2, "private", "Redwoods"),
+        (3, "public", ""),
+    ] {
+        let id = format!("D:{n}");
+        let m = memory(&id, &id, "a walk").with_metadata(MemoryMeta {
+            tags: vec![tag.into()],
+            entities: vec![entity.into()],
+            ..Default::default()
+        });
+        store.apply(&[Mutation::Put(m)])?;
+    }
+    drop(store);
+    let shared = Store::open(dir.path(), options)?.into_shared();
+    let visible = MemoryFilter {
+        tags: vec!["public".into()],
+        ..Default::default()
+    };
+    let matches = |text, filter| -> memoryh::Result<bool> {
+        let hits = shared.retrieve_filtered(
+            &[Query {
+                text,
+                embedding: None,
+            }],
+            &SearchOptions::default(),
+            SearchMethod::Keywords,
+            filter,
+        )?;
+        Ok(hits.iter().any(|r| r.memory.id == "D:3"))
+    };
+    assert!(!matches("Redwoods", &visible)?);
+    assert!(matches("Orchid", &visible)?);
+    assert!(matches("Redwoods", &MemoryFilter::default())?);
+    Ok(())
+}
+
+#[test]
 fn scoped_turns_survive_compaction_archival_and_wal_recovery() {
     use memoryh::{MemoryFilter, MemoryMeta, PrefixLeaf, TreeLayout};
     let temp = tempdir().unwrap();
@@ -787,16 +833,51 @@ fn scoped_turns_survive_compaction_archival_and_wal_recovery() {
     };
     verify(&mut store);
     drop(store);
-    assert!(dir.join(".memoryh-compaction-v6").is_file());
+    assert!(dir.join(".memoryh-compaction-v7").is_file());
     let mut reopened = Store::open(dir, options.clone()).unwrap();
     verify(&mut reopened);
     assert!(reopened.archive_retired_segments(0).unwrap() >= 2);
     drop(reopened);
-    fs::write(dir.join(".memoryh-compaction-v6"), b"invalid manifest").unwrap();
+    fs::write(dir.join(".memoryh-compaction-v7"), b"invalid manifest").unwrap();
     let mut recovered = Store::open(dir, options).unwrap();
     verify(&mut recovered);
     assert!(matches!(
         recovered.apply(&[Mutation::Put(memory("v1", "other", "audit"))]),
         Err(Error::Conflict(_))
     ));
+}
+
+#[test]
+fn decoded_cache_includes_heap_allocations_owned_by_metadata() -> memoryh::Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(
+        dir.path(),
+        Options {
+            cache_bytes: 4096,
+            ..Default::default()
+        },
+    )?;
+    let oversized = memory("big", "big", "hello").with_metadata(memoryh::MemoryMeta {
+        entities: vec!["x".repeat(65536)],
+        ..Default::default()
+    });
+    let many_tags = memory("tags", "tags", "small").with_metadata(memoryh::MemoryMeta {
+        tags: (0..256).map(|i| i.to_string()).collect(),
+        ..Default::default()
+    });
+    store.apply(&[Mutation::Put(oversized), Mutation::Put(many_tags)])?;
+    for _ in 0..2 {
+        assert_eq!(
+            store.get("big")?.unwrap().memory.meta.unwrap().entities[0].len(),
+            65536
+        );
+        assert_eq!(
+            store.get("tags")?.unwrap().memory.meta.unwrap().tags.len(),
+            256
+        );
+    }
+    assert_eq!(store.cache_stats().entries, 0);
+    assert_eq!(store.cache_stats().bytes, 0);
+    assert_eq!(store.cache_stats().disk_reads, 4);
+    Ok(())
 }

@@ -30,6 +30,7 @@ pub struct EngineModels {
     pub(super) scann_library: PathBuf,
     pub(super) recall: RecallOptions,
     pub(super) recompute: RecomputeOptions,
+    derived_views: Option<bool>,
     pub(super) aspect_limit: usize,
     pub(super) yuanbao: bool,
     pub(super) card_tokenizer: Option<yuanbao::CardTokenizer>,
@@ -66,6 +67,23 @@ impl EngineModels {
     pub fn with_recall_options(mut self, options: RecallOptions) -> Self {
         self.recall = options;
         self
+    }
+
+    /// Select background distillation per engine, overriding MEMORYH_DERIVED_VIEWS.
+    pub fn with_derived_views(mut self, enabled: bool) -> Self {
+        self.derived_views = Some(enabled);
+        self
+    }
+
+    pub(super) fn derived_views_enabled(&self) -> Result<bool> {
+        if let Some(enabled) = self.derived_views {
+            return Ok(enabled);
+        }
+        match std::env::var("MEMORYH_DERIVED_VIEWS").as_deref() {
+            Ok("0") => Ok(false),
+            Ok("1") | Err(std::env::VarError::NotPresent) => Ok(true),
+            _ => Err(inference_error("MEMORYH_DERIVED_VIEWS must be 0 or 1")),
+        }
     }
 
     pub fn with_recompute_options(mut self, options: RecomputeOptions) -> Self {
@@ -256,6 +274,7 @@ impl EngineModels {
             scann_library: ScannLibrary::default_path(),
             recall: RecallOptions::default(),
             recompute: recompute_from_env()?,
+            derived_views: None,
             aspect_limit: positive_setting(
                 "MEMORYH_ASPECT_CANDIDATES",
                 if yuanbao { 16 } else { 40 },

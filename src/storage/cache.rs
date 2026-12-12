@@ -11,8 +11,8 @@ use crate::{Record, Result};
 
 pub(crate) const BLOCK_SIZE: usize = 4096;
 
-/// Counters cover this open handle. The byte charge includes record strings and
-/// fixed entry fields, but excludes allocator overhead and the lookup index.
+/// Counters cover this open handle. The byte charge includes the cloned record,
+/// metadata and owned buffers, excluding allocator overhead and the lookup index.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CacheStats {
     /// Reads served by the decoded-record cache.
@@ -105,7 +105,21 @@ impl Cache {
             + memory.key.len()
             + memory.source.len()
             + memory.body.len()
-            + record.supersedes.as_ref().map_or(0, String::len);
+            + record.supersedes.as_ref().map_or(0, String::len)
+            + memory.meta.as_deref().map_or(0, |meta| {
+                // String and Vec clones retain the contents, not spare capacity.
+                size_of::<crate::MemoryMeta>()
+                    + meta.session_id.as_ref().map_or(0, String::len)
+                    + meta.role.as_ref().map_or(0, String::len)
+                    + meta.namespace.as_ref().map_or(0, String::len)
+                    + (meta.tags.len() + meta.entities.len()) * size_of::<String>()
+                    + meta
+                        .tags
+                        .iter()
+                        .chain(&meta.entities)
+                        .map(String::len)
+                        .sum::<usize>()
+            });
         if charge > self.budget || self.contents.contains(&memory.id) {
             return;
         }

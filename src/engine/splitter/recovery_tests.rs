@@ -967,6 +967,32 @@ fn assistant_prefilter_keeps_named_people_and_modal_tasks_in_the_packed_sources(
 }
 
 #[test]
+fn repeated_or_ungrounded_items_do_not_trigger_a_second_extraction() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = AtomicUsize::new(0);
+    with_model(
+        |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let row = |i, name| json!([i, "user", "owned", name, ["object"], ""]);
+            answer(json!({"atoms":[
+                row(0, "bench"), row(0, "bench"), row(0, "bench"),
+                row(1, "piano"), row(1, "bench"), row(1, "chair")
+            ]}))
+        },
+        |splitter| {
+            let a = record("A:0", "user: I own a bench.".into());
+            let b = record("B:0", "user: I own a piano.".into());
+            let found = splitter
+                .distill_atoms(&[&a, &b], &Default::default())
+                .unwrap();
+            assert_eq!(found["A:0"].len(), 1);
+            assert_eq!(found["B:0"].len(), 1);
+        },
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn a_full_source_run_revisits_only_that_sentence_and_keeps_the_other_window() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = AtomicUsize::new(0);

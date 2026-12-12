@@ -93,6 +93,20 @@ pub enum VectorStorage {
     CompactSq8,
 }
 
+impl std::str::FromStr for VectorStorage {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fp32" => Ok(Self::Fp32),
+            "compact_sq8" | "compact-sq8" | "sq8" => Ok(Self::CompactSq8),
+            _ => Err(format!(
+                "invalid vector_storage {raw:?} (expected 'fp32' or 'compact_sq8')"
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// RAM budget for caching. Zero sends all record reads to disk.

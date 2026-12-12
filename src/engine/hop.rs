@@ -337,10 +337,8 @@ impl HopSearch<'_> {
                 raw_ids.push(id.clone());
             }
             if rank < 8 {
-                for key in evidence::neighbor_keys(self.read.raw.key_of(id)) {
-                    if let Some(neighbor) = self.read.heads.get(&key)
-                        && seen.insert(neighbor)
-                    {
+                for neighbor in self.read.neighbors(id) {
+                    if seen.insert(neighbor) {
                         raw_ids.push(neighbor.to_owned());
                     }
                 }

@@ -5,11 +5,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use super::{RecallOptions, ScannLibrary, ScannVectors};
-use crate::retrieval::{RecallHit, RetrievalIndex, dot, top_scores};
+use crate::retrieval::{LayoutId, RecallHit, RetrievalIndex, dot, top_scores};
 use crate::{Result, SharedStore};
 
 #[derive(Default)]
 pub(crate) struct ScannBase {
+    layout: LayoutId,
     generation: u64,
     main_through: u64,
     main: Option<Arc<ScannVectors>>,
@@ -34,6 +35,7 @@ impl ScannBase {
             _ => None,
         };
         Ok(Self {
+            layout: snapshot.layout,
             generation: snapshot.vector_generation,
             main_through: snapshot.vector_generation,
             main,
@@ -46,6 +48,9 @@ impl ScannBase {
         lib: &Arc<ScannLibrary>,
         snapshot: &RetrievalIndex,
     ) -> Result<Self> {
+        if self.layout != snapshot.layout {
+            return Self::build(lib, snapshot);
+        }
         snapshot.vectors.verify()?;
         let main_count = self.main.as_ref().map_or(0, |s| s.ids.len());
         let partitioned = |n: usize| n > lib.options.exact_threshold as usize;
@@ -71,6 +76,7 @@ impl ScannBase {
             snapshot.dimension.expect("main vector dimension"),
         )?;
         Ok(Self {
+            layout: snapshot.layout,
             generation: snapshot.vector_generation,
             main_through: self.main_through,
             main: self.main.clone(),
@@ -84,6 +90,7 @@ impl ScannBase {
         opts: RecallOptions,
     ) -> bool {
         self.main.is_some()
+            && self.layout == snapshot.layout
             && self.generation <= snapshot.vector_generation
             && snapshot.vector_ids.len() > opts.exact_threshold as usize
     }
@@ -93,45 +100,21 @@ impl ScannBase {
         queries: &[&[f32]],
         opts: RecallOptions,
     ) -> Result<Vec<Vec<RecallHit>>> {
-        Ok(self
-            .search_batch_with_recompute(
-                snapshot,
-                queries,
-                opts,
-                crate::retrieval::RecomputeOptions {
-                    max_recompute: 0,
-                    ..Default::default()
-                },
-                |_| Ok(std::collections::HashMap::new()),
-            )?
-            .0)
-    }
-
-    pub(in crate::retrieval) fn search_batch_with_recompute(
-        &self,
-        snapshot: &RetrievalIndex,
-        queries: &[&[f32]],
-        opts: RecallOptions,
-        recompute_opts: crate::retrieval::RecomputeOptions,
-        recompute: impl FnMut(&[&str]) -> Result<std::collections::HashMap<String, Arc<Vec<f32>>>>,
-    ) -> Result<(Vec<Vec<RecallHit>>, crate::retrieval::rows::RecomputeStats)> {
         snapshot.vectors.verify()?;
         if !self.partitioned_for(snapshot, opts) {
-            return snapshot.vectors.scores_batch_with_recompute(
+            return Ok(snapshot.vectors.scores_selected(
                 queries,
                 opts.vector_limit,
                 true,
-                recompute_opts,
                 |g| snapshot.vector_name(g),
-                recompute,
-            );
+                None,
+            ));
         }
         use rayon::prelude::*;
-        let hits = queries
+        queries
             .par_iter()
             .map(|query| self.partitioned(snapshot, query, opts))
-            .collect::<Result<Vec<_>>>()?;
-        Ok((hits, crate::retrieval::rows::RecomputeStats::default()))
+            .collect()
     }
 
     fn partitioned(
@@ -197,8 +180,13 @@ struct Stamp {
     dim: u32,
 }
 impl Stamp {
+    // RevisionCursor gained a logical checksum. Reject earlier bincode
+    // layouts before decoding their variable-length document directories.
+    const MAGIC: &[u8] = b"MHSCN002";
+
     fn read(path: &std::path::Path) -> Option<(Self, super::DocNumbers)> {
         let bytes = std::fs::read(path.join("memoryh.stamp")).ok()?;
+        let bytes = bytes.strip_prefix(Self::MAGIC)?;
         let (payload, crc) = bytes.split_at_checked(bytes.len().checked_sub(4)?)?;
         if crc32fast::hash(payload) != u32::from_le_bytes(crc.try_into().ok()?) {
             return None;
@@ -221,7 +209,7 @@ impl Stamp {
         }
         let mut cursor = self.cursor;
         cursor
-            .frames(directory, desired.cursor.position, |_, _| Ok(()))
+            .frames(directory, desired.cursor.position, u64::MAX, |_, _| Ok(()))
             .is_ok()
             && cursor == desired.cursor
     }
@@ -239,6 +227,7 @@ impl Stamp {
         if base.save(path)? {
             let mut tmp = tempfile::NamedTempFile::new_in(path)?;
             let bytes = bincode::serialize(&(self, &base.ids)).map_err(super::scann_error)?;
+            tmp.write_all(Self::MAGIC)?;
             tmp.write_all(&bytes)?;
             tmp.write_all(&crc32fast::hash(&bytes).to_le_bytes())?;
             tmp.as_file().sync_all()?;
@@ -311,7 +300,7 @@ impl VectorIndex {
         {
             return Ok(());
         }
-        if snapshot.vector_generation != current.generation {
+        if snapshot.layout != current.layout || snapshot.vector_generation != current.generation {
             let stamp = Stamp {
                 cursor,
                 options: library.options,
@@ -324,10 +313,15 @@ impl VectorIndex {
                 && stamp.count > library.options.exact_threshold as usize
                 && let Some((saved, ids)) = Stamp::read(path)
                 && ids.len() == saved.count
-                && saved.accepts(&stamp, &store.directory()?)
+                && {
+                    let directory = store.directory()?;
+                    let _layout = store.pin_layout();
+                    saved.accepts(&stamp, &directory)
+                }
                 && let Some(main) = ScannVectors::restore(library, path, ids, saved.dim)
             {
                 current = Arc::new(ScannBase {
+                    layout: snapshot.layout,
                     generation: saved.generation,
                     main_through: saved.generation,
                     main: Some(Arc::new(main)),
@@ -388,6 +382,33 @@ mod tests {
     }
 
     #[test]
+    fn native_stamp_requires_a_matching_version_and_checksum() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("memoryh.stamp");
+        let stamp = Stamp {
+            cursor: Default::default(),
+            options: Default::default(),
+            generation: 1,
+            count: 1,
+            dim: 2,
+        };
+        let ids = super::super::DocNumbers::Small(vec![1]);
+        let mut bytes = bincode::serialize(&(&stamp, &ids)).unwrap();
+        bytes.extend(crc32fast::hash(&bytes).to_le_bytes());
+        std::fs::write(&path, &bytes)?;
+        assert!(Stamp::read(dir.path()).is_none());
+        let mut versioned = [Stamp::MAGIC, &bytes].concat();
+        std::fs::write(&path, &versioned)?;
+        let (found, ids) = Stamp::read(dir.path()).unwrap();
+        assert!(found == stamp);
+        assert_eq!(ids.len(), 1);
+        *versioned.last_mut().unwrap() ^= 1;
+        std::fs::write(path, versioned)?;
+        assert!(Stamp::read(dir.path()).is_none());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires the native ScaNN shared library"]
     fn crossing_upward_reads_the_entire_snapshot_while_main_builds() {
         let opts = RecallOptions {
@@ -443,6 +464,40 @@ mod tests {
         assert!(merged.tail.is_none());
         assert!(merged.main.is_none());
         check(&merged);
+    }
+
+    #[test]
+    #[ignore = "requires the native ScaNN shared library"]
+    fn native_publication_tracks_wal_layout_even_if_generation_is_unchanged() -> Result<()> {
+        let opts = RecallOptions {
+            vector_limit: 2,
+            exact_threshold: 1,
+            ..Default::default()
+        };
+        let lib = ScannLibrary::load(&ScannLibrary::default_path(), opts)?;
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path(), Options::default())?.into_shared();
+        store.apply_with_embeddings(
+            &[
+                Mutation::Put(memory("a", "a")),
+                Mutation::Put(memory("b", "b")),
+            ],
+            &[Some(&[1., 0.]), Some(&[0., 1.])],
+        )?;
+        let path = dir.path().join(".memoryh-scann-v1");
+        let published = RwLock::new(Arc::new(ScannBase::default()));
+        VectorIndex::publish(&store, &lib, &published, &path)?;
+        let base = published.read().unwrap().clone();
+        let before = store.retrieval_snapshot()?;
+        assert!(base.partitioned_for(&before, opts));
+        assert_eq!(store.compact_vectors()?.compacted_vectors, 2);
+        let after = store.retrieval_snapshot()?;
+        assert_eq!(before.vector_generation, after.vector_generation);
+        assert!(base.partitioned_for(&before, opts));
+        assert!(!base.partitioned_for(&after, opts));
+        VectorIndex::publish(&store, &lib, &published, &path)?;
+        assert!(published.read().unwrap().partitioned_for(&after, opts));
+        Ok(())
     }
 
     #[test]

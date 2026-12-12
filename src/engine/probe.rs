@@ -185,17 +185,11 @@ pub(super) fn planner_fallback(
     } else {
         (recall(&queries)?, HashMap::new())
     };
-    let ids = fusion_order(&pool.ids, &pool.lanes)
+    pool.ids = fusion_order(&pool.ids, &pool.lanes)
         .into_iter()
         .map(|i| pool.ids[i].clone())
         .collect::<Vec<_>>();
-    let records = read.records(&ids, &Default::default())?;
-    let visible: std::collections::HashSet<_> =
-        records.iter().map(|r| r.memory.id.as_str()).collect();
-    for lane in &mut pool.lanes {
-        lane.vector.retain(|hit| visible.contains(hit.id.as_str()));
-        lane.keyword.retain(|hit| visible.contains(hit.id.as_str()));
-    }
+    let records = read.materialize(&mut pool, &Default::default())?;
     profile.candidate_count = records.len();
     profile.recall_lanes = pool.lanes;
     profile.vector = pool.vector_time;
